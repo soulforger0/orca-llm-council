@@ -134,158 +134,74 @@ class TestCouncil(unittest.TestCase):
 
         ok, err = council.validate_seat(
             self.catalog,
-            {"agent": "antigravity", "model": "gemini-pro-orchestrator-neon", "effort": "inherit"},
-        )
-        self.assertTrue(ok)
-        self.assertIsNone(err)
-
-        ok, err = council.validate_seat(
-            self.catalog,
             {"agent": "codex", "model": "gpt-6.3-astra", "effort": "max"},
         )
         self.assertTrue(ok)
         self.assertIsNone(err)
 
-        ok, err = council.validate_seat(self.catalog, {"agent": "codex", "effort": "high"})
-        self.assertFalse(ok)
-        self.assertIn("requires --model", err or "")
-
-    def test_per_role_independent_model_and_effort_config(self) -> None:
-        cfg = {"version": 2, "same_family_ok": False, "roles": {}}
+    def test_per_role_independent_config_and_auto_outside_family_switch(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
         cfg = council.apply_config_set(
             cfg, self.catalog, role="default_guest", agent="codex", model="gpt-6.2-sol", effort="low"
         )
         cfg = council.apply_config_set(
-            cfg, self.catalog, role="reviewer", agent="codex", model="gpt-6.3-astra", effort="max"
-        )
-        cfg = council.apply_config_set(cfg, self.catalog, role="builder", as_host=True)
-        cfg = council.apply_config_set(
-            cfg, self.catalog, role="inspector", agent="antigravity", model="claude-opus-5-5", effort="high"
+            cfg, self.catalog, role="researcher", agent="codex", model="gpt-6.3-astra", effort="max"
         )
         cfg = council.apply_config_set(
-            cfg, self.catalog, role="tiebreaker", agent="antigravity", model="claude-opus-5-5", effort="medium"
+            cfg, self.catalog, role="critic", agent="antigravity", model="claude-opus-5-5", effort="high"
         )
+        cfg = council.apply_config_set(cfg, self.catalog, role="chair", as_host=True)
 
-        # Updating ONLY effort on an already-configured role preserves its model
-        cfg = council.apply_config_set(cfg, self.catalog, role="reviewer", effort="xhigh")
-        self.assertEqual(cfg["roles"]["reviewer"]["model"], "gpt-6.3-astra")
-        self.assertEqual(cfg["roles"]["reviewer"]["effort"], "xhigh")
+        # Updating ONLY effort preserves model
+        cfg = council.apply_config_set(cfg, self.catalog, role="researcher", effort="xhigh")
+        self.assertEqual(cfg["roles"]["researcher"]["model"], "gpt-6.3-astra")
+        self.assertEqual(cfg["roles"]["researcher"]["effort"], "xhigh")
 
-        # Updating effort on a host-assigned builder must fail
+        # Updating effort on host-assigned chair fails
         with self.assertRaises(council.CouncilError):
-            council.apply_config_set(cfg, self.catalog, role="builder", effort="high")
+            council.apply_config_set(cfg, self.catalog, role="chair", effort="high")
 
+        # When host is Gemini (google), saved OpenAI default_guest + researcher and Anthropic critic all apply directly
+        roles_gem = council.resolve_roles(
+            self.catalog, cfg, host_agent="antigravity", host_model="gemini-4-neon"
+        )
+        self.assertEqual(roles_gem["default_guest"]["model"], "gpt-6.2-sol")
+        self.assertEqual(roles_gem["default_guest"]["effort"], "low")
+        self.assertEqual(roles_gem["researcher"]["model"], "gpt-6.3-astra")
+        self.assertEqual(roles_gem["researcher"]["effort"], "xhigh")
+        self.assertEqual(roles_gem["critic"]["model"], "claude-opus-5-5")
+        self.assertEqual(roles_gem["critic"]["effort"], "high")
+        self.assertEqual(roles_gem["chair"]["mode"], "host")
+        self.assertEqual([p["family"] for p in roles_gem["panel"]], ["openai", "anthropic"])
+        self.assertEqual(roles_gem["same_family"], [])
+        self.assertEqual(roles_gem["warnings"], [])
+
+        # When host switches to Codex (openai), default_guest and researcher auto-switch OUTSIDE openai!
+        roles_codex = council.resolve_roles(
+            self.catalog, cfg, host_agent="codex", host_model="gpt-6.3-astra"
+        )
+        self.assertNotEqual(roles_codex["default_guest"]["family"], "openai")
+        self.assertNotEqual(roles_codex["researcher"]["family"], "openai")
+        self.assertNotEqual(roles_codex["critic"]["family"], "openai")
+        self.assertEqual(sorted(p["family"] for p in roles_codex["panel"]), ["anthropic", "google"])
+        self.assertEqual(roles_codex["same_family"], [])
+        self.assertTrue(len(roles_codex["warnings"]) >= 1)
+
+    def test_resolve_roles_panel_and_overrides(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
         roles = council.resolve_roles(
             self.catalog,
             cfg,
             host_agent="antigravity",
             host_model="gemini-4-neon",
+            researcher="codex/gpt-6.3-astra:max",
+            critic_effort="medium",
         )
-        self.assertEqual(roles["default_guest"]["model"], "gpt-6.2-sol")
-        self.assertEqual(roles["default_guest"]["effort"], "low")
-        self.assertEqual(roles["reviewer"]["model"], "gpt-6.3-astra")
-        self.assertEqual(roles["reviewer"]["effort"], "xhigh")
-        self.assertEqual(roles["builder"]["mode"], "host")
-        self.assertEqual(roles["inspector"]["model"], "claude-opus-5-5")
-        self.assertEqual(roles["inspector"]["effort"], "high")
-        self.assertEqual(roles["tiebreaker"]["model"], "claude-opus-5-5")
-        self.assertEqual(roles["tiebreaker"]["effort"], "medium")
-        self.assertTrue(roles["cold_inspector"])
-        self.assertEqual(roles["same_family"], [])
-
-    def test_resolve_roles_per_role_effort_overrides(self) -> None:
-        cfg = {"version": 2, "same_family_ok": False, "roles": {}}
-        roles = council.resolve_roles(
-            self.catalog,
-            cfg,
-            host_agent="antigravity",
-            host_model="gemini-4-neon",
-            reviewer="codex/gpt-6.3-astra:max",
-            builder="codex",
-            builder_effort="low",
-            inspector_effort="medium",
-        )
-        self.assertEqual(roles["reviewer"]["model"], "gpt-6.3-astra")
-        self.assertEqual(roles["reviewer"]["effort"], "max")
-        self.assertEqual(roles["builder"]["agent"], "codex")
-        self.assertEqual(roles["builder"]["effort"], "low")
-        self.assertEqual(roles["inspector"]["family"], "anthropic")
-        self.assertEqual(roles["inspector"]["effort"], "medium")
-        self.assertTrue(roles["cold_inspector"])
-
-    def test_resolve_roles_three_families_cold_inspector_defaults(self) -> None:
-        cfg = {"version": 2, "same_family_ok": False, "roles": {}}
-        # Default effort is "inherit": xhigh passes through to codex, clamps to high on claude-opus-5-5
-        roles = council.resolve_roles(
-            self.catalog,
-            cfg,
-            host_agent="antigravity",
-            host_model="gemini-4-neon",
-            host_effort="xhigh",
-        )
-        self.assertEqual(roles["host"]["family"], "google")
-        self.assertEqual(roles["host_effort"], "xhigh")
-        self.assertEqual(roles["default_guest"]["configured_effort"], "inherit")
-        self.assertEqual(roles["default_guest"]["effort"], "xhigh")
-        self.assertEqual(roles["reviewer"]["family"], "openai")
-        self.assertEqual(roles["reviewer"]["agent"], "codex")
-        self.assertEqual(roles["reviewer"]["model"], "gpt-6.3-astra")
-        self.assertEqual(roles["reviewer"]["configured_effort"], "inherit")
-        self.assertEqual(roles["reviewer"]["effort"], "xhigh")
-        self.assertIn("--effort", roles["reviewer"]["worker_flags"])
-        self.assertEqual(roles["builder"]["mode"], "host")
-        self.assertEqual(roles["inspector"]["family"], "anthropic")
-        self.assertEqual(roles["inspector"]["agent"], "antigravity")
-        self.assertEqual(roles["inspector"]["model"], "claude-opus-5-5")
-        self.assertEqual(roles["inspector"]["configured_effort"], "inherit")
-        self.assertEqual(roles["inspector"]["effort"], "high")
-        self.assertIn("clamped from xhigh to high", roles["inspector"]["effort_source"])
-        self.assertTrue(roles["cold_inspector"])
-        self.assertEqual(roles["same_family"], [])
-
-    def test_inherit_effort_exact_match_alias_and_missing_host_effort(self) -> None:
-        cfg = {"version": 2, "same_family_ok": False, "roles": {}}
-        # Setting a role without --effort defaults to "inherit"
-        cfg = council.apply_config_set(
-            cfg, self.catalog, role="reviewer", agent="codex", model="gpt-6.3-astra"
-        )
-        cfg = council.apply_config_set(
-            cfg, self.catalog, role="inspector", agent="antigravity", model="claude-opus-5-5", effort="inherit"
-        )
-        self.assertEqual(cfg["roles"]["reviewer"]["effort"], "inherit")
-
-        # Exact match when host effort is "medium"
-        med = council.resolve_roles(
-            self.catalog,
-            cfg,
-            host_agent="antigravity",
-            host_model="gemini-4-neon",
-            host_effort="medium",
-        )
-        self.assertEqual(med["reviewer"]["effort"], "medium")
-        self.assertEqual(med["inspector"]["effort"], "medium")
-
-        # Alias "extra" normalizes to "xhigh"
-        extra = council.resolve_roles(
-            self.catalog,
-            cfg,
-            host_agent="antigravity",
-            host_model="gemini-4-neon",
-            host_effort="Extra",
-        )
-        self.assertEqual(extra["reviewer"]["effort"], "xhigh")
-        self.assertEqual(extra["inspector"]["effort"], "high")
-
-        # Missing host effort omits --effort cleanly so provider default applies
-        unknown = council.resolve_roles(
-            self.catalog,
-            cfg,
-            host_agent="antigravity",
-            host_model="gemini-4-neon",
-        )
-        self.assertIsNone(unknown["reviewer"]["effort"])
-        self.assertNotIn("--effort", unknown["reviewer"]["worker_flags"])
-        self.assertEqual(unknown["reviewer"]["configured_effort"], "inherit")
+        self.assertEqual(roles["researcher"]["model"], "gpt-6.3-astra")
+        self.assertEqual(roles["researcher"]["effort"], "max")
+        self.assertEqual(roles["critic"]["family"], "anthropic")
+        self.assertEqual(roles["critic"]["effort"], "medium")
+        self.assertEqual([p["family"] for p in roles["panel"]], ["openai", "anthropic"])
 
     def test_resolve_roles_single_family_discloses_same_family(self) -> None:
         single_models = {
@@ -310,80 +226,51 @@ class TestCouncil(unittest.TestCase):
         )
         roles = council.resolve_roles(
             cat,
-            {"version": 2, "roles": {}},
+            {"version": 3, "roles": {}},
             host_agent="codex",
             host_model="gpt-6.3-astra",
         )
-        self.assertIn("reviewer", roles["same_family"])
-        self.assertIn("inspector", roles["same_family"])
-        self.assertFalse(roles["cold_inspector"])
+        self.assertIn("default_guest", roles["same_family"])
+        self.assertIn("researcher", roles["same_family"])
+        self.assertEqual(len(roles["panel"]), 1)
 
-    def test_validate_review_and_plan_hash_binding(self) -> None:
+    def test_validate_review_accepts_general_and_rejects_bad(self) -> None:
         valid = {
-            "verdict": "APPROVED",
-            "summary": "Plan is concrete and verifiable.",
+            "verdict": "REVISE",
+            "summary": "Memo A omits real-yield sensitivity.",
             "findings": [
                 {
                     "id": "F1",
-                    "severity": "low",
-                    "path": "PLAN.md",
-                    "evidence": "Minor naming nit.",
-                    "fix": "Optional rename.",
+                    "severity": "high",
+                    "target": "Memo A / Macro thesis",
+                    "evidence": "Cited nominal CPI without comparing against 10Y TIPS real yield.",
+                    "suggestion": "Compare gold returns against positive real-yield regimes.",
                 }
             ],
-            "coverage": ["PLAN.md", "src/app.py"],
-            "limitations": ["Did not run tests directly."],
+            "coverage": ["Memo A", "Memo B"],
+            "limitations": ["No live brokerage fee comparison."],
         }
         res = council.validate_review_obj(valid)
-        self.assertEqual(res["verdict"], "APPROVED")
+        self.assertEqual(res["verdict"], "REVISE")
 
         bad = json.loads(json.dumps(valid))
-        bad["findings"][0]["severity"] = "high"
+        bad["verdict"] = "APPROVED"
         with self.assertRaises(council.CouncilError):
             council.validate_review_obj(bad)
 
         dup = json.loads(json.dumps(valid))
-        dup["verdict"] = "REVISE"
         dup["findings"].append(dict(dup["findings"][0]))
         with self.assertRaises(council.CouncilError):
             council.validate_review_obj(dup)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            plan = t / "PLAN.md"
-            plan.write_text("# Plan v1\n", encoding="utf-8")
-            review_file = t / "review.md"
-            review_file.write_text(f"Notes\n```json\n{json.dumps(valid)}\n```\n", encoding="utf-8")
-            approval = t / "approval.json"
+    def test_snapshot_handles_non_git_and_git_repos(self) -> None:
+        # Non-Git folder returns clean no-op
+        with tempfile.TemporaryDirectory() as non_git:
+            snap = council.compute_snapshot(Path(non_git))
+            self.assertFalse(snap["in_git_repo"])
+            self.assertTrue(snap["unchanged"])
 
-            rc = council.main(
-                [
-                    "validate-review",
-                    "--file",
-                    str(review_file),
-                    "--plan",
-                    str(plan),
-                    "--agent",
-                    "codex",
-                    "--model",
-                    "gpt-6.3-astra",
-                    "--out",
-                    str(approval),
-                ]
-            )
-            self.assertEqual(rc, 0)
-            self.assertEqual(
-                council.main(["verify-approval", "--plan", str(plan), "--approval", str(approval)]),
-                0,
-            )
-
-            plan.write_text("# Plan v2\n", encoding="utf-8")
-            self.assertEqual(
-                council.main(["verify-approval", "--plan", str(plan), "--approval", str(approval)]),
-                1,
-            )
-
-    def test_snapshot_detects_tracked_untracked_and_mutations(self) -> None:
+        # Git folder detects tracked and untracked changes
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -394,23 +281,16 @@ class TestCouncil(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
 
             snap1 = council.compute_snapshot(repo, "HEAD")
+            self.assertTrue(snap1["in_git_repo"])
             self.assertTrue(snap1["clean"])
-            snap1_file = repo.parent / f"{repo.name}-snap1.json"
-            council.save_json_atomic(snap1_file, snap1)
 
-            try:
-                snap2 = council.compute_snapshot(repo, "HEAD")
-                self.assertEqual(snap1["fingerprint"], snap2["fingerprint"])
-
-                (repo / "a.txt").write_text("changed\n", encoding="utf-8")
-                (repo / "new.txt").write_text("untracked\n", encoding="utf-8")
-                snap3 = council.compute_snapshot(repo, "HEAD")
-                self.assertFalse(snap3["clean"])
-                self.assertNotEqual(snap1["fingerprint"], snap3["fingerprint"])
-                self.assertEqual([x["path"] for x in snap3["tracked"]], ["a.txt"])
-                self.assertEqual([x["path"] for x in snap3["untracked"]], ["new.txt"])
-            finally:
-                snap1_file.unlink(missing_ok=True)
+            (repo / "a.txt").write_text("changed\n", encoding="utf-8")
+            (repo / "new.txt").write_text("untracked\n", encoding="utf-8")
+            snap2 = council.compute_snapshot(repo, "HEAD")
+            self.assertFalse(snap2["clean"])
+            self.assertNotEqual(snap1["fingerprint"], snap2["fingerprint"])
+            self.assertEqual([x["path"] for x in snap2["tracked"]], ["a.txt"])
+            self.assertEqual([x["path"] for x in snap2["untracked"]], ["new.txt"])
 
 
 if __name__ == "__main__":

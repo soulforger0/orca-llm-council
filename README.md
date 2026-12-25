@@ -1,21 +1,24 @@
 # Orca LLM Council
 
-Run a cross-family LLM council directly on [Orca](https://orca.dev) orchestration. This repository packages two Agent Skills that work as slash commands inside Orca and its agent CLIs: `/orca-council` and `/setup-orca-council`.
+Run a general-purpose, cross-family LLM council directly on [Orca](https://orca.dev) orchestration. This repository packages two Agent Skills that work as slash commands inside Orca and its agent CLIs: `/orca-council` and `/setup-orca-council`.
+
+Orca LLM Council is designed for inquiry, research, critique, and decision-making across any domain (investing, business strategy, product analysis, architecture trade-offs, writing, and debugging diagnosis). It stays read-only and advisory rather than acting as a coding build runner.
 
 ## Why Orca-native orchestration
 
-Rather than wrapping raw CLI subprocesses or running a separate browser panel, Orca LLM Council uses Orca's own orchestration engine (`orca orchestration worker-start`, `send`, and `worker-read`) and live model catalog (`orca agent installed` and `orca agent models`).
+Rather than wrapping raw CLI subprocesses or running a separate browser panel, Orca LLM Council uses Orca's native orchestration engine (`orca orchestration worker-start`, `send`, and `worker-read`) and live model catalog (`orca agent installed` and `orca agent models`).
 
-- **Every signed-in Orca provider works.** Discovery reads live models and reasoning efforts directly from Orca.
+- **Every signed-in Orca provider works.** Live discovery reads every installed agent, model ID, and exact list of supported reasoning efforts directly from Orca.
 - **Model-family separation works even inside multi-family agents.** Each seat is tracked as `(agent, model, effort, family)`. If `antigravity` exposes both `gemini-*` and `claude-*`, Orca LLM Council treats them as separate vendor families (`google` and `anthropic`).
-- **Live tabs replace a custom web viewer.** Passing `/orca-council live` starts workers with `--keep-open` so you watch every model in Orca tabs.
-- **Isolated worktrees protect your working tree.** Write hand-offs and delegated builds run in `--worktree new-child`. Read-only reviews compare pre- and post-round Git snapshots to confirm zero files changed.
+- **Automatic outside-family guest selection.** Running `/orca-council <question>` never requires a `<seat>` argument. If you switch host agents (for example from Antigravity to Codex), `council.py` automatically swaps in a guest outside your current host family.
+- **Dynamic Research workflows.** For complex open-ended questions, the host breaks down the problem, chooses the stages needed, auto-assigns cross-family guests and roles, and synthesizes a verified Decision Brief.
+- **Live tabs inside Orca.** Passing `/orca-council live` adds `--keep-open` so you can watch every council worker tab in real time inside Orca.
 
 ## Three rules
 
-1. **No shared blind spots.** Outside opinions and plan reviews come from a different model family than the host.
-2. **Whoever built it never grades it.** Post-build inspection runs in a fresh worker whose model family did not write the code. With three families available, the inspector neither planned nor reviewed the plan.
-3. **The council advises. You decide.** Nothing is settled by vote. The host verifies checkable claims against real files and commands, then brings scope or taste decisions to you.
+1. **No shared blind spots.** Every guest runs a model family outside the host's family whenever another family is signed in on Orca.
+2. **Blind first pass.** Guests never see the host's conclusion or each other's answers in round 1.
+3. **The council advises. You decide.** Nothing is settled by vote or averaged into vague prose. The host checks verifiable claims against live sources or files and surfaces real disagreements alongside evidence.
 
 ## Install
 
@@ -41,79 +44,78 @@ Open a new Orca chat session to load `/orca-council` and `/setup-orca-council`.
 
 ## Configure models and reasoning effort per role
 
-Run `/setup-orca-council` (or `/orca-council setup`). The setup skill queries live Orca models and lets you choose **both the model and the reasoning budget (effort) independently for each role** (`default_guest`, `reviewer`, `builder`, `inspector`, and `tiebreaker`). Every choice is validated against that exact model's live supported efforts and saved to `~/.agents/orca-council.json`.
+Run `/setup-orca-council` (or `/orca-council setup`). The setup skill queries live Orca models and lets you choose **both the model and the reasoning budget (effort) independently for each role** (`default_guest`, `researcher`, `critic`, and `chair`). Every choice is validated against that exact model's live supported efforts and saved to `~/.agents/orca-council.json`.
 
-The default reasoning effort for every role is **`inherit`**, which tracks your current session's reasoning effort and clamps automatically to the highest level a guest model supports (for example, `xhigh` passes through to `codex/gpt-6.3-astra` and clamps to `high` on `antigravity/claude-opus-5-5`). You can override any individual role to a fixed effort (`low`, `medium`, `high`, `xhigh`, `max`, etc.) whenever you want faster second opinions or deeper reviews.
+For example, you can put `default_guest` on `codex / gpt-6.2-sol` at `low` or `medium` effort for fast second opinions, `researcher` on `codex / gpt-6.3-astra` at `xhigh` or `max` effort for deep analysis, `critic` on `antigravity / claude-opus-5-5` at `high` effort for red-teaming, and `chair` on `host`.
 
-| Role | Purpose | Default |
+| Role | Purpose | Default (auto-selected from live Orca) |
 |---|---|---|
-| `host` / `planner` | Current session owning requirements, shared files, arbitration, and proof checks. | Current Orca session |
-| `default_guest` | Guest for Ask, Back and forth, and Hand-off. | First available family outside host (`inherit`) |
-| `reviewer` | Independent plan reviewer in the Loop. | Saved `reviewer`, or outside host family (`inherit`) |
-| `builder` | Implements the approved plan in the Loop. | `host`, or delegated worker in `new-child` |
-| `inspector` | Fresh post-build code inspector. | Cold third family when available (`inherit`), never builder family |
-| `tiebreaker` | Technical tie-break at round cap or `/orca-council challenge`. | Unused family outside host and reviewer (`inherit`) |
+| `default_guest` | Automatic outside-family guest for **Ask** and default **Debate**. | First available family outside host (`medium`) |
+| `researcher` | Lead external analyst in **Research** Stage 1. | Strongest available family outside host (`high`) |
+| `critic` | Adversarial red-teamer in **Research** Stage 2 and **Debate** critiques. | Distinct family from host and `researcher` when 3+ families exist (`high`) |
+| `chair` | Synthesizer in **Research** (`host` by default, or dedicated seat) and `/orca-council challenge`. | `host` for synthesis; unused third family for `challenge` (`high`) |
 
-You can also inspect or set any role's model and reasoning effort from the terminal:
+You can also inspect or configure any role from the terminal:
 
 ```bash
 python3 skills/orca-council/scripts/council.py discover
 python3 skills/orca-council/scripts/council.py config show
-python3 skills/orca-council/scripts/council.py config set --role reviewer --agent codex --model gpt-6.3-astra --effort inherit
 python3 skills/orca-council/scripts/council.py config set --role default_guest --agent codex --model gpt-6.2-sol --effort medium
-python3 skills/orca-council/scripts/council.py config set --role inspector --agent antigravity --model claude-opus-5-5 --effort inherit
+python3 skills/orca-council/scripts/council.py config set --role researcher --agent codex --model gpt-6.3-astra --effort xhigh
+python3 skills/orca-council/scripts/council.py config set --role critic --agent antigravity --model claude-opus-5-5 --effort high
+python3 skills/orca-council/scripts/council.py config set --role chair --host
 # Adjust only a role's reasoning effort later without changing its model:
-python3 skills/orca-council/scripts/council.py config set --role reviewer --effort max
+python3 skills/orca-council/scripts/council.py config set --role researcher --effort max
 ```
 
-## Slash commands and levels
+## Slash commands and modes
 
 | Command | Behavior |
 |---|---|
-| `/orca-council` | Recommend which role, model, and level fit the task, then wait for confirmation. |
+| `/orca-council <question>` | Auto-pick the lowest mode that fits (**Ask**, **Debate**, or **Research**) and auto-select outside-family seats. No `<seat>` required. |
+| `/orca-council ask <question>` | Run a blind one-round second opinion on an auto-selected outside-family guest (optional `with <agent\|model\|family>` override). |
+| `/orca-council debate <topic>` | Multi-round adversarial debate or structured critique continuing the same Orca worker. |
+| `/orca-council research <question>` | Dynamic host-designed multi-model research pipeline with automatic decomposition, parallel fan-out, anonymous cross-critique, and verified synthesis. |
+| `/orca-council live ...` | Keep every council worker tab open in Orca (`--keep-open`). |
+| `/orca-council challenge <claim>` | Run one blind read-only tie-break or claim check on an unused family. |
+| `/orca-council route` | Return a concise routing brief without launching any worker. |
 | `/orca-council setup` | Configure each role's model and reasoning effort individually from live Orca providers. |
-| `/orca-council route` | Return a concise routing brief without launching a worker. |
-| `/orca-council <agent\|model\|family>` | Run a blind one-round Ask on that seat. |
-| `/orca-council loop` | Run the full 4-phase Loop: Recon, Requirements, Plan Review, and Build + Cold Inspect. |
-| `/orca-council live` | Keep every council worker tab open in Orca (`--keep-open`). |
-| `/orca-council challenge` | Run one blind read-only tie-break or claim check on `tiebreaker`. |
 
-The four escalating levels match the workflow in [`chaseai-yt/council`](https://github.com/chaseai-yt/council):
+The three modes live in:
 
-1. **Ask** ([skills/orca-council/SKILL.md](skills/orca-council/SKILL.md)): blind second opinion or competing own version.
-2. **Back and forth** ([skills/orca-council/levels/back-and-forth.md](skills/orca-council/levels/back-and-forth.md)): multi-round debate or informal review continuing the same Orca worker via `orca orchestration send`.
-3. **Hand-off** ([skills/orca-council/levels/hand-off.md](skills/orca-council/levels/hand-off.md)): isolated `--worktree new-child` build, own version, or split task verified by the host before integration.
-4. **Loop** ([skills/orca-council/levels/loop.md](skills/orca-council/levels/loop.md)): Recon with a batched assumptions ledger, Requirements with a locked `PLAN.md`, structured JSON plan review bound to the plan SHA-256 hash, build, and cold inspection against a Git change snapshot.
+1. **Ask** ([skills/orca-council/SKILL.md](skills/orca-council/SKILL.md)): automatic outside-family blind second opinion.
+2. **Debate** ([skills/orca-council/modes/debate.md](skills/orca-council/modes/debate.md)): multi-round open debate (cap 3) or structured critique (cap 5) reusing the same Orca worker via `orca orchestration send`.
+3. **Research** ([skills/orca-council/modes/research.md](skills/orca-council/modes/research.md)): dynamic task breakdown, automatic stage and seat selection, parallel cross-family investigation, optional anonymous red-team critique, and a verified Decision Brief.
 
 ## How it works
 
-Every council turn splits responsibility between three pieces: your host session, `council.py`, and Orca orchestration.
+Every council run coordinates three pieces: your host session, `council.py`, and Orca orchestration.
 
 ```mermaid
 flowchart LR
-  User["You in Orca chat"] --> Host["Host agent (planner and coordinator)"]
-  Host --> Helper["council.py (discover, roles, snapshot, validate)"]
+  User["You in Orca chat"] --> Host["Host (frame, plan stages, verify)"]
+  Host --> Helper["council.py (discover, roles, validate-review, snapshot)"]
   Helper -->|"--agent --model --effort"| Orca["orca orchestration worker-start / send"]
-  Orca -->|"--worktree current (read-only)"| Reviewer["Guest reviewer or inspector"]
-  Orca -->|"--worktree new-child (isolated)"| Builder["Guest builder"]
-  Reviewer -->|"worker_done"| Host
-  Builder -->|"worker_done"| Host
-  Host -->|"verify snapshot, claims, and proof"| User
+  Orca -->|"parallel-start (blind)"| W1["Guest 1 (e.g. OpenAI)"]
+  Orca -->|"parallel-start (blind)"| W2["Guest 2 (e.g. Anthropic)"]
+  W1 --> Critique["Optional Stage 2: Anonymous Critique (Memo A / B / C)"]
+  W2 --> Critique
+  Critique --> Synth["Chair Synthesis & Fact Verification"]
+  Synth --> User
 ```
 
-1. **Resolve live seats.** The host runs `council.py roles`. The script queries `orca agent installed --json` and `orca agent models --json`, reads `~/.agents/orca-council.json`, checks that every configured model is signed in, and returns exact `--agent`, `--model`, and `--effort` flags for each role.
-2. **Enforce family separation.** `council.py` infers vendor family from the model ID first (`gemini-*` is `google`, `claude-*` is `anthropic`, `gpt-*` is `openai`). One Orca agent can supply more than one family. For example, if `claude` CLI is signed out while `antigravity` exposes both `gemini-4-neon` and `claude-opus-5-5`, and `codex` exposes `gpt-6.3-astra`, you still get all three families (`google`, `openai`, and `anthropic`).
-3. **Isolate the workspace.**
-   - Read-only rounds (opinions, plan reviews, cold inspections) run in `--worktree current`. Before launch, `council.py snapshot` records a SHA-256 fingerprint of tracked, staged, deleted, and untracked files. When the worker finishes, `council.py snapshot --compare` verifies that zero files changed.
-   - Write rounds (own versions, hand-offs, delegated builds) run in `--worktree new-child`, giving the guest its own Git worktree so your main working tree stays untouched.
-4. **Keep round 1 blind and continue in place.** The host writes a self-contained brief file without its own conclusion, starts the guest with `orca orchestration worker-start --spec-file`, and finishes its own analysis while the guest runs. Follow-up rounds reuse the same worker through `orca orchestration send --to dispatch:<id>`.
-5. **Verify before trusting.** For formal Loop reviews, `council.py validate-review` enforces structured JSON (`verdict`, `summary`, `findings`, `coverage`, `limitations`), rejects `APPROVED` when any `high` or `medium` finding remains, and binds approval to the SHA-256 of `PLAN.md`. If you edit `PLAN.md`, `council.py verify-approval` rejects the stale approval.
+1. **Resolve live cross-family seats.** The host runs `council.py roles`. The script queries `orca agent installed --json` and `orca agent models --json`, loads `~/.agents/orca-council.json`, verifies every configured model is signed in, automatically swaps out any seat that matches today's host family, and returns exact `--agent`, `--model`, and `--effort` flags plus a cross-family `panel` list.
+2. **Design the workflow dynamically (Research) or run direct (Ask / Debate).**
+   - In **Ask**, the host launches one auto-selected outside-family guest with a blind brief, finishes its own analysis while the guest runs, verifies checkable claims, and compares both positions.
+   - In **Debate**, follow-up rounds go to the exact same worker through `orca orchestration send --to dispatch:<id>`, citing concrete evidence for every accepted or rejected point.
+   - In **Research**, the host decomposes the question into specialized tracks or a parallel blind panel, decides whether anonymous red-team critique and a targeted follow-up round are warranted, auto-assigns distinct families across tracks and critic, and prints the generated workflow plan before launching Stage 1.
+3. **Keep every turn advisory and verified.** When inside a Git repo, `council.py snapshot` records pre- and post-round fingerprints to verify zero files changed; outside a Git repo it returns a clean no-op. Structured critiques are validated with `council.py validate-review`, which rejects `APPROVED` when any `high` or `medium` finding remains.
 
 ## Examples
 
-### 1. First-time model setup
+### 1. First-time per-role setup
 
-Run this once in any Orca chat, or whenever you sign in to a new provider:
+Run once in any Orca chat, or whenever you sign in to a new provider:
 
 ```text
 /setup-orca-council
@@ -121,115 +123,87 @@ Run this once in any Orca chat, or whenever you sign in to a new provider:
 
 What happens:
 
-1. The skill runs `council.py discover` and lists every signed-in agent, model, family, and exact supported effort levels, plus any signed-out agent.
-2. For each role (`default_guest`, `reviewer`, `builder`, `inspector`, `tiebreaker`), you pick a model (or `host` for `builder`) and pick either `inherit` (the default, matching your current session's reasoning effort) or a fixed level from the exact efforts that model supports.
+1. `council.py discover` lists every signed-in agent, model, vendor family, and exact supported effort levels, plus any signed-out agent.
+2. For each role (`default_guest`, `researcher`, `critic`, `chair`), you choose a model (or `host` for `chair`) and pick that role's reasoning effort from the exact levels that model supports.
 3. Every role is validated against live Orca models and saved independently to `~/.agents/orca-council.json`.
 
-### 2. Blind second opinion (Ask)
+### 2. Automatic blind second opinion (Ask, no seat required)
 
-Use plain words or the slash command when you want another model family to check a design, bug, or diff without seeing your host's answer first:
+Just ask directly without naming a model or agent:
 
 ```text
-/orca-council codex
+/orca-council Should we switch our analytics store from Postgres to ClickHouse at 20M events/day?
+```
+
+Or override the guest when you want a specific seat:
+
+```text
+/orca-council ask with codex
 Check why the webhook retry loop drops duplicate events in src/webhooks/queue.ts.
 ```
 
-Or omit the seat to use your configured `default_guest`:
+What happens: `council.py roles` automatically picks an outside-family guest (`default_guest`), runs a blind read-only Orca worker while the host forms its own view, checks verifiable claims, and reports agreements, disagreements, verified facts, and a recommendation.
+
+### 3. Dynamic Research council on a complex decision
+
+Ask an open-ended research or investment question:
 
 ```text
-Get a second opinion on our Postgres connection pool settings in src/db.ts.
+/orca-council research Should we buy gold under the current economic climate?
 ```
 
-What happens: the host snapshots the repo, launches a read-only Orca worker with a blind brief, writes its own analysis while the guest runs, verifies every file and line the guest cited, checks that the repo snapshot is unchanged, and reports agreements, disagreements, verified claims, and a recommendation.
+What happens dynamically:
 
-### 3. Multi-round debate (Back and forth)
+1. **Stage 0 (Frame and plan):** the host asks at most 2 to 3 quick constraint questions (such as time horizon, hedge vs return goal, and currency) with defaults you can accept in one word, then auto-generates the workflow:
+   - **Stage 1 (Parallel tracks, blind):**
+     - Track 1 (`researcher`, e.g. `codex / gpt-6.3-astra / xhigh`): real yields (10Y TIPS), Fed policy trajectory, inflation expectations, and USD trend.
+     - Track 2 (`host`, e.g. `antigravity / gemini-4-neon`): central bank reserve buying, geopolitical risk premia, ETF flows, and physical supply/demand.
+     - Track 3 (`critic`, e.g. `antigravity / claude-opus-5-5 / high`): bear case, historical valuation multiples, drawdown risk, and opportunity cost vs T-bills, TIPS, and equities.
+   - **Stage 2 (Anonymous red-team):** all model names are stripped (`Memo A`, `Memo B`, `Memo C`). `critic` attacks stale numbers, hidden macro assumptions, and unexamined risks in a validated JSON critique.
+   - **Stage 3 (Targeted follow-up, only if needed):** resolves any load-bearing factual contradiction surfaced in Stage 2 (max 1 round).
+   - **Stage 4 (Chair synthesis):** verifies load-bearing figures and dates, and delivers a structured Decision Brief with consensus, real disagreements, verified vs unverified evidence, conditional guidance, and concrete falsification triggers.
 
-Continue right from an Ask, or request a debate directly:
+### 4. Multi-round Debate or formal critique
 
-```text
-Push back on its second point about idempotency keys and go back and forth until you two agree.
-```
-
-```text
-/orca-council
-Have Codex tear this API migration draft apart before we write code. rounds=4
-```
-
-What happens: the host sends each follow-up to the same worker via `orca orchestration send --to dispatch:<id>`, citing concrete files or test outputs for every rejected point. Open debates cap at 3 rounds and informal reviews cap at 5 rounds unless you pass `rounds=N`. Unresolved points are returned with both positions instead of a forced agreement.
-
-### 4. Isolated build or competing prototype (Hand-off)
-
-Delegate a scoped implementation or ask a second model to make its own version side by side:
+Continue from an Ask or start a stress-test directly:
 
 ```text
-Have Codex build the CSV streaming parser in src/export/csv.ts while you update the CLI flags.
+Push back on its second point about real yields and go back and forth until you two agree.
 ```
 
 ```text
-Have Claude make its own version of the onboarding empty state, then show both side by side.
+/orca-council debate
+Tear apart this Q3 pricing proposal in docs/pricing-rfc.md before the exec review. rounds=4
 ```
 
-What happens: the guest runs in `--worktree new-child --name council-<slug>`. When it finishes, the host inspects every modified and untracked file via `council.py snapshot`, runs the test or build command itself, runs up to 2 fix rounds if needed, and asks for your confirmation before merging anything into your main workspace.
+What happens: each follow-up continues the exact same Orca worker via `orca orchestration send --to dispatch:<id>`. Formal critiques validate structured JSON findings via `council.py validate-review` and stop at `APPROVED` or the round cap.
 
-### 5. Full Plan, Review, Build, and Cold Inspect (Loop)
+### 5. Watch council workers live inside Orca
 
-Use the Loop for changes that are costly to get wrong, such as auth, billing, migrations, or concurrency:
+Add `live` to keep every worker tab open in Orca:
 
 ```text
-/orca-council loop
-Add per-tenant rate limiting to the API gateway. Plan and implement it.
+/orca-council live research Should we buy gold under the current economic climate?
 ```
 
-To review an existing plan without redoing discovery and requirements:
+What happens: every `worker-start` includes `--keep-open` and updates the workspace card comment at stage boundaries so you can read each model's full tab live inside Orca.
 
-```text
-/orca-council loop mode=review plan=docs/rate-limit-plan.md rounds=3
-```
-
-To have two different families review the same plan in parallel, or delegate the build:
-
-```text
-/orca-council loop with both builder=codex
-```
-
-What happens across four user checkpoints:
-
-1. **Recon:** the host reads the codebase and presents one batched assumptions ledger with file paths.
-2. **Requirements:** the host asks only decisions that change the outcome and writes `PLAN.md` and `PLAN-REVIEW-LOG.md`.
-3. **Plan review:** `reviewer` runs read-only rounds returning validated JSON findings. Once `APPROVED` and verified by `council.py verify-approval`, you sign off the plan.
-4. **Build and cold inspect:** `builder` implements the plan, the host runs `PROOF_CMD` itself, and a fresh `inspector` from a family that did not write the code inspects the exact Git snapshot before final delivery.
-
-### 6. Watch council workers live inside Orca
-
-Add `live` to any command to keep every worker tab open in Orca:
-
-```text
-/orca-council live
-Go back and forth with Codex on our caching strategy and let me watch.
-```
-
-What happens: every `worker-start` includes `--keep-open` and updates the workspace card comment at phase boundaries, so you can read each model's full tab inside Orca as it works.
-
-### 7. Break a deadlock or check a claim (Challenge)
-
-When two models stall on a technical point or you want a cold sanity check on a shared conclusion:
+### 6. Break a deadlock or check a shared assumption (Challenge)
 
 ```text
 /orca-council challenge
-Check whether the proposed unique index actually prevents race conditions under read committed isolation.
+Test whether our shared assumption that central bank gold buying stays above 800 tonnes/year holds if USD real yields climb 100 bps.
 ```
 
-What happens: the host sends an anonymous read-only brief ("Position A" vs "Position B", or "Claim under check", with no model names) to `tiebreaker` and reports its assessment alongside the evidence.
+What happens: the host sends an anonymous read-only brief (`Position A` / `Position B` or `Claim under check`, with no model names) to an unused family (`challenge` seat) and reports its assessment alongside the evidence.
 
-### 8. Quick routing recommendation
-
-Ask what level and seat make sense before spending tokens on a worker:
+### 7. Quick routing recommendation
 
 ```text
 /orca-council route
 ```
 
-What happens: the host returns a recommendation under 200 words (stay on host or delegate one bounded step, with model and verification check) and waits for your go-ahead.
+What happens: the host recommends the right mode (**Ask**, **Debate**, or **Research**), suggested tracks, and seats in under 200 words before starting any worker.
 
 ## Repository layout
 
@@ -241,13 +215,9 @@ orca-llm-council/
 ├── skills/
 │   ├── orca-council/
 │   │   ├── SKILL.md
-│   │   ├── formats/
-│   │   │   ├── ADR-FORMAT.md
-│   │   │   └── CONTEXT-FORMAT.md
-│   │   ├── levels/
-│   │   │   ├── back-and-forth.md
-│   │   │   ├── hand-off.md
-│   │   │   └── loop.md
+│   │   ├── modes/
+│   │   │   ├── debate.md
+│   │   │   └── research.md
 │   │   ├── scripts/
 │   │   │   └── council.py
 │   │   └── tests/
@@ -267,7 +237,7 @@ python3 scripts/validate.py
 
 ## Acknowledgments
 
-Role design, four-level escalation, structured review schemas, and SHA-256 plan-bound approvals are adapted from [`chaseai-yt/council`](https://github.com/chaseai-yt/council). The Orca-native multi-AI council concept is inspired by [`diqibadao/ai-council`](https://github.com/diqibadao/ai-council).
+Cross-family blind review principles, structured critique schemas, and anti-anchoring rules are adapted from [`chaseai-yt/council`](https://github.com/chaseai-yt/council). The Orca-native multi-AI council concept is inspired by [`diqibadao/ai-council`](https://github.com/diqibadao/ai-council).
 
 ## License
 
