@@ -7,6 +7,8 @@ description: "Configure each Orca Council role's model and reasoning budget (eff
 
 Configure `~/.agents/orca-council.json` so [orca-council](../orca-council/SKILL.md) uses your chosen Orca agent, model, and reasoning budget (effort) independently for every council role.
 
+Static roles (`default_guest`, `researcher`, `critic`, `chair`) configure **eligible seats and job-level effort budgets** -- never topic personas. In Research mode, Stage 0 assigns ephemeral evidence lenses dynamically per question on top of these seats.
+
 Resolve `HELPER` as the absolute path to `../orca-council/scripts/council.py` relative to this file.
 
 ## Steps
@@ -28,42 +30,47 @@ Present a concise catalog summary showing:
 
 If no agents have available models, tell the user which Orca provider to sign in to and stop.
 
-### 2. Inspect current configuration and preview defaults
+### 2. Inspect current configuration and preview effective plans across two hosts
 
-Run both commands:
+Run these commands to inspect saved settings AND preview how `plan` resolves them on both the **current host** and one **alternate host** from another available vendor family (when 2+ families exist):
 
 ```text
 python3 HELPER config show
 python3 HELPER roles --host-agent <current_agent> --host-model <current_model> [--host-effort <current_effort>]
+python3 HELPER plan --host-agent <current_agent> --host-model <current_model> [--host-effort <current_effort>] --topology hybrid --depth standard
+# When 2+ families exist, also preview one representative alternate host from another family:
+python3 HELPER plan --host-agent <alt_agent> --host-model <alt_model> [--host-effort <current_effort>] --topology hybrid --depth standard
 ```
 
-Show a single table of all four configurable roles with their current (or auto-resolved default) `(agent, model, effort, family)` and the model's supported efforts:
+Show a single table of all four configurable roles with their saved vs. effective `(agent / model / effort / family)` plus the effective Research plan preview on both hosts:
 
-| Role | Purpose | Current / Default `(agent / model)` | Reasoning effort | Family |
-|---|---|---|---|---|
-| `default_guest` | Automatic outside-family guest for Ask and default Debate | ... | ... | ... |
-| `researcher` | Lead external analyst in Research Stage 1 | ... | ... | ... |
-| `critic` | Adversarial red-teamer in Research Stage 2 and Debate critiques | ... | ... | ... |
-| `chair` | Synthesizer in Research (`host` by default) and `/orca-council challenge` | ... | ... | ... |
+| Role | Purpose | Saved `(agent / model)` | Effective on current host | Reasoning effort | Family |
+|---|---|---|---|---|---|
+| `default_guest` | Automatic outside-family guest for Ask and default Debate | ... | ... | ... | ... |
+| `researcher` | Lead external analyst in Research Stage 1 | ... | ... | ... | ... |
+| `critic` | Adversarial red-teamer in Research Stage 2 and Debate critiques | ... | ... | ... | ... |
+| `chair` | Synthesizer in Research (`host` recommended) and `/orca-council challenge` | ... | ... | ... | ... |
 
-Flag two checks clearly:
+Flag three checks clearly:
 
-- **Cross-family check:** warn if `default_guest`, `researcher`, or `critic` matches the current host's family, or if `critic` matches `researcher`'s family when 3+ families exist. Note that if you later switch to a different host agent, `/orca-council` still auto-selects an outside-family guest at runtime.
-- **Single-family check:** if only one vendor family is available across all signed-in Orca agents, state that roles will run as fresh same-family sessions and ask whether to save `--same-family-ok on`.
+- **Cross-family & host-switch check:** warn if `default_guest`, `researcher`, or `critic` matches the current host's family, or if `critic` matches `researcher`'s family when 3+ families exist, and show how the alternate-host preview swaps seats automatically while keeping each role's effort policy.
+- **Chair overlap check:** if `chair` is pinned to an external model and either host preview reports `chair_author_overlap` or `chair_reviewer_overlap`, point it out plainly and recommend switching `chair` to `host` so the synthesizer stays non-authoring in 3+-family runs.
+- **Single-family check:** if only one vendor family is available across all signed-in Orca agents, state that roles will run as fresh same-family sessions (no independent-review credit) and ask whether to save `--same-family-ok on`.
 
-### 3. Pick model and reasoning budget per role
+### 3. Pick setup mode, models, and per-role reasoning budgets
 
 Each role is configured independently. Never force one global effort across all roles.
 
-Ask the user (using `ask_question`, `AskUserQuestion`, `AskQuestion`, or numbered options if unavailable) whether to:
+Ask the user (using `ask_question`, `AskUserQuestion`, `AskQuestion`, or numbered options if unavailable) how to proceed, putting automatic selection first:
 
-- configure all 4 roles individually (recommended on first setup);
-- customize specific roles only (multi-select from `default_guest`, `researcher`, `critic`, `chair`);
-- accept the shown lineup as-is.
+- **(Recommended) Use automatic live cross-family selection** (clears rigid model pins, sets `chair` to `host`, keeps `inherit` effort so every host switch picks optimal outside-family seats with zero `chair_author_overlap`);
+- **Configure all 4 roles individually** (pick exact model and effort per role);
+- **Customize specific roles only** (multi-select from `default_guest`, `researcher`, `critic`, `chair`);
+- **Keep the current lineup as-is**.
 
-For each role being configured, collect **two independent choices**:
+When configuring individual roles, collect **two independent choices** per role:
 
-1. **Model:** offer only live validated `agent / model` entries from step 1 (plus `host (current Orca session)` for `chair`), putting the recommended cross-family choice first.
+1. **Model:** offer only live validated `agent / model` entries from step 1 (plus `host (current Orca session) -- Recommended` for `chair`), putting the recommended cross-family choice first.
 2. **Reasoning budget (effort) for that role:** put `inherit (Recommended): match the current session's reasoning effort (clamped downward to this model's highest supported level at or below the host effort; omitted with a warning if only higher levels exist)` first, followed by every exact level in the chosen model's `efforts` list (`low`, `medium`, `high`, `xhigh`, `max`, etc.). Skip this step only when `chair` is set to `host`, or when the chosen model has an empty `efforts` list.
 
 Batch model questions cleanly, then batch the matching per-role effort questions so every effort option shown is guaranteed valid for the exact model chosen for that role.
@@ -73,6 +80,13 @@ Batch model questions cleanly, then batch the matching per-role effort questions
 Write every confirmed role through `HELPER` (which validates `(agent, model, effort)` against live Orca before saving atomically; omitting `--effort` defaults to `inherit`):
 
 ```text
+# For "Use automatic live cross-family selection":
+python3 HELPER config set --role default_guest --clear
+python3 HELPER config set --role researcher --clear
+python3 HELPER config set --role critic --clear
+python3 HELPER config set --role chair --host
+
+# Or for explicit per-role pins:
 python3 HELPER config set --role default_guest --agent <agent> --model <model> --effort <inherit|level>
 python3 HELPER config set --role researcher --agent <agent> --model <model> --effort <inherit|level>
 python3 HELPER config set --role critic --agent <agent> --model <model> --effort <inherit|level>
@@ -88,6 +102,14 @@ python3 HELPER config set --role <role> --effort <inherit|level>
 
 If `same_family_ok` changed, save `--same-family-ok on|off`. Never pass `--no-validate` during setup. If any call fails validation, show the exact error and ask the user to choose a valid model or effort.
 
-### 5. Confirm saved state
+### 5. Confirm saved state with effective-plan preview
 
-Run both `python3 HELPER config show` and `python3 HELPER roles --host-agent <current_agent> --host-model <current_model> [--host-effort <current_effort>]` and display the saved path (`~/.agents/orca-council.json`) alongside the verified 4-role table showing both saved and effective seats (agent, model, reasoning effort, family) plus any active `overlaps` or `warnings`. Remind the user they can run `/orca-council` right away or re-run `/setup-orca-council` anytime to adjust any role's model or effort.
+Run `config show`, `roles`, and `plan` (for the current host and, when 2+ families exist, one alternate host):
+
+```text
+python3 HELPER config show
+python3 HELPER roles --host-agent <current_agent> --host-model <current_model> [--host-effort <current_effort>]
+python3 HELPER plan --host-agent <current_agent> --host-model <current_model> [--host-effort <current_effort>] --topology hybrid --depth standard
+```
+
+Display the saved path (`~/.agents/orca-council.json`), the verified 4-role table (saved vs. effective agent, model, resolved effort/clamping note, and family), the Research Stage 1/2 effective assignment preview (including alternate-host behavior), and any remaining `overlaps` or `warnings`. Remind the user they can run `/orca-council` right away or re-run `/setup-orca-council` anytime to adjust any role's model or effort.

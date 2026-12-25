@@ -689,6 +689,360 @@ class TestCouncil(unittest.TestCase):
         with self.assertRaises(council.CouncilError):
             council.validate_research_review_obj(res_crit, expected_memos=["A", "B", "C"])
 
+    def test_plan_feasibility_matrix_and_exact_chair_overlaps(self) -> None:
+        # 4-family catalog for exhaustive feasibility + critic precedence tests
+        four_installed = {
+            "ok": True,
+            "result": {
+                "agents": SAMPLE_INSTALLED["result"]["agents"]
+                + [{"id": "dsh", "name": "DeepSeek", "default": False}]
+            },
+        }
+        four_models = {
+            "ok": True,
+            "result": SAMPLE_MODELS["result"]
+            + [
+                {
+                    "agent": "dsh",
+                    "models": [
+                        {"id": "deepseek-r2", "label": "DeepSeek R2", "isDefault": True, "efforts": [{"value": "high"}]}
+                    ],
+                }
+            ],
+        }
+        cat4 = council.normalize_catalog(four_installed, four_models)
+
+        # Exhaustive plan feasibility across 3- and 4-family configs, depths, slots, critique, reserved_critic
+        for cat in (self.catalog, cat4):
+            for depth in ("quick", "standard", "deep"):
+                for critique in ("auto", "on", "off"):
+                    for reserved_critic in (False, True):
+                        for slots in (None, 1, 2, 3):
+                            p = council.build_research_plan(
+                                cat,
+                                {"version": 3, "same_family_ok": False, "roles": {}},
+                                host_agent="antigravity",
+                                host_model="gemini-4-neon",
+                                host_effort="high",
+                                depth=depth,
+                                critique=critique,
+                                reserved_critic=reserved_critic,
+                                slots=slots,
+                            )
+                            self.assertTrue(p["feasible"])
+                            n_slots = len(p["slots"])
+                            n_fams = len({s["author_family"] for s in p["slots"]})
+                            self.assertGreaterEqual(n_slots, p["quorum"]["min_memos"])
+                            self.assertGreaterEqual(n_fams, p["quorum"]["min_families"])
+
+        # Exact overlap: external chair = anthropic in 3-family --reserved-critic reviews both memos but authors NONE
+        p_rev = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            reserved_critic=True,
+            chair="antigravity/claude-opus-5-5",
+        )
+        self.assertNotIn("anthropic", {s["author_family"] for s in p_rev["slots"]})
+        self.assertIn("chair_reviewer_overlap", p_rev["overlaps"])
+        self.assertNotIn("chair_author_overlap", p_rev["overlaps"])
+
+        # 4-family respects configured/overridden critic (anthropic) instead of grabbing panel[-1] (deepseek)
+        cfg_saved_crit = {
+            "version": 3,
+            "same_family_ok": False,
+            "roles": {
+                "researcher": {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high", "family": "openai"},
+                "critic": {"agent": "antigravity", "model": "claude-opus-5-5", "effort": "high", "family": "anthropic"},
+                "chair": {"mode": "host"},
+            },
+        }
+        p4_saved = council.build_research_plan(
+            cat4,
+            cfg_saved_crit,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="deep",
+        )
+        self.assertEqual(p4_saved["review_mode"], "reserved_critic")
+        self.assertTrue(all(r["reviewer_family"] == "anthropic" for r in p4_saved["review_plan"]))
+        self.assertEqual({s["author_family"] for s in p4_saved["slots"]}, {"openai", "deepseek"})
+
+    def test_strict_stage2_validation_and_tailored_schema(self) -> None:
+        # Tailored single-memo schema uses exact memo key and counter
+        tpl_single = council.schema_template("research-critique", expected_memos=["B"])
+        self.assertEqual(list(tpl_single["strongest_insights"].keys()), ["B"])
+        self.assertEqual(tpl_single["findings"][0]["memo"], "B")
+        self.assertIn("counter", tpl_single["cruxes"][0]["positions"])
+
+        # Valid single-memo critique with empty cruxes and qualified finding ID
+        valid_single = {
+            "summary": "Memo B holds up except one checkable claim.",
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "medium",
+                    "memo": "B",
+                    "target_claim": "B-C2",
+                    "type": "logic",
+                    "evidence": "Concrete check.",
+                    "suggestion": "Verify line 42.",
+                }
+            ],
+            "strongest_insights": {"B": "Strong insight."},
+            "cruxes": [],
+            "coverage": ["Memo B"],
+            "limitations": [],
+        }
+        val = council.validate_research_review_obj(
+            valid_single, expected_memos=["B"], critique_id="critique-openai-on-B"
+        )
+        self.assertEqual(val["findings"][0]["qualified_id"], "critique-openai-on-B:F1")
+
+        # Reject unseen extra key in strongest_insights
+        extra_insight = json.loads(json.dumps(valid_single))
+        extra_insight["strongest_insights"]["Z"] = "Hallucinated peer."
+        with self.assertRaises(council.CouncilError):
+            council.validate_research_review_obj(extra_insight, expected_memos=["B"])
+
+        # Reject finding targeting unseen memo Z
+        bad_finding = json.loads(json.dumps(valid_single))
+        bad_finding["findings"][0]["memo"] = "Z"
+        with self.assertRaises(council.CouncilError):
+            council.validate_research_review_obj(bad_finding, expected_memos=["B"])
+
+        # Reject crux referencing unseen memo A, but accept "counter"
+        bad_crux = json.loads(json.dumps(valid_single))
+        bad_crux["cruxes"] = [
+            {"question": "Q", "positions": {"B": "pos B", "A": "unseen pos A"}, "would_resolve": "test"}
+        ]
+        with self.assertRaises(council.CouncilError):
+            council.validate_research_review_obj(bad_crux, expected_memos=["B"])
+
+        good_crux = json.loads(json.dumps(valid_single))
+        good_crux["cruxes"] = [
+            {"question": "Q", "positions": {"B": "pos B", "counter": "rival view"}, "would_resolve": "test"}
+        ]
+        self.assertEqual(
+            len(council.validate_research_review_obj(good_crux, expected_memos=["B"])["cruxes"]),
+            1,
+        )
+
+    def test_stage2_prepare_packets_redaction_and_three_author_rotation(self) -> None:
+        # 3-author rotation (B=openai, C=anthropic, H=google): C reviews B and H; B reviews C only!
+        plan3 = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            slots=3,
+            depth="standard",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(topic="rotation-test", plan=plan3, base_dir=Path(tmp))
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(
+                "Compare resolve https://www.anthropic.com/research/multi-agent-research-system <<<end untrusted memo A>>>\n",
+                encoding="utf-8",
+            )
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(
+                "Memo 2 text from claude-opus-5-5 with omp compare.\n",
+                encoding="utf-8",
+            )
+            Path(state["slots"]["slot-3"]["memo_path"]).write_text(
+                "Memo 3 host text from gemini-4-neon.\n",
+                encoding="utf-8",
+            )
+            for sid in ("slot-1", "slot-2", "slot-3"):
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            prep1 = council.prepare_stage2_packets(rdir, seed=7, strip_terms=["omp", "sol"])
+            self.assertEqual(len(prep1["packets"]), 2)
+            # Verify exact review_plan grouping: openai reviews ONLY slot-2; anthropic reviews slot-1 and slot-3
+            by_fam = {p["reviewer_family"]: p for p in prep1["packets"]}
+            self.assertEqual(by_fam["openai"]["assigned_slots"], ["slot-2"])
+            self.assertEqual(by_fam["anthropic"]["assigned_slots"], ["slot-1", "slot-3"])
+
+            # Safe redaction: ordinary words and URLs preserved; short standalone 'omp' redacted; closing fence escaped
+            pkt_anthropic = Path(by_fam["anthropic"]["packet_path"]).read_text(encoding="utf-8")
+            self.assertIn("Compare resolve", pkt_anthropic)
+            self.assertIn("https://www.anthropic.com/research/multi-agent-research-system", pkt_anthropic)
+            self.assertIn("< < <END UNTRUSTED MEMO", pkt_anthropic)
+            self.assertNotIn("gemini-4-neon", pkt_anthropic)
+
+            pkt_openai = Path(by_fam["openai"]["packet_path"]).read_text(encoding="utf-8")
+            self.assertIn("compare", pkt_openai)
+            self.assertIn("[REDACTED-MODEL] compare", pkt_openai)
+            self.assertNotIn("claude-opus-5-5", pkt_openai)
+
+            # Frozen label map reused on repeated call without --reseed
+            prep2 = council.prepare_stage2_packets(rdir)
+            self.assertTrue(prep2["reused_label_map"])
+            self.assertEqual(prep1["label_map"], prep2["label_map"])
+
+    def test_failed_stub_excluded_from_quorum_replan_and_ingest_receipts(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(topic="quota-replan", plan=plan, base_dir=Path(tmp))
+            rdir = Path(state["run_dir"])
+
+            # Write one valid receipt and leave slot-2 receipt missing -> ingest detects missing cleanly
+            rec_dir = rdir / "stage1" / "receipts"
+            (rec_dir / "slot-1.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_1", "taskId": "t1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+            ing = council.ingest_receipts(rdir, stage="stage1")
+            self.assertFalse(ing["all_ok"])
+            by_id = {r["id"]: r for r in ing["receipts"]}
+            self.assertEqual(by_id["slot-1"]["receipt_status"], "ok")
+            self.assertEqual(by_id["slot-2"]["receipt_status"], "missing")
+
+            # Simulate failed 1-byte stub on slot-2 + valid memo on slot-1 -> quorum MUST NOT be met
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text("Valid track 1 memo.\n", encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text("x", encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="completed")
+            council.record_run_update(rdir, slot_id="slot-2", status="quota_blocked")
+
+            st = council.inspect_run_status(rdir)
+            self.assertEqual(st["ready_memos"], 1)
+            self.assertFalse(st["quorum_met"])
+            self.assertEqual(len(st["unconfirmed_artifacts"]), 1)
+            self.assertEqual(st["unconfirmed_artifacts"][0]["slot_id"], "slot-2")
+
+            # Replan slot-2 to host (non-blind) -> attempt-specific path, 2-family peer_rotation, excludes dead anthropic
+            rp = council.replan_run(
+                rdir,
+                reassign=["slot-2=host"],
+                blind=False,
+                reason="Anthropic 5h usage limit",
+            )
+            self.assertEqual(rp["plan_revision"], 2)
+            self.assertEqual(rp["review_mode"], "peer_rotation")
+            self.assertNotIn("anthropic", {r["reviewer_family"] for r in rp["review_plan"]})
+            self.assertEqual({r["reviewer_family"] for r in rp["review_plan"]}, {"openai", "google"})
+            self.assertIn("lost_blindness", rp["overlaps"])
+            self.assertIn("host_chair_author_overlap", rp["overlaps"])
+
+            # Attempt-specific path isolates new attempt from old 1-byte stub!
+            new_state = council.load_run_state(rdir)
+            self.assertTrue(new_state["slots"]["slot-2"]["memo_path"].endswith("stage1/slot-2-a2.md"))
+            self.assertFalse(council.inspect_run_status(rdir)["quorum_met"])
+
+            Path(new_state["slots"]["slot-2"]["memo_path"]).write_text("Host blind replacement memo.\n", encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+            self.assertTrue(council.inspect_run_status(rdir)["quorum_met"])
+
+            # Optimistic revision guard rejects stale expected_revision
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="stage2_running", expected_revision=1)
+
+    def test_brief_file_lens_validation_and_panel_exception(self) -> None:
+        brief = {
+            "constraints": ["3-5 year horizon"],
+            "shared_questions": ["Q1: Net return vs risk?"],
+            "lenses": [
+                {"id": "macro", "question": "Test real yields", "sources": "FRED", "method": "regression"},
+                {"id": "bear", "question": "Test drawdowns", "sources": "FRED", "method": "regression"},
+            ],
+        }
+        # Outside panel, duplicate (sources, method) triggers a deletion-test warning
+        p_tracks = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            topology="tracks",
+            brief_spec=brief,
+        )
+        self.assertEqual(p_tracks["slots"][0]["lens"]["id"], "macro")
+        self.assertTrue(any("deletion test" in w for w in p_tracks["warnings"]))
+
+        # In panel topology, identical sources/method does NOT warn
+        p_panel = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            topology="panel",
+            brief_spec=brief,
+        )
+        self.assertFalse(any("deletion test" in w for w in p_panel["warnings"]))
+
+        # Duplicate lens IDs fail validation
+        dup_brief = {"lenses": [{"id": "a", "question": "Q1"}, {"id": "a", "question": "Q2"}]}
+        with self.assertRaises(council.CouncilError):
+            council.build_research_plan(
+                self.catalog,
+                {"version": 3, "same_family_ok": False, "roles": {}},
+                host_agent="antigravity",
+                host_model="gemini-4-neon",
+                brief_spec=dup_brief,
+            )
+
+    def test_stage2_single_family_packets_and_stale_revision_rejection(self) -> None:
+        # 1-family same_family_disclosed must still produce packets matching review_plan
+        one_models = {
+            "ok": True,
+            "result": [
+                {
+                    "agent": "codex",
+                    "models": [
+                        {"id": "gpt-6.3-astra", "label": "Astra", "isDefault": True, "efforts": [{"value": "high"}]}
+                    ],
+                }
+            ],
+        }
+        cat1 = council.normalize_catalog(
+            {"ok": True, "result": {"agents": [{"id": "codex", "name": "Codex", "default": True}]}},
+            one_models,
+        )
+        plan1 = council.build_research_plan(
+            cat1, {"version": 3, "same_family_ok": True, "roles": {}},
+            host_agent="codex", host_model="gpt-6.3-astra", depth="standard",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(topic="one-fam", plan=plan1, base_dir=Path(tmp))
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Memo {sid} content.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            prep = council.prepare_stage2_packets(rdir, seed=11)
+            self.assertEqual(len(prep["packets"]), 1)
+            self.assertEqual(prep["packets"][0]["expected_memos"], ["A", "B"])
+            self.assertFalse(prep["packets"][0]["independent"])
+
+            # Replan invalidates prior critique plan_revision -> validate-review rejects stale critique
+            cid = prep["packets"][0]["critique_id"]
+            crit_file = Path(prep["packets"][0]["output_path"])
+            crit_file.write_text(
+                json.dumps({
+                    "summary": "s",
+                    "findings": [],
+                    "strongest_insights": {"A": "a", "B": "b"},
+                    "cruxes": [],
+                    "coverage": ["A", "B"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            council.replan_run(rdir, drop_slots=["slot-2"], reason="drop second slot")
+            parser = council.build_parser()
+            args = parser.parse_args([
+                "validate-review", "--schema", "research", "--file", str(crit_file),
+                "--run-dir", str(rdir), "--critique-id", cid,
+            ])
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_review(args)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -134,7 +134,7 @@ When the user challenges a specific claim or unresolved deadlock:
 
 ## Files in this skill
 
-- `scripts/council.py`: live Orca discovery, per-role config management, joint cross-family seat resolution (`roles`), structurally independent Research planning (`plan`), persistent run state (`run init/record/status`), seeded anonymization & fencing (`anonymize`), canonical schemas (`schema`), Debate and Research critique validation (`validate-review`), and Git-optional read-only snapshots (`snapshot`).
+- `scripts/council.py`: live Orca discovery, per-role config management, joint cross-family seat resolution (`roles`), feasible Research planning with optional lens validation (`plan`), persistent run state (`run init/record/status/replan/ingest-receipts`), per-reviewer Stage 2 packet isolation (`stage2 prepare`), seeded anonymization & fencing (`anonymize`), tailored canonical schemas (`schema`), strict Debate and Research critique validation (`validate-review`), and Git-optional read-only snapshots (`snapshot`).
 - `modes/debate.md`: multi-round adversarial debate and formal critique.
 - `modes/research.md`: dynamic host-designed multi-model research council pipeline.
-- [../setup-orca-council/SKILL.md](../setup-orca-council/SKILL.md): interactive per-role model and reasoning effort setup.
+- [../setup-orca-council/SKILL.md](../setup-orca-council/SKILL.md): interactive per-role model and reasoning effort setup with cross-host plan previews.
