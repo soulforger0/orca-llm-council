@@ -57,14 +57,14 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
      --orca-run-id <orca_run_id> --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
      --topology <tracks|panel|hybrid|thesis|hypotheses> --depth <quick|standard|deep> \
      [--stakes <low|medium|high>] [--freshness <static|recent|live>] \
-     [--slots <1-8>] [--critique off|on] [--brief-file <stage0-brief.json>]
+     [--slots <1-8>] [--critique off|on] [--max-extra-dispatches <N>] [--brief-file <stage0-brief.json>]
    ```
 
-   This atomically writes `state.json`, `plan.json`, `stage0-brief.json`, and the initial row of append-only `decisions.tsv`, scaling `quorum`, word budgets, and `stuck_after_sec` (`quick` 180s, `standard` 360s, `deep` 720s) to the task. Capture an optional Git snapshot (`HELPER snapshot --repo <cwd> --base HEAD --out <run_dir>/pre-snapshot.json`) when inside a Git repo.
+   This atomically writes `state.json`, `plan.json`, `stage0-brief.json`, and the initial row of append-only `decisions.tsv`, scaling `quorum`, word budgets, `stuck_after_sec` (`quick` 180s, `standard` 360s, `deep` 720s), and the staged run-level launch budget (`plan.budget` and `state.budget`: `max_concurrent_starts: 4`, `reserved_by_stage` for planned Stage 1, Stage 2, Chair, and recommended Audit dispatches, `projected_stage1_batches`, `planned_by_seat`, `optional_reserve` from `--max-extra-dispatches`, default `2`, and `total_cap`). Capture an optional Git snapshot (`HELPER snapshot --repo <cwd> --base HEAD --out <run_dir>/pre-snapshot.json`) when inside a Git repo.
 
 4. **Proceed immediately without plan approval (zero-input default):**
    - Never pause to ask the user to approve the Research plan or answer clarifying questions before launching Stage 1.
-   - Pick sensible default assumptions for unspecified constraints (horizon, risk tolerance, currency), record them in `assumptions` / `decisions.tsv`, show the concise **Workflow Plan** table (`slot/track`, `angle`, `agent / model / effort / family`), and **proceed immediately to Stage 1**. Express value-dependent forks as conditional rules in the final Decision Brief.
+   - Pick sensible default assumptions for unspecified constraints (horizon, risk tolerance, currency), record them in `assumptions` / `decisions.tsv`, show the concise **Workflow Plan** table (`slot/track`, `angle`, `agent / model / effort / family`) plus the staged launch budget line (`reserved_by_stage`, `projected_stage1_batches`, `optional_reserve`, `total_cap`), and **proceed immediately to Stage 1**. Express value-dependent forks as conditional rules in the final Decision Brief.
    - If user input is ever genuinely unavoidable (quorum breach or provider quota failure), always present a structured **multiple-choice selection with a free-text option** (`ask_question` / `AskUserQuestion` / `AskQuestion` with `(Recommended)` first, or numbered options plus a final free-text option).
 
 ## Stage 1: Deterministic briefs, parallel blind fan-out, and receipt ingestion
@@ -72,10 +72,10 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
 1. **Generate Stage 1 blind briefs and launch commands programmatically:**
 
    ```text
-   python3 HELPER stage1 prepare --run-dir <run_dir> [--keep-open]
+   python3 HELPER stage1 prepare --run-dir <run_dir> [--only-pending] [--keep-open]
    ```
 
-   This renders `<run_dir>/stage1/brief-<slot>.md` for every active slot with:
+   Pass `--only-pending` when preparing briefs after a partial run or replan so slots that are not `pending` or already have a valid `COMPLETE` memo on disk are reused without overwriting their briefs. This renders `<run_dir>/stage1/brief-<slot>.md` for every active slot with:
    - Neutral question, as-of date, constraints, working assumptions, and Decision Predicate (omitting host leaning and sibling conclusions).
    - Disjoint angle/method/exclusions, `Q1..Qn`, depth word target, numbered claim IDs (`C1..`), claim types (`fact|estimate|assumption|judgment`), sources/dates, and rival explanation / falsifier.
    - **File-first transport & worker contract:** write the complete memo to exact `<memo_path>` before calling `worker_done --outcome succeeded --report-path <memo_path>`; report `--outcome succeeded` even when web access or a source is unavailable (documenting the gap in `## Gaps`, reserving `failed` only for inability to produce a memo); never call interactive user-question tools; treat the brief contract as the whole bar; never modify project files or spawn workers.
@@ -116,7 +116,14 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
       --task <failed_task_id> --retry-of <dispatch_id> --worktree current <worker_flags> [--keep-open] --json
     ```
 
-  - **Targeted contract repair via `send`:** If a finished worker produced a `PARTIAL` memo missing a required shared question (`Q2`) or falsifier, continue that exact worker once via `ORCA orchestration send --to dispatch:<id> --subject 'Complete missing Q2' --body-file <path> --json` rather than spawning cold (or accept the memo and disclose the gap).
+  - **Targeted contract repair via `send`:** If a finished worker produced a `PARTIAL` memo missing a required shared question (`Q2`) or falsifier, continue that exact worker once via `ORCA orchestration send --to dispatch:<id> --subject 'Complete missing Q2' --body-file <path> --json` rather than spawning cold (or accept the memo and disclose the gap). Record the continuation against `optional_reserve` with `python3 HELPER run record --run-dir <run_dir> --slot <slot> --continuation` (refused once `optional_reserve` is exhausted so reserved mandatory stages are never starved).
+  - **Idempotent recovery and resume after compaction or replan (`council.py run resume`):** To reconcile on-disk memos against `state.json` without relaunching completed or unsafe slots, run:
+
+    ```text
+    python3 HELPER run resume --run-dir <run_dir> [--keep-open]
+    ```
+
+    `run resume` reuses `succeeded` slots and valid `COMPLETE` memos on disk, lists `quota_blocked`, `dispatch_unknown`, `start_failed`, `dispatched`, and `failed` slots under `blocked_slots` with explicit `required_action` (never emitting `worker-start` commands for them), prepares missing briefs and emits `<=4`-batched launch commands only for safe `pending` external slots, and surfaces pending downstream Stage 2, audit, or crux-challenge packets once Stage 1 quorum is met. Calling `run resume` twice in a row produces the same commands without mutating `state_revision` or duplicating `decisions.tsv` rows.
   - **Provider quota limit (`usageLimitReached`):** do NOT retry the same quota-exhausted seat and NEVER silently switch providers or models. Record `--status quota_blocked`. If `quorum_met` is already true with the remaining tracks, you may proceed and explicitly disclose the missing angle as a coverage gap in the Decision Brief and `decisions.tsv`. Otherwise, report the exact error and reset time (`resetsAt`) and present a **multiple-choice selection (with a free-text `Other` option)**: reassign to another seat (or host), drop that track and synthesize now, or wait. Confirm `ORCA orchestration worker-stop --dispatch <id>` only after user choice.
 - **Atomic mid-run replanning (`council.py run replan`):** After user approval to reassign or drop a slot, run:
 
@@ -140,7 +147,14 @@ Apply the **Chair Synthesis Rules**:
 - **Three-valued Epistemic Verdict:** label every brief `GROUNDED`, `CONDITIONAL` (depends on user risk appetite/goals), or `INCONCLUSIVE` (load-bearing or required `live` evidence unavailable or unresolvable). Inconclusive is an honest output, never a failure to hide. Under `freshness=live`, `HELPER run record` blocks `epistemic-verdict GROUNDED` whenever any accepted slot has live grounding gaps (access gaps, missing valid dates, missing source locators, or ungrounded `fact` claims), unless a passing `verification`, `spot_check`, or `audit` row citing external source locator evidence (not internal council artifacts like `state.json` or `decision-brief.md`) is logged in `decisions.tsv` first.
 - **Graduated verification (match rigor to stakes):**
   - **Tier 0 (`quick` / low stakes):** direct synthesis, no extra round.
-  - **Tier 1 (`standard` / single load-bearing contradiction):** run a single targeted local/web spot-check or one blind `/orca-council challenge` on just the disputed crux (log the check with `HELPER run log`). When `critique=off`, the planner sets `plan.rigor.recommend_brief_audit` to `true` for `depth=deep`, `stakes=high`, or when `host_chair_author_overlap` or `chair_author_overlap` is flagged on `medium+` stakes (`stakes != low`). Run the lightweight outside-family **Trail + Brief Audit** (below) whenever `recommend_brief_audit` is `true` or the user explicitly requests `audit=on`.
+  - **Tier 1 (`standard` / single load-bearing contradiction):** run a single targeted local/web spot-check or one bounded anonymous single-crux challenge via `council.py challenge prepare` (capped at 1 active crux challenge per `plan_revision` and drawn from `optional_reserve`):
+
+    ```text
+    python3 HELPER challenge prepare --run-dir <run_dir> --claim "<disputed crux>" \
+      [--position-a "<text>"] [--position-b "<text>"] [--evidence-file <path>] [--keep-open] [--offline]
+    ```
+
+    Launch the returned `command`, ingest its receipt with `python3 HELPER run ingest-receipts --run-dir <run_dir> --stage challenge`, wait for `worker_done`, and record completion with `python3 HELPER run record --run-dir <run_dir> --challenge-status succeeded` (following `run next` across `launch_prepared_challenge`, `wait_for_challenge`, and `record_challenge_result`). When `critique=off`, the planner sets `plan.rigor.recommend_brief_audit` to `true` for `depth=deep`, `stakes=high`, or when `host_chair_author_overlap` or `chair_author_overlap` is flagged on `medium+` stakes (`stakes != low`). Run the lightweight outside-family **Trail + Brief Audit** (below) whenever `recommend_brief_audit` is `true` or the user explicitly requests `audit=on`.
   - **Tier 2 (explicit `critique=on`):** full cross-family Stage 2 critique (below).
 
 Log every post-Stage-1 verification check, spot-check, coverage decision, or synthesis choice into `decisions.tsv` so the Trail + Brief Audit and final operator ledger see the full record:
