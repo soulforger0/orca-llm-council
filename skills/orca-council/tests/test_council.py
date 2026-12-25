@@ -134,6 +134,13 @@ class TestCouncil(unittest.TestCase):
 
         ok, err = council.validate_seat(
             self.catalog,
+            {"agent": "antigravity", "model": "gemini-pro-orchestrator-neon", "effort": "inherit"},
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+
+        ok, err = council.validate_seat(
+            self.catalog,
             {"agent": "codex", "model": "gpt-6.3-astra", "effort": "max"},
         )
         self.assertTrue(ok)
@@ -208,25 +215,77 @@ class TestCouncil(unittest.TestCase):
 
     def test_resolve_roles_three_families_cold_inspector_defaults(self) -> None:
         cfg = {"version": 2, "same_family_ok": False, "roles": {}}
+        # Default effort is "inherit": xhigh passes through to codex, clamps to high on claude-opus-5-5
         roles = council.resolve_roles(
             self.catalog,
             cfg,
             host_agent="antigravity",
             host_model="gemini-4-neon",
+            host_effort="xhigh",
         )
         self.assertEqual(roles["host"]["family"], "google")
-        self.assertEqual(roles["default_guest"]["effort"], "medium")
+        self.assertEqual(roles["host_effort"], "xhigh")
+        self.assertEqual(roles["default_guest"]["configured_effort"], "inherit")
+        self.assertEqual(roles["default_guest"]["effort"], "xhigh")
         self.assertEqual(roles["reviewer"]["family"], "openai")
         self.assertEqual(roles["reviewer"]["agent"], "codex")
         self.assertEqual(roles["reviewer"]["model"], "gpt-6.3-astra")
-        self.assertEqual(roles["reviewer"]["effort"], "high")
+        self.assertEqual(roles["reviewer"]["configured_effort"], "inherit")
+        self.assertEqual(roles["reviewer"]["effort"], "xhigh")
+        self.assertIn("--effort", roles["reviewer"]["worker_flags"])
         self.assertEqual(roles["builder"]["mode"], "host")
         self.assertEqual(roles["inspector"]["family"], "anthropic")
         self.assertEqual(roles["inspector"]["agent"], "antigravity")
         self.assertEqual(roles["inspector"]["model"], "claude-opus-5-5")
+        self.assertEqual(roles["inspector"]["configured_effort"], "inherit")
         self.assertEqual(roles["inspector"]["effort"], "high")
+        self.assertIn("clamped from xhigh to high", roles["inspector"]["effort_source"])
         self.assertTrue(roles["cold_inspector"])
         self.assertEqual(roles["same_family"], [])
+
+    def test_inherit_effort_exact_match_alias_and_missing_host_effort(self) -> None:
+        cfg = {"version": 2, "same_family_ok": False, "roles": {}}
+        # Setting a role without --effort defaults to "inherit"
+        cfg = council.apply_config_set(
+            cfg, self.catalog, role="reviewer", agent="codex", model="gpt-6.3-astra"
+        )
+        cfg = council.apply_config_set(
+            cfg, self.catalog, role="inspector", agent="antigravity", model="claude-opus-5-5", effort="inherit"
+        )
+        self.assertEqual(cfg["roles"]["reviewer"]["effort"], "inherit")
+
+        # Exact match when host effort is "medium"
+        med = council.resolve_roles(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="medium",
+        )
+        self.assertEqual(med["reviewer"]["effort"], "medium")
+        self.assertEqual(med["inspector"]["effort"], "medium")
+
+        # Alias "extra" normalizes to "xhigh"
+        extra = council.resolve_roles(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="Extra",
+        )
+        self.assertEqual(extra["reviewer"]["effort"], "xhigh")
+        self.assertEqual(extra["inspector"]["effort"], "high")
+
+        # Missing host effort omits --effort cleanly so provider default applies
+        unknown = council.resolve_roles(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+        )
+        self.assertIsNone(unknown["reviewer"]["effort"])
+        self.assertNotIn("--effort", unknown["reviewer"]["worker_flags"])
+        self.assertEqual(unknown["reviewer"]["configured_effort"], "inherit")
 
     def test_resolve_roles_single_family_discloses_same_family(self) -> None:
         single_models = {

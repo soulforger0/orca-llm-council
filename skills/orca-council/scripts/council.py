@@ -23,14 +23,10 @@ from typing import Any
 
 
 CONFIG_VERSION = 2
+INHERIT_EFFORT = "inherit"
 ROLES = ("default_guest", "reviewer", "builder", "inspector", "tiebreaker")
-ROLE_DEFAULT_EFFORT = {
-    "default_guest": "medium",
-    "reviewer": "high",
-    "builder": "high",
-    "inspector": "high",
-    "tiebreaker": "high",
-}
+ROLE_DEFAULT_EFFORT = {role: INHERIT_EFFORT for role in ROLES}
+EFFORT_ALIASES = {"extra": "xhigh", "extra-high": "xhigh", "extra_high": "xhigh"}
 EFFORT_ORDER = ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 FAMILY_PREFERENCE = ("openai", "anthropic", "google", "deepseek", "xai", "other")
 SEVERITIES = ("high", "medium", "low")
@@ -311,14 +307,24 @@ def find_model_in_catalog(
     return None, None
 
 
+def normalize_effort(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    return EFFORT_ALIASES.get(cleaned, cleaned)
+
+
 def pick_effort(supported_efforts: list[str], target: str | None, fallback: str | None = None) -> str | None:
     """Pick `target` when supported, else the closest effort on EFFORT_ORDER, else fallback."""
     if not supported_efforts:
         return None
-    if target and target in supported_efforts:
-        return target
-    if target and target in EFFORT_ORDER:
-        idx = EFFORT_ORDER.index(target)
+    norm = normalize_effort(target)
+    if norm and norm in supported_efforts:
+        return norm
+    if norm and norm in EFFORT_ORDER:
+        idx = EFFORT_ORDER.index(norm)
         for cand in reversed(EFFORT_ORDER[: idx + 1]):
             if cand in supported_efforts:
                 return cand
@@ -336,7 +342,7 @@ def validate_seat(catalog: dict[str, Any], seat: dict[str, Any]) -> tuple[bool, 
         return True, None
     aid = seat.get("agent")
     mid = seat.get("model")
-    eff = seat.get("effort")
+    eff = normalize_effort(seat.get("effort"))
     if not aid:
         return False, "Missing agent id."
     ag, mod = find_model_in_catalog(catalog, aid, mid)
@@ -348,15 +354,15 @@ def validate_seat(catalog: dict[str, Any], seat: dict[str, Any]) -> tuple[bool, 
         if mod is None:
             avail = ", ".join(m["id"] for m in ag["models"]) or "none"
             return False, f"Model '{mid}' is not available on agent '{aid}' (available: {avail})."
-        if eff:
+        if eff and eff != INHERIT_EFFORT:
             if not mod["efforts"]:
                 return False, f"Model '{aid}/{mid}' does not accept a reasoning effort setting."
             if eff not in mod["efforts"]:
                 return False, (
                     f"Effort '{eff}' is not supported by '{aid}/{mid}' "
-                    f"(supported: {', '.join(mod['efforts'])})."
+                    f"(supported: {', '.join(mod['efforts'])} or {INHERIT_EFFORT})."
                 )
-    elif eff:
+    elif eff and eff != INHERIT_EFFORT:
         return False, "Cannot set --effort without --model (Orca requires --model when passing --effort)."
     return True, None
 
@@ -381,14 +387,56 @@ def choose_best_model_for_family(
         return (pref_ag, is_orch, is_def, flagship)
 
     best = sorted(candidates, key=score, reverse=True)[0]
-    target = ROLE_DEFAULT_EFFORT.get(role, "high")
-    effort = pick_effort(best.get("efforts") or [], target, best.get("default_effort"))
     return {
         "agent": best["agent"],
         "model": best["model"],
-        "effort": effort,
+        "effort": ROLE_DEFAULT_EFFORT.get(role, INHERIT_EFFORT),
         "family": family,
     }
+
+
+def resolve_seat_effort(
+    catalog: dict[str, Any],
+    seat: dict[str, Any],
+    host_effort: str | None,
+) -> dict[str, Any]:
+    """Resolve `inherit` against `host_effort` (clamping to the model's supported levels)."""
+    out = dict(seat)
+    norm_host = normalize_effort(host_effort)
+    if out.get("mode") == "host":
+        out["effort"] = norm_host
+        out["configured_effort"] = INHERIT_EFFORT
+        out["effort_source"] = "host session"
+        out["worker_flags"] = []
+        return out
+
+    _, mod = find_model_in_catalog(catalog, out["agent"], out.get("model"))
+    supported = list(mod["efforts"]) if mod else []
+    configured = normalize_effort(out.get("effort")) or INHERIT_EFFORT
+    out["configured_effort"] = configured
+    if mod:
+        out["supported_efforts"] = supported
+
+    if configured == INHERIT_EFFORT:
+        if not supported:
+            out["effort"] = None
+            out["effort_source"] = "inherit (model has no effort setting)"
+        elif norm_host:
+            resolved = pick_effort(supported, norm_host, mod.get("default_effort") if mod else None)
+            out["effort"] = resolved
+            if resolved == norm_host:
+                out["effort_source"] = f"inherited ({norm_host})"
+            else:
+                out["effort_source"] = f"inherited (clamped from {norm_host} to {resolved})"
+        else:
+            out["effort"] = None
+            out["effort_source"] = "inherit (host effort not passed; using provider default)"
+    else:
+        out["effort"] = configured
+        out["effort_source"] = "explicit"
+
+    out["worker_flags"] = format_worker_flags(out)
+    return out
 
 
 def format_worker_flags(seat: dict[str, Any]) -> list[str]:
@@ -407,15 +455,16 @@ def apply_effort_override(
     seat: dict[str, Any],
     effort: str | None,
 ) -> dict[str, Any]:
-    if not effort:
+    norm = normalize_effort(effort)
+    if not norm:
         return seat
     if seat.get("mode") == "host":
         raise CouncilError("Cannot apply an explicit reasoning effort to a role assigned to 'host'.")
     updated = dict(seat)
-    updated["effort"] = effort
+    updated["effort"] = norm
     ok, err = validate_seat(catalog, updated)
     if not ok:
-        raise CouncilError(err or f"Effort '{effort}' is not valid for {seat.get('agent')}/{seat.get('model')}.")
+        raise CouncilError(err or f"Effort '{norm}' is not valid for {seat.get('agent')}/{seat.get('model')}.")
     return updated
 
 
@@ -425,14 +474,15 @@ def parse_seat_override(
     role: str,
     effort_override: str | None = None,
 ) -> dict[str, Any]:
-    """Parse overrides like 'codex', 'codex:gpt-6.3-astra', 'antigravity/claude-opus-5-5:high', or 'host'."""
+    """Parse overrides like 'codex', 'codex:gpt-6.3-astra', 'antigravity/claude-opus-5-5:inherit', or 'host'."""
     val = raw.strip()
+    norm_override = normalize_effort(effort_override)
     if val.lower() == "host":
-        if effort_override:
+        if norm_override:
             raise CouncilError("Cannot combine 'host' with an explicit reasoning effort override.")
         return {"mode": "host"}
 
-    default_target = ROLE_DEFAULT_EFFORT.get(role, "high")
+    default_target = ROLE_DEFAULT_EFFORT.get(role, INHERIT_EFFORT)
 
     # Exact agent id
     for ag in catalog.get("agents", []):
@@ -441,10 +491,10 @@ def parse_seat_override(
                 raise CouncilError(f"Agent '{val}' is unavailable: {ag.get('error') or 'signed out'}")
             mod = next((m for m in ag["models"] if m["is_default"]), None) or (ag["models"][0] if ag["models"] else None)
             if not mod:
-                if effort_override:
-                    raise CouncilError(f"Agent '{val}' has no listed models to pair with effort '{effort_override}'.")
-                return {"agent": ag["id"], "model": None, "effort": None, "family": infer_family(None, ag["id"])}
-            eff = effort_override or pick_effort(mod["efforts"], default_target, mod["default_effort"])
+                if norm_override and norm_override != INHERIT_EFFORT:
+                    raise CouncilError(f"Agent '{val}' has no listed models to pair with effort '{norm_override}'.")
+                return {"agent": ag["id"], "model": None, "effort": default_target, "family": infer_family(None, ag["id"])}
+            eff = norm_override or default_target
             seat = {"agent": ag["id"], "model": mod["id"], "effort": eff, "family": mod["family"]}
             ok, err = validate_seat(catalog, seat)
             if not ok:
@@ -456,16 +506,12 @@ def parse_seat_override(
     if len(parts) >= 2:
         aid = parts[0]
         mid = parts[1]
-        inline_eff = parts[2] if len(parts) >= 3 else None
-        eff = effort_override or inline_eff
+        inline_eff = normalize_effort(parts[2]) if len(parts) >= 3 else None
+        eff = norm_override or inline_eff or default_target
         seat = {"agent": aid, "model": mid, "effort": eff, "family": infer_family(mid, aid)}
         ok, err = validate_seat(catalog, seat)
         if not ok:
             raise CouncilError(err or f"Invalid seat '{raw}'.")
-        if eff is None:
-            _, mod = find_model_in_catalog(catalog, aid, mid)
-            if mod:
-                seat["effort"] = pick_effort(mod["efforts"], default_target, mod["default_effort"])
         return seat
 
     # Match by model id alone across available agents
@@ -474,7 +520,7 @@ def parse_seat_override(
             continue
         for m in ag["models"]:
             if m["id"] == val:
-                eff = effort_override or pick_effort(m["efforts"], default_target, m["default_effort"])
+                eff = norm_override or default_target
                 seat = {"agent": ag["id"], "model": m["id"], "effort": eff, "family": m["family"]}
                 ok, err = validate_seat(catalog, seat)
                 if not ok:
@@ -486,7 +532,7 @@ def parse_seat_override(
     fam = fam_alias.get(val.lower(), val.lower())
     chosen = choose_best_model_for_family(catalog, fam, role)
     if chosen:
-        return apply_effort_override(catalog, chosen, effort_override)
+        return apply_effort_override(catalog, chosen, norm_override)
 
     raise CouncilError(f"Could not resolve '{raw}' to an available Orca agent, model, or family.")
 
@@ -497,6 +543,7 @@ def resolve_roles(
     *,
     host_agent: str,
     host_model: str | None = None,
+    host_effort: str | None = None,
     default_guest: str | None = None,
     default_guest_effort: str | None = None,
     reviewer: str | None = None,
@@ -654,16 +701,11 @@ def resolve_roles(
     def decorate(seat: dict[str, Any] | None) -> dict[str, Any] | None:
         if seat is None:
             return None
-        out = dict(seat)
-        out["worker_flags"] = format_worker_flags(out)
-        if out.get("mode") != "host" and out.get("agent") and out.get("model"):
-            _, mod = find_model_in_catalog(catalog, out["agent"], out["model"])
-            if mod:
-                out["supported_efforts"] = mod["efforts"]
-        return out
+        return resolve_seat_effort(catalog, seat, host_effort)
 
     return {
         "available_families": avail_families,
+        "host_effort": normalize_effort(host_effort),
         "host": decorate(host_seat),
         "planner": decorate(host_seat),
         "default_guest": decorate(default_guest_seat),
@@ -846,27 +888,28 @@ def apply_config_set(
             out["roles"][role] = {"mode": "host"}
         else:
             existing = out["roles"].get(role)
+            norm_eff = normalize_effort(effort)
             # Support updating ONLY --effort on an already-configured non-host role
-            if not agent and not model and effort:
+            if not agent and not model and norm_eff:
                 if not isinstance(existing, dict) or existing.get("mode") == "host" or not existing.get("agent"):
                     raise CouncilError(
                         f"Role '{role}' has no saved model yet. Pass --agent and --model along with --effort."
                     )
-                if not existing.get("model"):
+                if not existing.get("model") and norm_eff != INHERIT_EFFORT:
                     raise CouncilError(
                         f"Role '{role}' has no saved model id. Pass --model along with --effort."
                     )
                 seat = dict(existing)
-                seat["effort"] = effort
+                seat["effort"] = norm_eff
             else:
                 if not agent:
                     raise CouncilError("--agent is required when setting a role (or pass --host / --clear / --effort for an existing role).")
-                if effort and not model:
+                if norm_eff and norm_eff != INHERIT_EFFORT and not model:
                     raise CouncilError("--effort requires --model.")
                 seat = {
                     "agent": agent,
                     "model": model,
-                    "effort": effort,
+                    "effort": norm_eff or ROLE_DEFAULT_EFFORT.get(role, INHERIT_EFFORT),
                     "family": infer_family(model, agent),
                 }
 
@@ -874,14 +917,6 @@ def apply_config_set(
                 ok, err = validate_seat(catalog, seat)
                 if not ok:
                     raise CouncilError(err or "Seat validation failed.")
-                if seat.get("model") and not seat.get("effort"):
-                    _, mod = find_model_in_catalog(catalog, seat["agent"], seat["model"])
-                    if mod and mod["efforts"]:
-                        seat["effort"] = pick_effort(
-                            mod["efforts"],
-                            ROLE_DEFAULT_EFFORT.get(role, "high"),
-                            mod["default_effort"],
-                        )
             out["roles"][role] = seat
 
     out["updated_at"] = now_iso()
@@ -941,6 +976,7 @@ def cmd_roles(args: argparse.Namespace) -> dict[str, Any]:
         cfg,
         host_agent=args.host_agent,
         host_model=args.host_model,
+        host_effort=args.host_effort,
         default_guest=args.default_guest,
         default_guest_effort=args.default_guest_effort,
         reviewer=args.reviewer,
@@ -1058,7 +1094,7 @@ def build_parser() -> argparse.ArgumentParser:
     c_set.add_argument("--role", choices=ROLES, default=None)
     c_set.add_argument("--agent", default=None)
     c_set.add_argument("--model", default=None)
-    c_set.add_argument("--effort", default=None, help="Per-role reasoning effort supported by that model")
+    c_set.add_argument("--effort", default=None, help="Per-role reasoning effort ('inherit' or a level supported by that model)")
     c_set.add_argument("--host", action="store_true", help="Assign builder to current host")
     c_set.add_argument("--clear", action="store_true", help="Remove saved assignment for --role")
     c_set.add_argument("--same-family-ok", choices=("on", "off"), default=None)
@@ -1067,6 +1103,7 @@ def build_parser() -> argparse.ArgumentParser:
     roles_p = sub.add_parser("roles", help="Resolve cross-family council lineup for a run")
     roles_p.add_argument("--host-agent", required=True, help="Current Orca agent id (e.g. antigravity, codex, claude)")
     roles_p.add_argument("--host-model", default=None, help="Current session model id (e.g. gemini-4-neon)")
+    roles_p.add_argument("--host-effort", default=None, help="Current session reasoning effort (used to resolve 'inherit')")
     roles_p.add_argument("--default-guest", default=None)
     roles_p.add_argument("--default-guest-effort", default=None)
     roles_p.add_argument("--reviewer", default=None)

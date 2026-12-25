@@ -16,11 +16,11 @@ Full cross-family workflow for high-stakes changes: auth, data models, concurren
 Run once before Phase 2 (and again if authorship changes later):
 
 ```text
-python3 HELPER roles --host-agent <agent> --host-model <model> \
-  [--reviewer <seat>] [--reviewer-effort <level>] \
-  [--builder <seat>] [--builder-effort <level>] \
-  [--inspector <seat>] [--inspector-effort <level>] \
-  [--tiebreaker <seat>] [--tiebreaker-effort <level>]
+python3 HELPER roles --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
+  [--reviewer <seat>] [--reviewer-effort <inherit|level>] \
+  [--builder <seat>] [--builder-effort <inherit|level>] \
+  [--inspector <seat>] [--inspector-effort <inherit|level>] \
+  [--tiebreaker <seat>] [--tiebreaker-effort <inherit|level>]
 ```
 
 Echo the resolved lineup and tunables in one block before starting:

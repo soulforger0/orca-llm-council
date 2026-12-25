@@ -43,25 +43,25 @@ Open a new Orca chat session to load `/orca-council` and `/setup-orca-council`.
 
 Run `/setup-orca-council` (or `/orca-council setup`). The setup skill queries live Orca models and lets you choose **both the model and the reasoning budget (effort) independently for each role** (`default_guest`, `reviewer`, `builder`, `inspector`, and `tiebreaker`). Every choice is validated against that exact model's live supported efforts and saved to `~/.agents/orca-council.json`.
 
-For example, you can run `default_guest` on a fast model at `low` or `medium` effort for quick second opinions while setting `reviewer` to `gpt-6.3-astra` at `xhigh` or `max` effort and `inspector` to `claude-opus-5-5` at `high` effort.
+The default reasoning effort for every role is **`inherit`**, which tracks your current session's reasoning effort and clamps automatically to the highest level a guest model supports (for example, `xhigh` passes through to `codex/gpt-6.3-astra` and clamps to `high` on `antigravity/claude-opus-5-5`). You can override any individual role to a fixed effort (`low`, `medium`, `high`, `xhigh`, `max`, etc.) whenever you want faster second opinions or deeper reviews.
 
 | Role | Purpose | Default |
 |---|---|---|
 | `host` / `planner` | Current session owning requirements, shared files, arbitration, and proof checks. | Current Orca session |
-| `default_guest` | Guest for Ask, Back and forth, and Hand-off. | First available family outside host (`medium`) |
-| `reviewer` | Independent plan reviewer in the Loop. | Saved `reviewer`, or outside host family (`high`) |
+| `default_guest` | Guest for Ask, Back and forth, and Hand-off. | First available family outside host (`inherit`) |
+| `reviewer` | Independent plan reviewer in the Loop. | Saved `reviewer`, or outside host family (`inherit`) |
 | `builder` | Implements the approved plan in the Loop. | `host`, or delegated worker in `new-child` |
-| `inspector` | Fresh post-build code inspector. | Cold third family when available (`high`), never builder family |
-| `tiebreaker` | Technical tie-break at round cap or `/orca-council challenge`. | Unused family outside host and reviewer (`high`) |
+| `inspector` | Fresh post-build code inspector. | Cold third family when available (`inherit`), never builder family |
+| `tiebreaker` | Technical tie-break at round cap or `/orca-council challenge`. | Unused family outside host and reviewer (`inherit`) |
 
 You can also inspect or set any role's model and reasoning effort from the terminal:
 
 ```bash
 python3 skills/orca-council/scripts/council.py discover
 python3 skills/orca-council/scripts/council.py config show
-python3 skills/orca-council/scripts/council.py config set --role reviewer --agent codex --model gpt-6.3-astra --effort xhigh
+python3 skills/orca-council/scripts/council.py config set --role reviewer --agent codex --model gpt-6.3-astra --effort inherit
 python3 skills/orca-council/scripts/council.py config set --role default_guest --agent codex --model gpt-6.2-sol --effort medium
-python3 skills/orca-council/scripts/council.py config set --role inspector --agent antigravity --model claude-opus-5-5 --effort high
+python3 skills/orca-council/scripts/council.py config set --role inspector --agent antigravity --model claude-opus-5-5 --effort inherit
 # Adjust only a role's reasoning effort later without changing its model:
 python3 skills/orca-council/scripts/council.py config set --role reviewer --effort max
 ```
@@ -122,7 +122,7 @@ Run this once in any Orca chat, or whenever you sign in to a new provider:
 What happens:
 
 1. The skill runs `council.py discover` and lists every signed-in agent, model, family, and exact supported effort levels, plus any signed-out agent.
-2. For each role (`default_guest`, `reviewer`, `builder`, `inspector`, `tiebreaker`), you pick a model (or `host` for `builder`) and pick that role's reasoning effort from the exact levels that model supports.
+2. For each role (`default_guest`, `reviewer`, `builder`, `inspector`, `tiebreaker`), you pick a model (or `host` for `builder`) and pick either `inherit` (the default, matching your current session's reasoning effort) or a fixed level from the exact efforts that model supports.
 3. Every role is validated against live Orca models and saved independently to `~/.agents/orca-council.json`.
 
 ### 2. Blind second opinion (Ask)

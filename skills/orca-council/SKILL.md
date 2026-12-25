@@ -37,7 +37,7 @@ Plain language triggers the lowest level that fits the request.
 
 ## Roles and model discovery
 
-Every seat is a tuple of `(agent, model, effort, family)`. Each role stores its own model and reasoning effort independently in `~/.agents/orca-council.json`, configured with `/setup-orca-council`.
+Every seat is a tuple of `(agent, model, effort, family)`. Each role stores its own model and reasoning effort independently in `~/.agents/orca-council.json`, configured with `/setup-orca-council`. The default effort for every role is `inherit`, which tracks the current host session's reasoning effort and clamps automatically if a guest model does not support that level.
 
 | Role | Purpose | Default |
 |---|---|---|
@@ -51,15 +51,15 @@ Every seat is a tuple of `(agent, model, effort, family)`. Each role stores its 
 Before dispatching any worker, resolve the lineup against live Orca availability:
 
 ```text
-python3 HELPER roles --host-agent <agent> --host-model <model> \
-  [--default-guest <seat>] [--default-guest-effort <level>] \
-  [--reviewer <seat>] [--reviewer-effort <level>] \
-  [--builder <seat>] [--builder-effort <level>] \
-  [--inspector <seat>] [--inspector-effort <level>] \
-  [--tiebreaker <seat>] [--tiebreaker-effort <level>]
+python3 HELPER roles --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
+  [--default-guest <seat>] [--default-guest-effort <inherit|level>] \
+  [--reviewer <seat>] [--reviewer-effort <inherit|level>] \
+  [--builder <seat>] [--builder-effort <inherit|level>] \
+  [--inspector <seat>] [--inspector-effort <inherit|level>] \
+  [--tiebreaker <seat>] [--tiebreaker-effort <inherit|level>]
 ```
 
-Any seat override also accepts inline `agent/model:effort` (for example `codex/gpt-6.3-astra:xhigh`).
+Pass `--host-effort` whenever your current session's reasoning effort is known (for example `low`, `medium`, `high`, or `xhigh`) so any role set to `inherit` receives the matching effort. Any seat override also accepts inline `agent/model:effort` (for example `codex/gpt-6.3-astra:xhigh` or `codex/gpt-6.3-astra:inherit`).
 
 Read the JSON output:
 
