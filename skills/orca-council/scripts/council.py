@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import fnmatch
 import hashlib
 import json
 import os
@@ -355,6 +356,28 @@ def load_config(*, strict: bool = True) -> dict[str, Any]:
             raise CouncilError(f"Invalid 'roles' in {path}: expected JSON object.")
         raw_roles = {}
 
+    raw_disabled_models = data.get("disabled_models", [])
+    if raw_disabled_models is None:
+        raw_disabled_models = []
+    elif not isinstance(raw_disabled_models, list) or not all(isinstance(x, str) and x.strip() for x in raw_disabled_models):
+        if strict:
+            raise CouncilError(f"Invalid 'disabled_models' in {path}: expected list of non-empty strings.")
+        raw_disabled_models = []
+
+    raw_disabled_families = data.get("disabled_families", [])
+    if raw_disabled_families is None:
+        raw_disabled_families = []
+    elif not isinstance(raw_disabled_families, list) or not all(isinstance(x, str) and x.strip() for x in raw_disabled_families):
+        if strict:
+            raise CouncilError(f"Invalid 'disabled_families' in {path}: expected list of non-empty strings.")
+        raw_disabled_families = []
+
+    norm_disabled_models = sorted({x.strip() for x in raw_disabled_models})
+    norm_disabled_families = sorted({
+        FAMILY_ALIASES.get(x.strip().lower(), x.strip().lower())
+        for x in raw_disabled_families
+    })
+
     migrated: dict[str, Any] = {}
     for role in ROLES:
         if role in raw_roles and isinstance(raw_roles[role], dict):
@@ -370,12 +393,89 @@ def load_config(*, strict: bool = True) -> dict[str, Any]:
     if "chair" not in migrated and isinstance(raw_roles.get("tiebreaker"), dict):
         migrated["chair"] = raw_roles["tiebreaker"]
 
-    return {
+    out_cfg: dict[str, Any] = {
         "version": CONFIG_VERSION,
         "same_family_ok": raw_same_family,
         "roles": migrated,
-        **({"updated_at": data["updated_at"]} if data.get("updated_at") else {}),
     }
+    if norm_disabled_models:
+        out_cfg["disabled_models"] = norm_disabled_models
+    if norm_disabled_families:
+        out_cfg["disabled_families"] = norm_disabled_families
+    if data.get("updated_at"):
+        out_cfg["updated_at"] = data["updated_at"]
+    return out_cfg
+
+
+def is_model_disabled(
+    agent_id: str,
+    model_id: str,
+    family: str,
+    config: dict[str, Any],
+) -> bool:
+    """Return True if `(agent_id, model_id, family)` is excluded by config."""
+    disabled_fams = {
+        FAMILY_ALIASES.get(str(f).strip().lower(), str(f).strip().lower())
+        for f in (config.get("disabled_families") or [])
+        if str(f).strip()
+    }
+    if family and family.lower() in disabled_fams:
+        return True
+    full_id = f"{agent_id}/{model_id}"
+    for pattern in (config.get("disabled_models") or []):
+        pat = str(pattern).strip()
+        if not pat:
+            continue
+        if "/" in pat:
+            if fnmatch.fnmatchcase(full_id.lower(), pat.lower()):
+                return True
+        else:
+            if fnmatch.fnmatchcase(model_id.lower(), pat.lower()):
+                return True
+    return False
+
+
+def filter_catalog_by_config(
+    catalog: dict[str, Any],
+    config: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Return a filtered catalog excluding models/families disabled in config."""
+    disabled_models = config.get("disabled_models") or []
+    disabled_families = config.get("disabled_families") or []
+    if not disabled_models and not disabled_families:
+        return catalog, []
+
+    agents_out: list[dict[str, Any]] = []
+    families: dict[str, list[dict[str, Any]]] = {}
+    excluded: list[str] = []
+
+    for ag in catalog.get("agents", []):
+        aid = ag["id"]
+        kept_models: list[dict[str, Any]] = []
+        for m in ag.get("models", []):
+            if is_model_disabled(aid, m["id"], m.get("family", ""), config):
+                excluded.append(f"{aid}/{m['id']}")
+                continue
+            kept_models.append(m)
+            if ag.get("available"):
+                families.setdefault(m["family"], []).append({
+                    "agent": aid,
+                    "model": m["id"],
+                    "label": m["label"],
+                    "efforts": m["efforts"],
+                    "default_effort": m["default_effort"],
+                    "is_default": m["is_default"],
+                })
+        ag_copy = dict(ag)
+        ag_copy["models"] = kept_models
+        ag_copy["available"] = bool(ag.get("available")) and bool(kept_models)
+        agents_out.append(ag_copy)
+
+    filtered = dict(catalog)
+    filtered["agents"] = agents_out
+    filtered["available_families"] = sorted(families.keys())
+    filtered["models_by_family"] = families
+    return filtered, sorted(excluded)
 
 
 def find_model_in_catalog(
@@ -763,6 +863,7 @@ def resolve_roles(
     used_families: list[str] | set[str] | None = None,
     challenged_family: str | None = None,
 ) -> dict[str, Any]:
+    catalog, excluded_models = filter_catalog_by_config(catalog, config)
     same_family_ok = bool(config.get("same_family_ok"))
     host_family = infer_family(host_model, host_agent)
     host_seat = {
@@ -1163,6 +1264,7 @@ def resolve_roles(
         "same_family": same_family_roles,
         "overlaps": overlaps,
         "warnings": warnings,
+        **({"excluded_models": excluded_models} if excluded_models else {}),
     }
 
 
@@ -1907,6 +2009,7 @@ def build_research_plan(
         "same_family": roles_res["same_family"],
         "overlaps": plan_overlaps,
         "warnings": plan_warnings,
+        **({"excluded_models": roles_res["excluded_models"]} if roles_res.get("excluded_models") else {}),
     }
     if norm_brief_spec is not None:
         out["brief_spec"] = norm_brief_spec
@@ -3168,8 +3271,12 @@ def apply_config_set(
     as_host: bool = False,
     clear: bool = False,
     same_family_ok: str | None = None,
+    disable_models: list[str] | None = None,
+    enable_models: list[str] | None = None,
+    disable_families: list[str] | None = None,
+    enable_families: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Mutate a copy of `cfg` with per-role model and/or reasoning-effort settings."""
+    """Mutate a copy of `cfg` with per-role model/effort settings and model/family exclusions."""
     out = json.loads(json.dumps(cfg))
     out["version"] = CONFIG_VERSION
     out.setdefault("roles", {})
@@ -3177,6 +3284,36 @@ def apply_config_set(
 
     if same_family_ok is not None:
         out["same_family_ok"] = same_family_ok == "on"
+
+    cur_dm = {str(x).strip() for x in (out.get("disabled_models") or []) if str(x).strip()}
+    for item in (disable_models or []):
+        tok = item.strip()
+        if tok:
+            cur_dm.add(tok)
+    for item in (enable_models or []):
+        tok = item.strip()
+        cur_dm = {x for x in cur_dm if x.lower() != tok.lower()}
+    if cur_dm:
+        out["disabled_models"] = sorted(cur_dm)
+    else:
+        out.pop("disabled_models", None)
+
+    cur_df = {
+        FAMILY_ALIASES.get(str(x).strip().lower(), str(x).strip().lower())
+        for x in (out.get("disabled_families") or [])
+        if str(x).strip()
+    }
+    for item in (disable_families or []):
+        tok = FAMILY_ALIASES.get(item.strip().lower(), item.strip().lower())
+        if tok:
+            cur_df.add(tok)
+    for item in (enable_families or []):
+        tok = FAMILY_ALIASES.get(item.strip().lower(), item.strip().lower())
+        cur_df.discard(tok)
+    if cur_df:
+        out["disabled_families"] = sorted(cur_df)
+    else:
+        out.pop("disabled_families", None)
 
     if role:
         if role not in ROLES:
@@ -3214,6 +3351,12 @@ def apply_config_set(
                     "family": infer_family(model, agent),
                 }
 
+            if seat.get("model") and is_model_disabled(seat["agent"], seat["model"], seat["family"], out):
+                raise CouncilError(
+                    f"Seat '{seat['agent']}/{seat['model']}' is excluded by disabled_models/disabled_families. "
+                    "Re-enable it first or choose another model."
+                )
+
             if catalog is not None:
                 ok, err = validate_seat(catalog, seat)
                 if not ok:
@@ -3236,7 +3379,8 @@ def cmd_config_show(args: argparse.Namespace) -> dict[str, Any]:
         "config": cfg,
     }
     if not args.offline:
-        catalog = discover_live(args.orca_cli, args.worktree)
+        raw_catalog = discover_live(args.orca_cli, args.worktree)
+        catalog, excluded_models = filter_catalog_by_config(raw_catalog, cfg)
         checks = {}
         for role, seat in (cfg.get("roles") or {}).items():
             ok, err = validate_seat(catalog, seat)
@@ -3248,12 +3392,14 @@ def cmd_config_show(args: argparse.Namespace) -> dict[str, Any]:
             checks[role] = {"valid": ok, "error": err, "supported_efforts": supported}
         out["validation"] = checks
         out["available_families"] = catalog["available_families"]
+        if excluded_models:
+            out["excluded_models"] = excluded_models
     return out
 
 
 def cmd_config_set(args: argparse.Namespace) -> dict[str, Any]:
     cfg = load_config(strict=True)
-    catalog = discover_live(args.orca_cli, args.worktree) if not args.no_validate else None
+    catalog = discover_live(args.orca_cli, args.worktree) if (not args.no_validate and args.role and not args.clear and not args.host) else None
     updated = apply_config_set(
         cfg,
         catalog,
@@ -3264,6 +3410,10 @@ def cmd_config_set(args: argparse.Namespace) -> dict[str, Any]:
         as_host=args.host,
         clear=args.clear,
         same_family_ok=args.same_family_ok,
+        disable_models=args.disable_model,
+        enable_models=args.enable_model,
+        disable_families=args.disable_family,
+        enable_families=args.enable_family,
     )
     save_json_atomic(config_path(), updated)
     return {"saved": True, "config_path": str(config_path()), "config": updated}
@@ -3518,6 +3668,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_set.add_argument("--host", action="store_true", help="Assign chair to current host")
     c_set.add_argument("--clear", action="store_true", help="Remove saved assignment for --role")
     c_set.add_argument("--same-family-ok", choices=("on", "off"), default=None)
+    c_set.add_argument("--disable-model", action="append", default=None, help="Exclude a model or glob from auto-selection (e.g. antigravity/claude-*)")
+    c_set.add_argument("--enable-model", action="append", default=None, help="Remove an entry from disabled_models")
+    c_set.add_argument("--disable-family", action="append", default=None, help="Exclude an entire vendor family from auto-selection (e.g. anthropic)")
+    c_set.add_argument("--enable-family", action="append", default=None, help="Remove a family from disabled_families")
     c_set.add_argument("--no-validate", action="store_true", help="Skip live Orca validation (testing only)")
 
     roles_p = sub.add_parser("roles", help="Resolve cross-family council seats and research panel")

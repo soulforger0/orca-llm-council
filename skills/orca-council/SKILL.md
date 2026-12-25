@@ -129,6 +129,8 @@ When the user challenges a specific claim or unresolved deadlock:
 ## Universal rules
 
 - **All council turns are read-only and advisory.** Guests never modify project files, commit, push, or take external write actions.
+- **Aim for zero user input during a council run.** Never pause for plan approval before launching workers; state sensible assumptions in 1-2 lines and run end-to-end. Whenever user input is genuinely unavoidable (such as `/setup-orca-council`, a quorum/quota failure, or an unresolvable value fork), ALWAYS use a structured **multiple-choice selection with one free-text option** (`ask_question` / `AskUserQuestion` / `AskQuestion` with `(Recommended)` first, where the UI adds free-text `Other`; or numbered options plus a final free-text option when no picker tool exists).
+- **Respect model and family exclusions.** `disabled_models` and `disabled_families` in `~/.agents/orca-council.json` exclude quota-limited or unwanted models (such as `antigravity/claude-*`) from automatic seat selection.
 - **Every loop has a hard cap.** Never fake agreement when a cap is reached; present both sides with evidence.
 - **Guests do not spawn guests.** A dispatched council worker answers directly and never starts nested council workers.
 

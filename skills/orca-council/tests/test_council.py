@@ -1043,6 +1043,49 @@ class TestCouncil(unittest.TestCase):
             with self.assertRaises(council.CouncilError):
                 council.cmd_validate_review(args)
 
+    def test_disabled_models_and_families_exclude_from_roles_and_plan(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        cfg = council.apply_config_set(cfg, None, disable_models=["antigravity/claude-*"])
+        self.assertEqual(cfg["disabled_models"], ["antigravity/claude-*"])
+
+        # Attempting to assign a disabled model fails clearly
+        with self.assertRaises(council.CouncilError):
+            council.apply_config_set(
+                cfg, self.catalog, role="critic", agent="antigravity", model="claude-opus-5-5", effort="high"
+            )
+
+        # Hosting on google with antigravity/claude-* disabled resolves cleanly to 2-family (google + openai)
+        roles = council.resolve_roles(
+            self.catalog, cfg, host_agent="antigravity", host_model="gemini-4-neon", host_effort="high"
+        )
+        self.assertEqual(roles["available_families"], ["openai", "google"])
+        self.assertEqual(roles["researcher"]["family"], "openai")
+        self.assertEqual(roles["critic"]["family"], "openai")
+        self.assertIn("antigravity/claude-opus-5-5", roles["excluded_models"])
+
+        plan = council.build_research_plan(
+            self.catalog, cfg, host_agent="antigravity", host_model="gemini-4-neon", host_effort="high"
+        )
+        self.assertEqual(plan["total_families"], 2)
+        self.assertEqual(plan["review_mode"], "peer_rotation")
+        self.assertNotIn("anthropic", {s["author_family"] for s in plan["slots"]})
+        self.assertNotIn("anthropic", {r["reviewer_family"] for r in plan["review_plan"]})
+
+        # Re-enabling removes the exclusion cleanly
+        cfg2 = council.apply_config_set(cfg, None, enable_models=["antigravity/claude-*"])
+        self.assertNotIn("disabled_models", cfg2)
+
+        # Disabling by family alias ('claude' -> 'anthropic') works identically
+        cfg_fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}}, None, disable_families=["claude"]
+        )
+        self.assertEqual(cfg_fam["disabled_families"], ["anthropic"])
+        roles_fam = council.resolve_roles(
+            self.catalog, cfg_fam, host_agent="codex", host_model="gpt-6.3-astra"
+        )
+        self.assertEqual(roles_fam["available_families"], ["openai", "google"])
+        self.assertEqual(roles_fam["default_guest"]["family"], "google")
+
 
 if __name__ == "__main__":
     unittest.main()

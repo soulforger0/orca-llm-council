@@ -55,9 +55,10 @@ Use **Research** for complex, open-ended, or high-stakes questions where one mod
    - **3 families (`H, B, C`):** `H` chairs (non-author when `chair=host`); `B` and `C` author blindly and cross-review only the other family. Passing `--reserved-critic` holds `C` as a dedicated whole-report critic (1 outside author with scaled feasible quorum by default, or pass `--slots 2` for host co-authoring with disclosed `host_chair_author_overlap`). If 3 slots are requested, `H` takes `slot-3`, reviewers rotate with zero self-review, and chair overlap is disclosed.
    - **4+ families (`H, B, C, D...`):** `H` chairs, the configured/overridden `critic` (when distinct from `host` and `researcher`) is reserved as whole-report critic first, and the remaining outside families investigate Stage 1.
 
-4. **Single merged pre-flight checkpoint (only when needed):**
-   - If values dependence is high with missing constraints, routing is ambiguous, or the plan is `deep` with 3+ workers, ask **one compact batch** combining at most 2-3 constraint questions (with sensible defaults) alongside the Workflow Plan table so the user can reply "use defaults" or adjust in seconds.
-   - Otherwise state your assumptions in 2 lines, print the concise **Workflow Plan** table (`stage`, `slot/track`, `role -> agent / model / effort / family`, `reviewer`, and any disclosed `overlaps`), and proceed immediately.
+4. **Proceed immediately without plan approval (zero-input default):**
+   - **Aim for zero user input during a council run.** Never pause to ask the user to approve the Research plan or answer clarifying questions before launching Stage 1.
+   - If constraints or preferences (such as horizon, risk tolerance, or currency) are unspecified, pick sensible defaults, state them in 1-2 lines alongside the concise **Workflow Plan** table (`stage`, `slot/track`, `role -> agent / model / effort / family`, `reviewer`, and any disclosed `overlaps`), and **proceed immediately to Stage 1**. Express value-dependent forks as conditional rules in the final Decision Brief rather than interrupting mid-run.
+   - If user input is ever genuinely unavoidable (for example a quorum breach or provider quota failure), always present a structured **multiple-choice selection with a free-text option** (using `ask_question` / `AskUserQuestion` / `AskQuestion`, which adds the free-text `Other` input automatically; or numbered options with `(Recommended)` first plus a final free-text option when no picker tool exists).
 
 5. **Initialize persistent run state (`council.py run init`):**
 
@@ -102,7 +103,7 @@ Use **Research** for complex, open-ended, or high-stakes questions where one mod
     ORCA orchestration worker-start --environment local --task <failed_task_id> --retry-of <dispatch_id> --json
     ```
 
-  - **Provider quota limit (`usageLimitReached`):** do NOT retry the same quota-exhausted seat and NEVER silently switch providers or models. Record `--status quota_blocked`, report the exact error and reset time (`resetsAt` if provided), and let the user choose: wait, reassign the slot to another seat, or degrade cleanly (e.g., 3-family -> 2-family peer rotation with host authoring blind). Confirm worker stop (`ORCA orchestration worker-stop --dispatch <id>`) only after user approval (avoid stopping before offering wait).
+  - **Provider quota limit (`usageLimitReached`):** do NOT retry the same quota-exhausted seat and NEVER silently switch providers or models. Record `--status quota_blocked`, report the exact error and reset time (`resetsAt` if provided), and present a **multiple-choice selection (with a free-text `Other` option)** so the user can choose in one click: degrade cleanly (for example 3-family -> 2-family peer rotation with host authoring blind), reassign the slot to another seat, or wait. Confirm worker stop (`ORCA orchestration worker-stop --dispatch <id>`) only after user choice.
 - **Atomic mid-run replanning (`council.py run replan`):** After user approval to reassign or drop a slot, run:
 
   ```text
@@ -111,7 +112,7 @@ Use **Research** for complex, open-ended, or high-stakes questions where one mod
   ```
 
   This allocates a fresh **attempt-specific memo path** (`stage1/<slot>-a<attempt>.md`) so delayed writes from an old attempt cannot collide, recomputes a zero-self-review `review_plan` (excluding replaced/failed families) and feasible `quorum`, bumps `plan_revision`, marks prior critiques stale, and discloses `lost_blindness` if `--blind false` (e.g. when the host already read a sibling memo before taking over a slot).
-- **Quorum gate:** If `quorum_met` is false, record `--stage halted_quorum` (resumable), report the exact failure per slot, and ask the user whether to retry, replan, or continue degraded. If `quorum_met` is true with a dropped non-essential slot, proceed and name the missing coverage in the Decision Brief.
+- **Quorum gate:** If `quorum_met` is false, record `--stage halted_quorum` (resumable), report the exact failure per slot, and present a **multiple-choice selection (with a free-text `Other` option)** to retry, replan, or continue degraded. If `quorum_met` is true with a dropped non-essential slot, proceed and name the missing coverage in the Decision Brief.
 
 ## Stage 2: Per-reviewer isolated anonymous critique (when enabled)
 
@@ -169,7 +170,7 @@ Compare the Git snapshot (`HELPER snapshot --compare`) if in a Git repo, de-anon
 
 ## Worked example: `"should we buy gold under current economic climate"` (3 families)
 
-1. **Stage 0 (Classify, lenses, plan & init):** Host applies the Deletion Test to define 2 disjoint lenses + 2 shared decision questions, merges 3 quick constraint defaults (3-5 year horizon, USD investor, hedge vs return goal) with `council.py plan --topology hybrid --depth deep`:
+1. **Stage 0 (Classify, lenses, plan & init):** Host applies the Deletion Test to define 2 disjoint lenses + 2 shared decision questions, states 3 concise default assumptions (3-5 year horizon, USD investor, hedge vs return goal) alongside the Workflow Plan from `council.py plan --topology hybrid --depth deep`, and proceeds immediately without pausing for approval:
    - `chair`: `host` (`antigravity / gemini-4-neon`, `google`, non-author).
    - `slot-1` (`researcher`, `codex / gpt-6.3-astra / high`, `openai`): Real-yield & macro-regime lens (10Y TIPS, Fed path, USD) + shared decision questions.
    - `slot-2` (`investigator`, `antigravity / claude-opus-5-5 / high`, `anthropic`): Sovereign demand, bear-case drawdown & opportunity-cost lens (central bank tonnage, geopolitical premia, T-bills/TIPS/equities) + shared decision questions.

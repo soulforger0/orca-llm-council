@@ -66,6 +66,8 @@ python3 skills/orca-council/scripts/council.py config set --role critic --agent 
 python3 skills/orca-council/scripts/council.py config set --role chair --host
 # Adjust only a role's reasoning effort later without changing its model:
 python3 skills/orca-council/scripts/council.py config set --role researcher --effort max
+# Exclude quota-limited third-party models from auto-selection (supports globs):
+python3 skills/orca-council/scripts/council.py config set --disable-model "antigravity/claude-*"
 ```
 
 ## Slash commands and modes
@@ -155,7 +157,7 @@ Ask an open-ended research or investment question:
 
 What happens dynamically:
 
-1. **Stage 0 (Classify, plan, and initialize):** the host merges at most 2 to 3 quick constraint defaults (time horizon, hedge vs return goal, currency) with the generated plan from `council.py plan --topology hybrid --depth deep`, then runs `council.py run init` to create `<run_dir>/state.json`:
+1. **Stage 0 (Classify, lenses, plan, and initialize -- zero-approval default):** the host states sensible default assumptions in 1-2 lines alongside the Workflow Plan from `council.py plan --topology hybrid --depth deep`, runs `council.py run init` to create `<run_dir>/state.json`, and launches Stage 1 immediately without pausing for plan approval:
    - **Stage 1 (Parallel tracks, blind, file-first):**
      - Slot 1 (`researcher`, e.g. `codex / gpt-6.3-astra / high`, `openai`): real yields (10Y TIPS), Fed policy trajectory, inflation expectations, and USD trend + shared decision questions.
      - Slot 2 (`investigator`, e.g. `antigravity / claude-opus-5-5 / high`, `anthropic`): central bank reserve buying, geopolitical risk premia, bear case, drawdown risk, and opportunity cost vs T-bills, TIPS, and equities + shared decision questions.

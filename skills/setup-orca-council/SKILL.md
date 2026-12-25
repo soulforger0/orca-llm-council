@@ -57,13 +57,16 @@ Flag three checks clearly:
 - **Chair overlap check:** if `chair` is pinned to an external model and either host preview reports `chair_author_overlap` or `chair_reviewer_overlap`, point it out plainly and recommend switching `chair` to `host` so the synthesizer stays non-authoring in 3+-family runs.
 - **Single-family check:** if only one vendor family is available across all signed-in Orca agents, state that roles will run as fresh same-family sessions (no independent-review credit) and ask whether to save `--same-family-ok on`.
 
-### 3. Pick setup mode, models, and per-role reasoning budgets
+### 3. Pick setup mode, exclusions, models, and per-role reasoning budgets
 
 Each role is configured independently. Never force one global effort across all roles.
 
-Ask the user (using `ask_question`, `AskUserQuestion`, `AskQuestion`, or numbered options if unavailable) how to proceed, putting automatic selection first:
+For every user decision in setup, ALWAYS use structured **multiple-choice selection with one free-text option** (`ask_question`, `AskUserQuestion`, or `AskQuestion`, which adds the free-text `Other` input automatically; or numbered options with `(Recommended)` first plus a final free-text choice when no picker tool exists).
+
+Ask the user how to proceed, putting automatic selection first:
 
 - **(Recommended) Use automatic live cross-family selection** (clears rigid model pins, sets `chair` to `host`, keeps `inherit` effort so every host switch picks optimal outside-family seats with zero `chair_author_overlap`);
+- **Exclude quota-limited models or families** (for example `antigravity/claude-*` when third-party quota is tight or no standalone account is signed in);
 - **Configure all 4 roles individually** (pick exact model and effort per role);
 - **Customize specific roles only** (multi-select from `default_guest`, `researcher`, `critic`, `chair`);
 - **Keep the current lineup as-is**.
@@ -92,6 +95,10 @@ python3 HELPER config set --role researcher --agent <agent> --model <model> --ef
 python3 HELPER config set --role critic --agent <agent> --model <model> --effort <inherit|level>
 python3 HELPER config set --role chair --host
 # or: python3 HELPER config set --role chair --agent <agent> --model <model> --effort <inherit|level>
+# Exclude quota-limited or unwanted models/families from automatic selection:
+python3 HELPER config set --disable-model "antigravity/claude-*"
+# Or re-enable later:
+python3 HELPER config set --enable-model "antigravity/claude-*"
 ```
 
 To change only a role's reasoning budget later without changing its model, run:
