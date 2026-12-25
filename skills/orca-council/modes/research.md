@@ -170,10 +170,10 @@ Cheaper than full Stage 2 peer critique: one outside-family model scans `<run_di
    python3 HELPER audit prepare --run-dir <run_dir> [--keep-open]
    ```
 
-2. Launch the returned `command`, ingest its receipt (`HELPER run ingest-receipts --run-dir <run_dir> --stage audit`), wait for `worker_done`, and validate strictly with `--run-dir <run_dir>` so validation is persisted in `state.json` and advances the run to `audit_done` (required before `run record --stage completed` unless explicitly waived with `--waive-audit-reason`):
+2. Launch the returned `command`, ingest its receipt (`HELPER run ingest-receipts --run-dir <run_dir> --stage audit`), wait for `worker_done`, and validate the `output_path` returned by `audit prepare` with `--run-dir <run_dir>`. Omit `--out` so `validate-review` writes the revision-scoped validated JSON path by default, records validation in `state.json`, and advances the run to `audit_done` (required before `run record --stage completed` unless waived with `--waive-audit-reason`):
 
    ```text
-   python3 HELPER validate-review --schema audit --run-dir <run_dir> --file <run_dir>/audit/audit-result.md --out <run_dir>/audit/audit-validated.json
+   python3 HELPER validate-review --schema audit --run-dir <run_dir> --file <audit_output_path>
    ```
 
 3. Surface the validated `attention` items under **Attention** in the final brief (or `No flags` when `CLEAN`).
@@ -184,7 +184,7 @@ Run Stage 2 cross-family anonymous critique **only** when the user explicitly re
 
 1. Pass `--critique on` (and optionally `--reserved-critic`) to `council.py run init` (or `council.py plan`).
 2. After Stage 1 quorum, run `python3 HELPER stage2 prepare --run-dir <run_dir>` to freeze `label_map`, build isolated per-reviewer packets strictly from `plan.review_plan`, and emit tailored `research-critique` JSON schemas.
-3. Dispatch fresh blind external reviewers (and write any `reviewer_is_host: true` critique), ingest receipts (`--stage stage2`), and validate each output with `python3 HELPER validate-review --schema research --run-dir <run_dir> --critique-id <id> --file <output_path> --out <run_dir>/stage2/<id>-validated.json`.
+3. Dispatch fresh blind external reviewers (and write any `reviewer_is_host: true` critique), ingest receipts (`--stage stage2`), and validate each returned `output_path` with `python3 HELPER validate-review --schema research --run-dir <run_dir> --critique-id <id> --file <output_path>` (omit `--out` so `validate-review` writes the revision-scoped validated JSON path by default and never overwrites prior revision evidence).
 4. Feed the validated findings (`<critique_id>:<finding_id>`) directly into Chair synthesis.
 
 ## Worked example: `"should we buy gold under current economic climate"` (4 dynamic slots, 2 families)

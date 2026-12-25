@@ -6009,6 +6009,29 @@ def record_validated_review(
     raise CouncilError(f"record_validated_review does not support schema '{schema}'.")
 
 
+def _assert_bound_review_file(
+    file_arg: str,
+    bound_path: Any,
+    *,
+    kind: str,
+    context: str,
+) -> None:
+    if not bound_path:
+        return
+    expected_output = Path(str(bound_path)).expanduser().resolve()
+    if file_arg == "-":
+        raise CouncilError(
+            f"Run-bound {kind.lower()} validation requires the prepared output_path file on disk "
+            f"('{expected_output}'), not stdin ('-'), for {context}."
+        )
+    provided_file = Path(file_arg).expanduser().resolve()
+    if provided_file != expected_output:
+        raise CouncilError(
+            f"{kind} input file '{provided_file}' does not match bound output_path "
+            f"'{expected_output}' for {context}."
+        )
+
+
 def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
     expected = [m.strip() for m in (args.expected_memos or "").split(",") if m.strip()] or None
     plan_revision: int | None = None
@@ -6028,16 +6051,12 @@ def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
             raise CouncilError(
                 f"Critique '{args.critique_id}' belongs to stale plan_revision {c_rev} (current: {curr_rev})."
             )
-        if args.file != "-":
-            bound_path = c_entry.get("output_path") or c_entry.get("path")
-            if bound_path:
-                expected_output = Path(str(bound_path)).expanduser().resolve()
-                provided_file = Path(args.file).expanduser().resolve()
-                if provided_file != expected_output:
-                    raise CouncilError(
-                        f"Critique input file '{provided_file}' does not match bound output_path "
-                        f"'{expected_output}' for critique '{args.critique_id}' (plan_revision {curr_rev})."
-                    )
+        _assert_bound_review_file(
+            args.file,
+            c_entry.get("output_path") or c_entry.get("path"),
+            kind="Critique",
+            context=f"critique '{args.critique_id}' (plan_revision {curr_rev})",
+        )
         plan_revision = curr_rev
         attempt_num = int(c_entry.get("attempt") or 1)
         bound_expected = c_entry.get("expected_memos")
@@ -6065,14 +6084,12 @@ def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
                     f"Audit belongs to stale plan_revision {au_rev} (current: {curr_rev}); "
                     "prepare a new audit for the current plan revision first."
                 )
-            if args.file != "-" and au_entry.get("output_path"):
-                expected_output = Path(str(au_entry["output_path"])).expanduser().resolve()
-                provided_file = Path(args.file).expanduser().resolve()
-                if provided_file != expected_output:
-                    raise CouncilError(
-                        f"Audit input file '{provided_file}' does not match bound output_path "
-                        f"'{expected_output}' for plan_revision {curr_rev}."
-                    )
+            _assert_bound_review_file(
+                args.file,
+                au_entry.get("output_path"),
+                kind="Audit",
+                context=f"plan_revision {curr_rev}",
+            )
             attempt_num = int(au_entry.get("audit_attempt") or 1)
             if isinstance(au_entry.get("brief_sha256"), str):
                 brief_sha256 = au_entry["brief_sha256"]

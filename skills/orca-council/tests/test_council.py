@@ -2,6 +2,7 @@
 """Unit tests for scripts/council.py (no network, no live Orca required)."""
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -2686,7 +2688,14 @@ class TestCouncil(unittest.TestCase):
                     "validate-review", "--schema", "audit",
                     "--run-dir", str(rdir), "--file", au1["output_path"],
                 ]))
+            with mock.patch.object(sys, "stdin", io.StringIO(Path(au1["output_path"]).read_text(encoding="utf-8"))):
+                with self.assertRaises(council.CouncilError):
+                    council.cmd_validate_review(parser.parse_args([
+                        "validate-review", "--schema", "audit",
+                        "--run-dir", str(rdir), "--file", "-",
+                    ]))
             self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_audit")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["status"], "dispatched")
 
             Path(au2["output_path"]).write_text(
                 json.dumps({
@@ -2842,7 +2851,15 @@ class TestCouncil(unittest.TestCase):
                     "--run-dir", str(rdir), "--critique-id", cid,
                     "--file", pkt1["output_path"],
                 ]))
+            with mock.patch.object(sys, "stdin", io.StringIO(Path(pkt1["output_path"]).read_text(encoding="utf-8"))):
+                with self.assertRaises(council.CouncilError):
+                    council.cmd_validate_review(parser.parse_args([
+                        "validate-review", "--schema", "research",
+                        "--run-dir", str(rdir), "--critique-id", cid,
+                        "--file", "-",
+                    ]))
             self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_stage2_critiques")
+            self.assertEqual(council.load_run_state(rdir)["critiques"][cid]["status"], "dispatched")
             with self.assertRaises(council.CouncilError):
                 council.record_run_update(rdir, stage="synthesizing")
 
@@ -2869,6 +2886,53 @@ class TestCouncil(unittest.TestCase):
             self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_synthesis")
             synth = council.record_run_update(rdir, stage="synthesizing")
             self.assertEqual(synth["stage"], "synthesizing")
+
+    def test_validate_review_allows_standalone_stdin_without_run_dir(self) -> None:
+        parser = council.build_parser()
+        audit_payload = json.dumps({
+            "auditor_verdict": "CLEAN",
+            "attention": [],
+            "checked": ["Decision Brief"],
+            "limitations": [],
+        })
+        with mock.patch.object(sys, "stdin", io.StringIO(audit_payload)):
+            vr_audit = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit", "--file", "-",
+            ]))
+        self.assertTrue(vr_audit["valid"])
+        self.assertEqual(vr_audit["review"]["auditor_verdict"], "CLEAN")
+
+        research_payload = json.dumps({
+            "summary": "Standalone critique via stdin",
+            "findings": [],
+            "strongest_insights": {"A": "Insight A", "B": "Insight B"},
+            "cruxes": [],
+            "coverage": ["A", "B"],
+            "limitations": [],
+        })
+        with mock.patch.object(sys, "stdin", io.StringIO(research_payload)):
+            vr_research = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--critique-id", "critique-anthropic-on-A-B",
+                "--expected-memos", "A,B",
+                "--file", "-",
+            ]))
+        self.assertTrue(vr_research["valid"])
+        self.assertEqual(vr_research["review"]["summary"], "Standalone critique via stdin")
+
+        debate_payload = json.dumps({
+            "verdict": "APPROVED",
+            "summary": "Standalone debate review via stdin",
+            "findings": [],
+            "coverage": ["Memo A"],
+            "limitations": [],
+        })
+        with mock.patch.object(sys, "stdin", io.StringIO(debate_payload)):
+            vr_debate = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "debate", "--file", "-",
+            ]))
+        self.assertTrue(vr_debate["valid"])
+        self.assertEqual(vr_debate["review"]["verdict"], "APPROVED")
 
 
 if __name__ == "__main__":
