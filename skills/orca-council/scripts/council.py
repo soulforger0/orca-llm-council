@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 import uuid
-from typing import Any
+from typing import Any, NamedTuple
 
 
 CONFIG_VERSION = 3
@@ -2623,8 +2623,7 @@ def _freeze_accepted_stage1(state: dict[str, Any]) -> dict[str, Any]:
     for sid, entry in sorted((state.get("slots") or {}).items()):
         if not isinstance(entry, dict):
             continue
-        eligible, _, _, _ = _slot_is_quorum_eligible(entry)
-        if not eligible or not entry.get("memo_path"):
+        if not _slot_is_quorum_eligible(entry).quorum_eligible or not entry.get("memo_path"):
             continue
         mpath = Path(entry["memo_path"]).resolve()
         frozen[sid] = {
@@ -2907,26 +2906,82 @@ _ERROR_STUB_RE = re.compile(
 )
 _CLAIM_ID_RE = re.compile(r"\bC\d+\b")
 _CLAIM_TYPE_RE = re.compile(r"\b(fact|estimate|assumption|judgment)\b", flags=re.IGNORECASE)
+_MONTH_NAME_PATTERN = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?"
+    r"|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+_MONTH_NAME_RE = re.compile(rf"^{_MONTH_NAME_PATTERN}\.?$", flags=re.IGNORECASE)
+_ISO_DATE_PATTERN = (
+    r"(?<!\d)(?:19|20)\d{2}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01])(?!\d)|(?!-\d)(?!\d))"
+)
+_DAY_NUM_PATTERN = r"(?:0?[1-9]|[12]\d|3[01])"
 _DATE_RE = re.compile(
-    r"\b(?:19|20)\d{2}-\d{2}(?:-\d{2})?\b"
-    r"|\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(?:\d{1,2},?\s+)?(?:19|20)\d{2}\b"
-    r"|\b\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(?:19|20)\d{2}\b"
-    r"|\bas of\s+(?:(?:19|20)\d{2}(?:-\d{2}(?:-\d{2})?)?|Q[1-4]\s*(?:19|20)\d{2}|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(?:\d{1,2},?\s+)?(?:19|20)\d{2})\b",
+    _ISO_DATE_PATTERN
+    + rf"|(?<![A-Za-z0-9]){_MONTH_NAME_PATTERN}\.?\s+(?:{_DAY_NUM_PATTERN},?\s+)?(?:19|20)\d{{2}}(?!\d)"
+    + rf"|(?<!\d){_DAY_NUM_PATTERN}\s+{_MONTH_NAME_PATTERN}\.?\s+(?:19|20)\d{{2}}(?!\d)"
+    + rf"|\bas of\s+(?:(?:19|20)\d{{2}}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?(?!-\d)(?!\d)"
+    + rf"|Q[1-4]\s*(?:19|20)\d{{2}}(?!\d)"
+    + rf"|{_MONTH_NAME_PATTERN}\.?\s+(?:{_DAY_NUM_PATTERN},?\s+)?(?:19|20)\d{{2}}(?!\d))",
     flags=re.IGNORECASE,
 )
-_SOURCE_LOCATOR_RE = re.compile(
-    r"(?i:https?://\S+)"
-    r"|\[[^\]]+\]\([^)\s][^)]*\)"
+_QUARTER_OR_YEAR_RE = re.compile(
+    r"(?<!\d)(?:Q[1-4]\s*)?(?:19|20)\d{2}(?!\d)",
+    flags=re.IGNORECASE,
+)
+_CONCRETE_SOURCE_LOCATOR_RE = re.compile(
+    r"(?i:https?://[a-z0-9][^\s)\]>]*)"
     r"|(?i:[\w./-]+\.(?:py|ts|tsx|js|jsx|md|json|yaml|yml|go|rs|sql|sh|toml))`?(?::\d+|#L\d+|\s*\(L\d+)"
     r"|(?i:\blines?\s+\d+)"
     r"|\b[A-Z]:\d+(?:[-\u2013]\d+)?\b"
-    r"|(?i:\b(?:sources?|citations?|cited|refs?)\s*:\s*\S+)"
-    r"|(?i:\([^)]*\b(?:sources?|arXiv|RFC|SEC|BLS|Fed|FRED|IMF|BIS|OECD|docs|documentation|report|paper|cookbook|announcement|filing|release|benchmark|study|survey|spec)\b[^)]*\))"
-    r"|\bper\s+(?!Q\d+\b)[A-Z][\w.-]+"
     r"|(?i:\([^)]*\bet\s+al\.?\b[^)]*\))"
-    r"|(?i:\b(?:arXiv:\d|RFC\s+\d+|doi:\S+))"
+    r"|(?i:\b(?:arXiv:\d|RFC\s+\d+|doi:10\.\d+/\S+))"
     r"|(?i:\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|gov|edu|io|ai|net|to)\b)"
 )
+_PAREN_SOURCE_REF_RE = re.compile(
+    r"\([^)]*\b(?:arXiv|RFC|SEC|BLS|Fed|FRED|IMF|BIS|OECD|docs|documentation|report|paper|cookbook|announcement|filing|release|benchmark|study|survey|spec)\b[^)]*\)",
+    flags=re.IGNORECASE,
+)
+_MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s][^)]*)\)")
+_PER_SOURCE_RE = re.compile(r"\bper\s+(?!Q\d+\b)([A-Z][\w./-]+)")
+_SOURCE_LABEL_RE = re.compile(
+    r"\b(?:sources?|citations?|cited|refs?)\b[*_`]*[ \t]*:[ \t]*[*_`]*([^;\r\n|\)\]]+)",
+    flags=re.IGNORECASE,
+)
+_SOURCE_TARGET_SPLIT_RE = re.compile(r"\.(?:\s|$)|:(?:\s|$)|\s+[\u2013\u2014-]\s+")
+_SOURCE_PLACEHOLDER_WORDS = frozenset({
+    "none",
+    "n/a",
+    "na",
+    "n.a",
+    "unknown",
+    "tbd",
+    "tba",
+    "missing",
+    "unverified",
+    "unconfirmed",
+    "unavailable",
+    "nil",
+    "null",
+    "not",
+    "applicable",
+    "available",
+    "no",
+    "source",
+    "sources",
+    "citation",
+    "citations",
+    "ref",
+    "refs",
+})
+_DATE_CONNECTOR_RE = re.compile(
+    r"\b(?:as\s+of|dated|on|circa|to|from|through|thru|and)\b",
+    flags=re.IGNORECASE,
+)
+_WORD_TOKEN_RE = re.compile(
+    r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]"
+    r"|[^\W_\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+(?:['-][^\W_\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+)*"
+)
+_SINGLE_CHAR_WORD_RE = re.compile(r"^[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]$")
 _RIVAL_OR_FALSIFIER_RE = re.compile(
     r"\b(rival|counter-?case|counter-?argument|counter-?evidence|falsif\w*|disprove|bear case|what would (?:change|flip)|change (?:my|our|the) (?:conclusion|mind|view|recommendation)|concession trigger)\b",
     flags=re.IGNORECASE,
@@ -2936,29 +2991,117 @@ _ACCESS_GAP_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _UNVERIFIED_CLAIM_RE = re.compile(
-    r"(?:[\(\[][^)\]]*\b(?:unverified|unconfirmed)\b[^)\]]*[\)\]]"
-    r"|\b(?:is|remains|currently|marked|still)\s+(?:unverified|unconfirmed)\b"
-    r"|\b(?:unverified|unconfirmed)\s*(?:[:;\u2013\u2014-]|due\s+to|because)\b"
+    r"(?:[\(\[][^)\]]*\b(?:unverified|unconfirmed|unavailable|inaccessible)\b[^)\]]*[\)\]]"
+    r"|\b(?:is|are|was|were|remains?|currently|marked|still)\s+(?:unverified|unconfirmed|unavailable|inaccessible)\b"
+    r"|\b(?:sources?|data|evidence)\s+(?:is|are|was|were|remains?)?\s*(?:unverified|unconfirmed|unavailable|inaccessible)\b"
+    r"|\b(?:unverified|unconfirmed|unavailable)\s*(?:[:;\u2013\u2014-]|due\s+to|because)\b"
     r"|\b(?:could not|cannot|unable to|not)\s+verif(?:y|ied)\b)"
     r"|" + _ACCESS_GAP_RE.pattern,
     flags=re.IGNORECASE,
 )
-_GAPS_HEADING_RE = re.compile(
-    r"^[ \t]*#{1,6}[ \t]+[^\n]*\bgaps\b[^\n]*$",
-    flags=re.IGNORECASE | re.MULTILINE,
-)
-_NEXT_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+", flags=re.MULTILINE)
 _CLAIM_HEADER_RE = re.compile(
-    r"^(?P<indent>[ \t]*)(?P<prefix>(?:#{1,6}|[-*+]|\d+\.)[ \t]+|\|[ \t]*)?[*_`]*\b(?P<cid>C\d+)\b[*_`]*[ \t]*(?=(?:[:.|\(\[\u00b7\u2022\u2013\u2014]|-(?=\s)|(?i:(?:fact|estimate|assumption|judgment)\b)))"
+    r"^(?P<indent>[ \t]*)(?P<prefix>(?:#{1,6}|[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?[*_`]*\b(?P<cid>C\d+)\b[*_`]*[ \t]*(?=(?:[:.|\(\[\u00b7\u2022\u2013\u2014]|-(?=\s)|(?i:(?:fact|estimate|assumption|judgment)\b)))"
 )
 _HEADING_OR_HR_RE = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+|(?:---+|___+|\*\*\*+)[ \t]*$)")
-_LIST_ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+\.)[ \t]+")
+_LIST_ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+[.)])[ \t]+")
 _SOURCE_CONT_RE = re.compile(
     r"^[ \t]*[*_`]*\b(?:sources?|citations?|cited|refs?|evidence)\s*:",
     flags=re.IGNORECASE,
 )
-_LIVE_VERIFICATION_PHASES = frozenset({"verification", "spot_check", "synthesis", "audit"})
-_NON_EVIDENCE_VALUES = frozenset({"", "state.json", "none", "n/a", "-", "null", "unknown"})
+_LIVE_VERIFICATION_PHASES = frozenset({"verification", "spot_check", "audit"})
+_VERIFICATION_NEGATED_PASS_RE = re.compile(
+    r"\b(?:no|zero|0)\s+(?:flags?|errors?|failures?|blockers?)\b",
+    flags=re.IGNORECASE,
+)
+_VERIFICATION_FAILURE_RESULT_RE = re.compile(
+    r"\b(?:fail\w*|error\w*|unavailable|inconclusive|blocked|unverified|unconfirmed|skipped|flags?|missing|not\s+(?:verified|confirmed)|could\s+not\s+verify|unable\s+to\s+verify|no\s+(?:live\s+)?data|inaccessible|timeout|timed\s+out|aborted|stopped|rejected|denied)\b",
+    flags=re.IGNORECASE,
+)
+_URL_OR_INTERNAL_ARTIFACT_RE = re.compile(
+    r"(?i)https?://[^\s)\]>]+"
+    r"|(?:[/\\]?[\w.~-]+[/\\])*(?:stage1|stage2|audit)[/\\][^\s,;)\]>\"'`]*(?:\s*\(L\d+(?:[-\u2013]\d+)?\)|\s+lines?\s+\d+(?:[-\u2013]\d+)?)?"
+    r"|(?:[/\\]?[\w.~-]+[/\\])*(?:state\.json|plan\.json|stage0-brief\.json|decisions\.tsv|decision-brief\.md|pre-snapshot\.json)(?::\d+(?:[-\u2013]\d+)?|#L\d+|\s*\(L\d+(?:[-\u2013]\d+)?\)|\s+lines?\s+\d+(?:[-\u2013]\d+)?)?"
+)
+
+
+class SlotQuorumCheck(NamedTuple):
+    quorum_eligible: bool
+    memo_exists: bool
+    memo_bytes: int
+    validation: dict[str, Any]
+
+
+def _is_placeholder_phrase(text: str) -> bool:
+    cleaned = text.strip(" \t*_`'\"()[]{}<>.,;:!?-\u2013\u2014/")
+    if not cleaned:
+        return True
+    tokens = re.findall(r"[^\s,;:/|()\[\]{}]+(?:/[^\s,;:|()\[\]{}]+)?", cleaned.lower())
+    if not tokens:
+        return True
+    return all(tok.strip("._-*`'\"!?") in _SOURCE_PLACEHOLDER_WORDS for tok in tokens)
+
+
+def _is_valid_source_target(raw_target: str) -> bool:
+    segment = _SOURCE_TARGET_SPLIT_RE.split(raw_target, maxsplit=1)[0].strip()
+    if "(" in segment and not segment.startswith("("):
+        segment = segment.split("(", 1)[0].strip()
+    cleaned = segment.strip(" \t*_`'\"()[]{}<>.,;:!?-\u2013\u2014")
+    if not cleaned:
+        return False
+    first_clause = cleaned.split(",", 1)[0]
+    if _is_placeholder_phrase(first_clause):
+        return False
+    without_dates = _DATE_RE.sub(" ", cleaned)
+    without_dates = _QUARTER_OR_YEAR_RE.sub(" ", without_dates)
+    if without_dates != cleaned:
+        without_dates = _DATE_CONNECTOR_RE.sub(" ", without_dates)
+        without_dates = re.sub(
+            rf"(?<![A-Za-z]){_MONTH_NAME_PATTERN}\.?(?![A-Za-z])",
+            " ",
+            without_dates,
+            flags=re.IGNORECASE,
+        )
+    remainder = without_dates.strip(" \t*_`'\"()[]{}<>.,;:!?/-\u2013\u2014")
+    if not remainder or not any(ch.isalpha() for ch in remainder):
+        return False
+    if _MONTH_NAME_RE.fullmatch(remainder):
+        return False
+    return not _is_placeholder_phrase(remainder)
+
+
+def _has_source_locator(text: str) -> bool:
+    if _CONCRETE_SOURCE_LOCATOR_RE.search(text):
+        return True
+    for m in _PAREN_SOURCE_REF_RE.finditer(text):
+        if not _UNVERIFIED_CLAIM_RE.search(m.group(0)):
+            return True
+    for m in _MD_LINK_RE.finditer(text):
+        target = m.group(1).strip()
+        if target and not target.startswith("#") and _is_valid_source_target(target):
+            return True
+    for m in _PER_SOURCE_RE.finditer(text):
+        tok = m.group(1).rstrip(".,;:")
+        if tok.lower() not in _SOURCE_PLACEHOLDER_WORDS and not _MONTH_NAME_RE.fullmatch(tok):
+            return True
+    for m in _SOURCE_LABEL_RE.finditer(text):
+        if _is_valid_source_target(m.group(1)):
+            return True
+    return False
+
+
+def _strip_internal_council_artifacts(text: str) -> str:
+    return _URL_OR_INTERNAL_ARTIFACT_RE.sub(
+        lambda m: m.group(0) if m.group(0).lower().startswith(("http://", "https://")) else "",
+        text,
+    )
+
+
+def _is_passing_verification_result(result: str) -> bool:
+    cleaned = result.strip()
+    if not cleaned or _is_placeholder_phrase(cleaned):
+        return False
+    normalized = _VERIFICATION_NEGATED_PASS_RE.sub(" ", cleaned)
+    return not bool(_VERIFICATION_FAILURE_RESULT_RE.search(normalized))
 
 
 def _extract_shared_question_ids(shared_questions: list[Any] | None) -> list[str]:
@@ -2970,15 +3113,6 @@ def _extract_shared_question_ids(shared_questions: list[Any] | None) -> list[str
         m = re.match(r"^(Q\d+)\b", text, flags=re.IGNORECASE)
         qids.append(m.group(1).upper() if m else f"Q{idx}")
     return qids
-
-
-def _has_gaps_access_disclosure(text: str) -> bool:
-    for m in _GAPS_HEADING_RE.finditer(text):
-        next_h = _NEXT_HEADING_RE.search(text, m.end())
-        section = text[m.end() : next_h.start() if next_h else len(text)]
-        if _ACCESS_GAP_RE.search(section):
-            return True
-    return False
 
 
 def _extract_claim_header_types(line: str, cid_end: int, is_table: bool, block: str) -> list[str]:
@@ -3114,7 +3248,7 @@ def _parse_claim_entries(text: str) -> list[dict[str, Any]]:
         entries.append({
             "id": m.group("cid").upper(),
             "types": _extract_claim_header_types(lines[start_idx], m.end("cid"), is_table, block),
-            "has_source_locator": bool(_SOURCE_LOCATOR_RE.search(block)),
+            "has_source_locator": _has_source_locator(block),
             "has_date": bool(_DATE_RE.search(block)),
             "marked_unverified": bool(_UNVERIFIED_CLAIM_RE.search(block)),
         })
@@ -3139,6 +3273,7 @@ def _memo_validation_result(
     has_rival_or_falsifier: bool = False,
     access_gaps_noted: bool = False,
     claims_checked: int = 0,
+    untyped_claims: list[str] | None = None,
     ungrounded_fact_claims: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
@@ -3159,6 +3294,7 @@ def _memo_validation_result(
         "has_rival_or_falsifier": has_rival_or_falsifier,
         "access_gaps_noted": access_gaps_noted,
         "claims_checked": claims_checked,
+        "untyped_claims": list(untyped_claims or []),
         "ungrounded_fact_claims": list(ungrounded_fact_claims or []),
     }
 
@@ -3171,10 +3307,12 @@ def _slot_live_grounding_reasons(mval: dict[str, Any]) -> list[str]:
         reasons.append("missing_source_locator")
     if not mval.get("has_dates"):
         reasons.append("missing_dates")
+    if mval.get("ungrounded_fact_claims"):
+        reasons.append(f"ungrounded_fact_claims ({', '.join(mval['ungrounded_fact_claims'])})")
     return reasons
 
 
-def _has_live_verification_log(run_dir: Path) -> bool:
+def _has_logged_live_verification(run_dir: Path) -> bool:
     log_path = decisions_log_path(run_dir)
     if not log_path.is_file():
         return False
@@ -3187,12 +3325,14 @@ def _has_live_verification_log(run_dir: Path) -> bool:
             continue
         phase = cols[1].lstrip("'").strip().lower()
         evidence = cols[4].lstrip("'").strip()
-        ev_low = evidence.lower()
+        result = cols[5].lstrip("'").strip()
         if phase not in _LIVE_VERIFICATION_PHASES:
             continue
-        if ev_low in _NON_EVIDENCE_VALUES or ev_low.endswith("/state.json") or ev_low.endswith("\\state.json"):
+        if not _is_passing_verification_result(result):
             continue
-        return True
+        external_evidence = _strip_internal_council_artifacts(evidence)
+        if _has_source_locator(external_evidence):
+            return True
     return False
 
 
@@ -3209,22 +3349,22 @@ def _assert_live_grounded_verdict(run_dir: Path, state: dict[str, Any]) -> None:
     for sid, entry in sorted((state.get("slots") or {}).items()):
         if not isinstance(entry, dict):
             continue
-        eligible, _, _, mval = _slot_is_quorum_eligible(
+        check = _slot_is_quorum_eligible(
             entry, shared_questions=shared_q, depth=depth, freshness="live"
         )
-        if not eligible:
+        if not check.quorum_eligible:
             continue
         accepted_count += 1
-        reasons = _slot_live_grounding_reasons(mval)
+        reasons = _slot_live_grounding_reasons(check.validation)
         if reasons:
             gap_details.append(f"{sid} ({', '.join(reasons)})")
 
-    if (accepted_count == 0 or gap_details) and not _has_live_verification_log(run_dir):
+    if (accepted_count == 0 or gap_details) and not _has_logged_live_verification(run_dir):
         detail_str = ", ".join(gap_details) if gap_details else "no accepted memos on disk"
         raise CouncilError(
             f"Cannot record epistemic_verdict='GROUNDED' under freshness='live' because live grounding is incomplete "
-            f"for {detail_str} and no verification/spot-check row is logged in decisions.tsv "
-            "(phase in verification|spot_check|synthesis|audit with non-state.json evidence). "
+            f"for {detail_str} and no passing verification/spot-check row is logged in decisions.tsv "
+            "(phase in verification|spot_check|audit with external source locator evidence and passing result). "
             "Use CONDITIONAL or INCONCLUSIVE, or log a live verification check via `council.py run log` first."
         )
 
@@ -3260,9 +3400,9 @@ def validate_memo_file(
     text = memo_path.read_text(encoding="utf-8", errors="replace")
     stripped = text.strip()
     non_ws_chars = len(re.sub(r"\s+", "", stripped))
-    words = re.findall(r"[A-Za-z0-9_'-]+|[\u4e00-\u9fff]", stripped)
+    words = _WORD_TOKEN_RE.findall(stripped)
     word_count = len(words)
-    unique_words = len({w.lower() for w in words if len(w) >= 2 or ("\u4e00" <= w <= "\u9fff")})
+    unique_words = len({w.lower() for w in words if len(w) >= 2 or _SINGLE_CHAR_WORD_RE.match(w)})
     lexical_ratio = round(unique_words / max(1, word_count), 3)
 
     is_error_stub = word_count < 15 and bool(_ERROR_STUB_RE.search(stripped))
@@ -3313,15 +3453,17 @@ def validate_memo_file(
         if claims_checked > 0
         else bool(_CLAIM_TYPE_RE.search(stripped))
     )
-    has_source_locator = bool(_SOURCE_LOCATOR_RE.search(stripped))
+    has_source_locator = _has_source_locator(stripped)
     has_dates = bool(_DATE_RE.search(stripped))
     has_rival = bool(_RIVAL_OR_FALSIFIER_RE.search(stripped))
     access_gaps = bool(_ACCESS_GAP_RE.search(stripped))
-    gaps_access_disclosed = _has_gaps_access_disclosure(stripped)
 
+    untyped_claims: list[str] = []
     ungrounded_fact_claims: list[str] = []
     for c in claims:
         types = c["types"]
+        if not types and c["id"] not in untyped_claims:
+            untyped_claims.append(c["id"])
         is_pure_fact = "fact" in types and not any(
             t in types for t in ("assumption", "estimate", "judgment")
         )
@@ -3333,9 +3475,11 @@ def validate_memo_file(
         issues.append("missing_claim_ids (C1..)")
     if not has_claim_types:
         issues.append("missing_claim_types (fact|estimate|assumption|judgment)")
+    if untyped_claims:
+        issues.append(f"untyped_claims ({', '.join(untyped_claims)})")
     if not has_source_locator:
         issues.append("missing_source_locator")
-    if ungrounded_fact_claims and not gaps_access_disclosed:
+    if ungrounded_fact_claims:
         issues.append(f"ungrounded_fact_claims ({', '.join(ungrounded_fact_claims)})")
     if not has_rival:
         issues.append("missing_rival_or_falsifier")
@@ -3363,6 +3507,7 @@ def validate_memo_file(
         has_rival_or_falsifier=has_rival,
         access_gaps_noted=access_gaps,
         claims_checked=claims_checked,
+        untyped_claims=untyped_claims,
         ungrounded_fact_claims=ungrounded_fact_claims,
     )
 
@@ -3373,14 +3518,7 @@ def _slot_is_quorum_eligible(
     shared_questions: list[Any] | None = None,
     depth: str = "standard",
     freshness: str | None = None,
-) -> tuple[bool, bool, int, dict[str, Any]]:
-    """Return (quorum_eligible, memo_exists, memo_bytes, memo_validation).
-
-    Non-stub files on eligible slots count toward quorum (file-first recovery), while
-    stubs (<3 words, <12 non-ws chars, short error text, or extreme low-diversity filler)
-    and files on failed/stopped/quota_blocked/dropped/start_failed/dispatch_unknown slots
-    never satisfy quorum.
-    """
+) -> SlotQuorumCheck:
     mpath = Path(entry["memo_path"]) if entry.get("memo_path") else None
     val = (
         validate_memo_file(mpath, shared_questions=shared_questions, depth=depth, freshness=freshness)
@@ -3401,7 +3539,12 @@ def _slot_is_quorum_eligible(
     size = int(val["bytes"])
     status = str(entry.get("status") or "pending").lower()
     eligible = exists and (not val["is_stub"]) and (status not in INELIGIBLE_SLOT_STATUSES)
-    return eligible, exists, size, val
+    return SlotQuorumCheck(
+        quorum_eligible=eligible,
+        memo_exists=exists,
+        memo_bytes=size,
+        validation=val,
+    )
 
 
 def _collect_file_flags(state: dict[str, Any]) -> dict[str, bool]:
@@ -3869,6 +4012,7 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
             "memo_issues": mval["issues"],
             "has_source_locator": mval["has_source_locator"],
             "has_dates": mval["has_dates"],
+            "untyped_claims": mval["untyped_claims"],
             "ungrounded_fact_claims": mval["ungrounded_fact_claims"],
             "access_gaps_noted": mval["access_gaps_noted"],
             "quorum_eligible": eligible,
@@ -4889,8 +5033,7 @@ def _collect_memo_items(
                 if isinstance(val, str) and len(val.strip()) >= 3:
                     inferred_terms.add(val.strip())
             if not memo_specs:
-                eligible, _, _, _ = _slot_is_quorum_eligible(entry)
-                if eligible:
+                if _slot_is_quorum_eligible(entry).quorum_eligible:
                     items.append({
                         "slot_id": sid,
                         "author_family": entry.get("author_family") or seat.get("family") or "unknown",
