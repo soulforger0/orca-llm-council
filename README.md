@@ -16,7 +16,7 @@ Rather than wrapping raw CLI subprocesses or running a separate browser panel, O
 
 ## Three rules
 
-1. **No shared blind spots.** Every guest runs a model family outside the host's family whenever another family is signed in on Orca.
+1. **No shared blind spots.** Every guest runs a model family outside the host's family whenever another family is signed in on Orca. In Research mode, when a task needs more slots than active author families, slots distribute across all active author families first before reusing families round-robin across distinct angles (excluding any reserved critic family when opt-in critique reserves an outside critic, such as with `--reserved-critic` or 4+ families).
 2. **Blind first pass.** Guests never see the host's conclusion or each other's answers in round 1.
 3. **The council advises. You decide.** Nothing is settled by vote or averaged into vague prose. The host checks verifiable claims against live sources or files and surfaces real disagreements alongside evidence.
 

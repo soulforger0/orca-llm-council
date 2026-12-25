@@ -2,6 +2,7 @@
 """Unit tests for scripts/council.py (no network, no live Orca required)."""
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -1242,10 +1244,33 @@ class TestCouncil(unittest.TestCase):
             rdir = Path(state["run_dir"])
             rec_dir = rdir / "stage1" / "receipts"
 
-            # Batch 1 launches slot-1 (ok, mismatched runId) and slot-3 (failedStage error with partial dispatchId)
-            # slot-4 belongs to Batch 2 (not launched yet) and must remain 'pending' when filtered
             (rec_dir / "slot-1.out").write_text(
-                json.dumps({"ok": True, "result": {"runId": "run_other", "taskId": "t1", "dispatchId": "d1"}}),
+                json.dumps({"ok": True, "result": {"runId": "run_other", "taskId": "t1_wrong", "dispatchId": "d1_wrong"}}),
+                encoding="utf-8",
+            )
+            ing_mismatch = council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1"])
+            self.assertFalse(ing_mismatch["all_ok"])
+            self.assertEqual(ing_mismatch["orca_run_id"], "run_expected")
+            self.assertTrue(any("differs from recorded" in w for w in ing_mismatch["warnings"]))
+            self.assertEqual(ing_mismatch["receipts"][0]["receipt_status"], "run_id_mismatch")
+            self.assertIn("run_other", ing_mismatch["receipts"][0]["action"])
+            self.assertIn("run_expected", ing_mismatch["receipts"][0]["action"])
+
+            st_quarantined = council.load_run_state(rdir)
+            s1_q = st_quarantined["slots"]["slot-1"]
+            self.assertEqual(s1_q["status"], "dispatch_unknown")
+            self.assertIsNone(s1_q["task_id"])
+            self.assertIsNone(s1_q["dispatch_id"])
+            self.assertEqual(s1_q["quarantined_receipt"]["run_id"], "run_other")
+            self.assertEqual(s1_q["quarantined_receipt"]["task_id"], "t1_wrong")
+            self.assertEqual(s1_q["quarantined_receipt"]["dispatch_id"], "d1_wrong")
+            self.assertEqual(
+                council.inspect_run_next(rdir)["action"],
+                "inspect_worker_list_for_dispatch_unknown",
+            )
+
+            (rec_dir / "slot-1.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_expected", "taskId": "t1", "dispatchId": "d1"}}),
                 encoding="utf-8",
             )
             (rec_dir / "slot-3.out").write_text(
@@ -1262,18 +1287,17 @@ class TestCouncil(unittest.TestCase):
             )
             ing = council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1", "slot-3"])
             self.assertFalse(ing["all_ok"])
-            # Pre-bound orca_run_id is NOT silently overwritten, and mismatch warning is emitted
             self.assertEqual(ing["orca_run_id"], "run_expected")
-            self.assertTrue(any("differs from recorded" in w for w in ing["warnings"]))
 
             st_after = council.load_run_state(rdir)
             self.assertEqual(st_after["slots"]["slot-1"]["status"], "dispatched")
+            self.assertEqual(st_after["slots"]["slot-1"]["dispatch_id"], "d1")
+            self.assertNotIn("quarantined_receipt", st_after["slots"]["slot-1"])
             self.assertIsNotNone(st_after["slots"]["slot-1"]["dispatched_at"])
             self.assertEqual(st_after["slots"]["slot-3"]["status"], "start_failed")
             self.assertEqual(st_after["slots"]["slot-3"]["failed_stage"], "agent_readiness")
             self.assertEqual(st_after["slots"]["slot-3"]["retry_request"], "req_abc")
             self.assertEqual(st_after["slots"]["slot-3"]["dispatch_id"], "d3_partial")
-            # Unlaunched batch-2 slot-4 stayed pending!
             self.assertEqual(st_after["slots"]["slot-4"]["status"], "pending")
 
             # Missing receipt without slots_filter marks slot-4 dispatch_unknown (excluded from quorum)
@@ -1546,6 +1570,1369 @@ class TestCouncil(unittest.TestCase):
             )
             self.assertTrue(vr["valid"])
             self.assertEqual(vr["review"]["auditor_verdict"], "FLAGS")
+
+    def test_terminal_states_absorbing_and_reopen_override(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            critique="on",
+        )
+        for terminal_stage in ("completed", "stopped", "aborted"):
+            with tempfile.TemporaryDirectory() as tmp:
+                state = council.init_run_dir(
+                    topic=f"term-{terminal_stage}",
+                    plan=plan,
+                    orca_run_id="run_term",
+                    base_dir=Path(tmp),
+                )
+                rdir = Path(state["run_dir"])
+                Path(state["decision_brief_path"]).write_text("# Brief\n\nVerdict.\n", encoding="utf-8")
+                for sid in ("slot-1", "slot-2"):
+                    Path(state["slots"][sid]["memo_path"]).write_text(f"Substantive memo text for {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, stage=terminal_stage)
+
+                nxt = council.inspect_run_next(rdir)
+                st = council.inspect_run_status(rdir)
+                self.assertEqual(nxt["action"], terminal_stage)
+                self.assertTrue(nxt["terminal"])
+                self.assertEqual(nxt["allowed_transitions"], [])
+                self.assertEqual(st["next_recommended_action"], terminal_stage)
+                self.assertEqual(st["next_action_detail"]["action"], terminal_stage)
+
+                with self.assertRaises(council.CouncilError):
+                    council.ingest_receipts(rdir, stage="stage1")
+                with self.assertRaises(council.CouncilError):
+                    council.prepare_stage1_briefs(rdir)
+                with self.assertRaises(council.CouncilError):
+                    council.prepare_stage2_packets(rdir)
+                with self.assertRaises(council.CouncilError):
+                    council.prepare_brief_audit(rdir, catalog=self.catalog)
+                with self.assertRaises(council.CouncilError):
+                    council.replan_run(rdir, drop_slots=["slot-2"], reason="too late")
+                with self.assertRaises(council.CouncilError):
+                    council.record_run_update(rdir, note="should fail without allow_reopen")
+
+                reopened = council.record_run_update(
+                    rdir,
+                    stage="stage1_running",
+                    note="Operator requested reopen",
+                    allow_reopen=True,
+                )
+                self.assertEqual(reopened["stage"], "stage1_running")
+                log_text = (rdir / "decisions.tsv").read_text(encoding="utf-8")
+                self.assertIn("\treopen\t", log_text)
+                self.assertIn("Operator requested reopen", log_text)
+
+    def test_late_stage1_receipt_non_regressing_and_blocked_when_completed(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            slots=3,
+            critique="on",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="late-stage1",
+                plan=plan,
+                orca_run_id="run_late",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    f"Detailed findings and evidence for {sid} with citations.\n", encoding="utf-8"
+                )
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            prep2 = council.prepare_stage2_packets(rdir, seed=3)
+            s2_rec = rdir / "stage2" / "receipts"
+            for pkt in prep2["packets"]:
+                if not pkt["reviewer_is_host"]:
+                    (s2_rec / f"{pkt['critique_id']}.out").write_text(
+                        json.dumps({"ok": True, "result": {"runId": "run_late", "taskId": "tc", "dispatchId": "dc"}}),
+                        encoding="utf-8",
+                    )
+            council.ingest_receipts(rdir, stage="stage2")
+            self.assertEqual(council.load_run_state(rdir)["stage"], "stage2_running")
+
+            (rdir / "stage1" / "receipts" / "slot-1.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_late", "taskId": "t1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+            ing_late = council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1"])
+            self.assertTrue(ing_late["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["stage"], "stage2_running")
+
+            council.record_run_update(rdir, stage="completed")
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1"])
+
+    def test_stage2_critique_gates_synthesis_and_unblocks_on_validation(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            critique="on",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="s2-gate",
+                plan=plan,
+                orca_run_id="run_s2",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    f"Substantive independent Stage 1 memo for {sid}.\n", encoding="utf-8"
+                )
+                council.record_run_update(rdir, slot_id=sid, status="completed", attempt=1)
+
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_stage2_prepare")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="synthesizing")
+
+            prep = council.prepare_stage2_packets(rdir, seed=9)
+            self.assertEqual(len(prep["packets"]), 2)
+            st_prep = council.load_run_state(rdir)
+            self.assertEqual(sorted(st_prep["frozen_stage1"].keys()), ["slot-1", "slot-2"])
+            self.assertEqual(st_prep["frozen_stage1"]["slot-1"]["attempt"], 1)
+            self.assertTrue(st_prep["frozen_stage1"]["slot-1"]["sha256"])
+
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_stage2")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="synthesizing")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, chair_status="dispatched", chair_dispatch_id="d_ch1")
+
+            for idx, pkt in enumerate(prep["packets"], start=1):
+                (rdir / "stage2" / "receipts" / f"{pkt['critique_id']}.out").write_text(
+                    json.dumps({"ok": True, "result": {"runId": "run_s2", "taskId": f"tc{idx}", "dispatchId": f"dc{idx}"}}),
+                    encoding="utf-8",
+                )
+            council.ingest_receipts(rdir, stage="stage2")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_stage2_critiques")
+
+            parser = council.build_parser()
+            pkt0, pkt1 = prep["packets"][0], prep["packets"][1]
+            Path(pkt0["output_path"]).write_text(
+                json.dumps({
+                    "summary": "Critique 0 summary",
+                    "findings": [],
+                    "strongest_insights": {m: f"Strong insight for {m}" for m in pkt0["expected_memos"]},
+                    "cruxes": [],
+                    "coverage": pkt0["expected_memos"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "validate_stage2_critiques")
+
+            vr0 = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--run-dir", str(rdir), "--critique-id", pkt0["critique_id"],
+                "--file", pkt0["output_path"],
+            ]))
+            self.assertTrue(vr0["valid"])
+            self.assertTrue(Path(vr0["saved_to"]).is_file())
+            self.assertTrue(vr0["saved_to"].endswith(f"{pkt0['critique_id']}-validated.json"))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_stage2_critiques")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="synthesizing")
+
+            Path(pkt1["output_path"]).write_text(
+                json.dumps({
+                    "summary": "Critique 1 summary",
+                    "findings": [{
+                        "id": "F1",
+                        "severity": "medium",
+                        "memo": pkt1["expected_memos"][0],
+                        "target_claim": f"{pkt1['expected_memos'][0]}-C1",
+                        "type": "logic",
+                        "evidence": "Missing sensitivity check.",
+                        "suggestion": "Add rate sensitivity table.",
+                    }],
+                    "strongest_insights": {m: f"Strong insight for {m}" for m in pkt1["expected_memos"]},
+                    "cruxes": [],
+                    "coverage": pkt1["expected_memos"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            vr1 = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--run-dir", str(rdir), "--critique-id", pkt1["critique_id"],
+                "--file", pkt1["output_path"],
+            ]))
+            self.assertEqual(vr1["stage"], "stage2_done")
+            st_done = council.load_run_state(rdir)
+            self.assertEqual(st_done["critiques"][pkt0["critique_id"]]["validated_verdict"], "CLEAN")
+            self.assertEqual(st_done["critiques"][pkt1["critique_id"]]["validated_verdict"], "FLAGS")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_synthesis")
+
+            orig_frozen = dict(st_done["frozen_stage1"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text("Late edit after freeze.\n", encoding="utf-8")
+            synth_state = council.record_run_update(rdir, stage="synthesizing")
+            self.assertEqual(synth_state["stage"], "synthesizing")
+            self.assertEqual(synth_state["frozen_stage1"], orig_frozen)
+
+    def test_active_chair_waits_blocks_duplicate_and_freezes_stage1(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            chair="codex/gpt-6.3-astra",
+            depth="standard",
+            stakes="medium",
+            critique="off",
+        )
+        self.assertTrue(plan["rigor"]["recommend_brief_audit"])
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="chair-guard",
+                plan=plan,
+                orca_run_id="run_chair",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Stage 1 findings for {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed", attempt=1)
+
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_synthesis")
+            dispatched = council.record_run_update(
+                rdir,
+                stage="stage4_running",
+                chair_task_id="tch1",
+                chair_dispatch_id="dch1",
+                chair_status="dispatched",
+            )
+            self.assertEqual(sorted(dispatched["frozen_stage1"].keys()), ["slot-1", "slot-2"])
+
+            nxt = council.inspect_run_next(rdir)
+            st = council.inspect_run_status(rdir)
+            self.assertEqual(nxt["action"], "wait_for_chair")
+            self.assertEqual(st["next_recommended_action"], "wait_for_chair")
+
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(
+                    rdir,
+                    chair_status="dispatched",
+                    chair_dispatch_id="dch2",
+                )
+            council.record_run_update(rdir, chair_status="dispatched", chair_dispatch_id="dch1")
+
+            council.record_run_update(rdir, chair_status="failed")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "recover_failed_chair")
+            council.record_run_update(rdir, chair_status="succeeded")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_audit_prepare")
+
+    def test_audit_gates_completion_validate_unblocks_and_waiver_path(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="high",
+            critique="off",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="audit-gate",
+                plan=plan,
+                orca_run_id="run_au",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Stage 1 findings for {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+            council.record_run_update(rdir, stage="synthesizing")
+            Path(state["decision_brief_path"]).write_text("# Decision Brief\n\nGrounded verdict.\n", encoding="utf-8")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_audit_prepare")
+
+            au = council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_audit")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="completed")
+
+            (rdir / "audit" / "receipts" / "audit.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_au", "taskId": "ta1", "dispatchId": "da1"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="audit")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_audit")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="completed")
+
+            Path(au["output_path"]).write_text(
+                json.dumps({
+                    "auditor_verdict": "CLEAN",
+                    "attention": [],
+                    "checked": ["Decision Brief", "decisions.tsv"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "validate_audit")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="completed")
+
+            parser = council.build_parser()
+            vr = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit",
+                "--run-dir", str(rdir), "--file", au["output_path"],
+            ]))
+            self.assertTrue(vr["valid"])
+            self.assertEqual(vr["stage"], "audit_done")
+            self.assertTrue(Path(vr["saved_to"]).is_file())
+            self.assertTrue(vr["saved_to"].endswith("audit-validated.json"))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_to_complete")
+
+            council.ingest_receipts(rdir, stage="audit")
+            st_reing = council.load_run_state(rdir)
+            self.assertEqual(st_reing["stage"], "audit_done")
+            self.assertEqual(st_reing["audit"]["status"], "validated")
+
+            done = council.record_run_update(rdir, stage="completed", epistemic_verdict="GROUNDED")
+            self.assertEqual(done["stage"], "completed")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "completed")
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            state2 = council.init_run_dir(topic="audit-waive", plan=plan, orca_run_id="run_w", base_dir=Path(tmp2))
+            rdir2 = Path(state2["run_dir"])
+            Path(state2["decision_brief_path"]).write_text("# Brief\n\nContent.\n", encoding="utf-8")
+            council.prepare_brief_audit(rdir2, catalog=self.catalog, orca_cli="orca")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir2, stage="completed", waive_audit_reason="   ")
+            done2 = council.record_run_update(
+                rdir2,
+                stage="completed",
+                epistemic_verdict="CONDITIONAL",
+                waive_audit_reason="User requested immediate brief without waiting for audit",
+            )
+            self.assertEqual(done2["stage"], "completed")
+            self.assertIn("\taudit_waived\t", (rdir2 / "decisions.tsv").read_text(encoding="utf-8"))
+
+    def test_external_chair_author_overlap_audit_trigger_and_prompt_wording(self) -> None:
+        cfg_ext = {
+            "version": 3,
+            "same_family_ok": False,
+            "roles": {"chair": {"agent": "codex", "model": "gpt-6.3-astra", "effort": "inherit", "family": "openai"}},
+        }
+        p_med = council.build_research_plan(
+            self.catalog,
+            cfg_ext,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="medium",
+            critique="off",
+        )
+        self.assertIn("chair_author_overlap", p_med["overlaps"])
+        self.assertTrue(p_med["rigor"]["recommend_brief_audit"])
+
+        p_low = council.build_research_plan(
+            self.catalog,
+            cfg_ext,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            stakes="low",
+            critique="off",
+        )
+        self.assertIn("chair_author_overlap", p_low["overlaps"])
+        self.assertFalse(p_low["rigor"]["recommend_brief_audit"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(topic="ext-chair-audit", plan=p_med, orca_run_id="run_ec", base_dir=Path(tmp))
+            rdir = Path(state["run_dir"])
+            Path(state["decision_brief_path"]).write_text("# Brief\n\nExternal chair synthesis.\n", encoding="utf-8")
+            au = council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            pkt = Path(au["packet_path"]).read_text(encoding="utf-8")
+            self.assertIn("host or external Chair", pkt)
+
+    def test_frozen_stage1_clears_on_replan(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            critique="on",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(topic="freeze-replan", plan=plan, orca_run_id="run_fr", base_dir=Path(tmp))
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Original {sid} analysis text.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed", attempt=1)
+
+            council.prepare_stage2_packets(rdir, seed=5)
+            st1 = council.load_run_state(rdir)
+            self.assertEqual(sorted(st1["frozen_stage1"].keys()), ["slot-1", "slot-2"])
+
+            council.replan_run(rdir, reassign=["slot-2=host"], reason="Reassign slot-2")
+            st2 = council.load_run_state(rdir)
+            self.assertEqual(st2["frozen_stage1"], {})
+            self.assertEqual(st2["stage"], "stage1_running")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_active_workers")
+
+    def test_ingest_receipts_retry_status_transitions_replay_idempotency_and_quarantine_cleanup(self) -> None:
+        plan_ext_chair = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            chair="codex/gpt-6.3-astra",
+            depth="standard",
+            stakes="high",
+            critique="off",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="retry-transitions",
+                plan=plan_ext_chair,
+                orca_run_id="run_expected",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            s1_rec = rdir / "stage1" / "receipts"
+
+            (s1_rec / "slot-1.out").write_text(
+                json.dumps({
+                    "ok": False,
+                    "failedStage": "agent_readiness",
+                    "result": {"runId": "run_other", "taskId": "twrong", "dispatchId": "dwrong"},
+                    "error": {"code": "timeout", "message": "timed out"},
+                }),
+                encoding="utf-8",
+            )
+            ing_err_wrong = council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1"])
+            self.assertFalse(ing_err_wrong["all_ok"])
+            self.assertEqual(ing_err_wrong["receipts"][0]["receipt_status"], "run_id_mismatch")
+            s1_q = council.load_run_state(rdir)["slots"]["slot-1"]
+            self.assertEqual(s1_q["status"], "dispatch_unknown")
+            self.assertIsNone(s1_q["task_id"])
+            self.assertIsNone(s1_q["dispatch_id"])
+            self.assertEqual(s1_q["quarantined_receipt"]["run_id"], "run_other")
+            self.assertEqual(council.load_run_state(rdir)["orca_run_id"], "run_expected")
+
+            (s1_rec / "slot-2.out").write_text(
+                json.dumps({
+                    "ok": False,
+                    "runId": "run_top_wrong",
+                    "taskId": "t2wrong",
+                    "dispatchId": "d2wrong",
+                    "error": {"code": "failed", "message": "wrong run"},
+                }),
+                encoding="utf-8",
+            )
+            ing_top_wrong = council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-2"])
+            self.assertFalse(ing_top_wrong["all_ok"])
+            self.assertEqual(ing_top_wrong["receipts"][0]["receipt_status"], "run_id_mismatch")
+            s2_q = council.load_run_state(rdir)["slots"]["slot-2"]
+            self.assertIsNone(s2_q["task_id"])
+            self.assertIsNone(s2_q["dispatch_id"])
+            self.assertEqual(s2_q["quarantined_receipt"]["run_id"], "run_top_wrong")
+
+            (s1_rec / "slot-1.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_expected", "taskId": "t1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+            ing_clean = council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1"])
+            self.assertTrue(ing_clean["all_ok"])
+            s1_clean = council.load_run_state(rdir)["slots"]["slot-1"]
+            self.assertEqual(s1_clean["status"], "dispatched")
+            self.assertEqual(s1_clean["dispatch_id"], "d1")
+            self.assertNotIn("quarantined_receipt", s1_clean)
+            self.assertIsNone(s1_clean["note"])
+
+            old_ts = "2020-01-01T00:00:00Z"
+            council.record_run_update(rdir, slot_id="slot-1", status="failed", dispatched_at=old_ts)
+            council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1"])
+            self.assertEqual(council.load_run_state(rdir)["slots"]["slot-1"]["status"], "failed")
+            self.assertEqual(council.load_run_state(rdir)["slots"]["slot-1"]["dispatched_at"], old_ts)
+            (s1_rec / "slot-1.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_expected", "taskId": "t1", "dispatchId": "d1_retry"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1"])
+            s1_retried = council.load_run_state(rdir)["slots"]["slot-1"]
+            self.assertEqual(s1_retried["status"], "dispatched")
+            self.assertEqual(s1_retried["dispatch_id"], "d1_retry")
+            self.assertNotEqual(s1_retried["dispatched_at"], old_ts)
+
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Substantive memo content for {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            s4_rec = rdir / "stage4" / "receipts"
+            s4_rec.mkdir(parents=True, exist_ok=True)
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_expected", "taskId": "tc1", "dispatchId": "dc1"}}),
+                encoding="utf-8",
+            )
+            ing_c1 = council.ingest_receipts(rdir, stage="stage4")
+            self.assertTrue(ing_c1["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "dispatched")
+
+            st_ch = council.load_run_state(rdir)
+            st_ch["chair_dispatch"]["dispatched_at"] = old_ts
+            council.save_json_atomic(council.run_state_path(rdir), st_ch)
+            council.record_run_update(rdir, chair_status="failed")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "recover_failed_chair")
+            council.ingest_receipts(rdir, stage="stage4")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "failed")
+
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_expected", "taskId": "tc1", "dispatchId": "dc3"}}),
+                encoding="utf-8",
+            )
+            ing_c3 = council.ingest_receipts(rdir, stage="stage4")
+            self.assertTrue(ing_c3["all_ok"])
+            ch_after = council.load_run_state(rdir)["chair_dispatch"]
+            self.assertEqual(ch_after["dispatch_id"], "dc3")
+            self.assertEqual(ch_after["status"], "dispatched")
+            self.assertNotEqual(ch_after["dispatched_at"], old_ts)
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_chair")
+
+            council.record_run_update(rdir, chair_status="succeeded")
+            council.ingest_receipts(rdir, stage="stage4")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "succeeded")
+
+            Path(state["decision_brief_path"]).write_text("# Brief\n\nVerdict.\n", encoding="utf-8")
+            au = council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            au_rec = rdir / "audit" / "receipts"
+            (au_rec / "audit.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_expected", "taskId": "ta1", "dispatchId": "da1"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="audit")
+            st_au = council.load_run_state(rdir)
+            st_au["audit"]["dispatched_at"] = old_ts
+            council.save_json_atomic(council.run_state_path(rdir), st_au)
+            council.record_run_update(rdir, audit_status="failed")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "recover_failed_audit_start")
+
+            council.ingest_receipts(rdir, stage="audit")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["status"], "failed")
+
+            (au_rec / "audit.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_expected", "taskId": "ta2", "dispatchId": "da2"}}),
+                encoding="utf-8",
+            )
+            ing_a2 = council.ingest_receipts(rdir, stage="audit")
+            self.assertTrue(ing_a2["all_ok"])
+            au_after = council.load_run_state(rdir)["audit"]
+            self.assertEqual(au_after["dispatch_id"], "da2")
+            self.assertEqual(au_after["status"], "dispatched")
+            self.assertNotEqual(au_after["dispatched_at"], old_ts)
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_audit")
+
+            Path(au["output_path"]).write_text(
+                json.dumps({
+                    "auditor_verdict": "CLEAN",
+                    "attention": [],
+                    "checked": ["Decision Brief"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            parser = council.build_parser()
+            council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit",
+                "--run-dir", str(rdir), "--file", au["output_path"],
+            ]))
+            council.ingest_receipts(rdir, stage="audit")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["status"], "validated")
+            self.assertEqual(council.load_run_state(rdir)["stage"], "audit_done")
+
+    def test_stage4_receipt_and_chair_record_enforce_critique_and_duplicate_guards(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            chair="codex/gpt-6.3-astra",
+            depth="standard",
+            critique="on",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="s4-guards",
+                plan=plan,
+                orca_run_id="run_s4g",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Stage 1 memo for {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed", attempt=1)
+
+            prep = council.prepare_stage2_packets(rdir, seed=4)
+            s4_rec = rdir / "stage4" / "receipts"
+            s4_rec.mkdir(parents=True, exist_ok=True)
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_s4g", "taskId": "tc1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="stage4")
+            st_blocked = council.load_run_state(rdir)
+            self.assertIsNone(st_blocked["chair_dispatch"])
+            self.assertEqual(st_blocked["stage"], "stage2_prepared")
+
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, chair_dispatch_id="d1")
+
+            parser = council.build_parser()
+            for pkt in prep["packets"]:
+                Path(pkt["output_path"]).write_text(
+                    json.dumps({
+                        "summary": "Valid review",
+                        "findings": [],
+                        "strongest_insights": {m: f"Key point {m}" for m in pkt["expected_memos"]},
+                        "cruxes": [],
+                        "coverage": pkt["expected_memos"],
+                        "limitations": [],
+                    }),
+                    encoding="utf-8",
+                )
+                council.cmd_validate_review(parser.parse_args([
+                    "validate-review", "--schema", "research",
+                    "--run-dir", str(rdir), "--critique-id", pkt["critique_id"],
+                    "--file", pkt["output_path"],
+                ]))
+
+            ing1 = council.ingest_receipts(rdir, stage="stage4")
+            self.assertTrue(ing1["all_ok"])
+            st_c1 = council.load_run_state(rdir)
+            self.assertEqual(st_c1["stage"], "stage4_running")
+            self.assertEqual(st_c1["chair_dispatch"]["dispatch_id"], "d1")
+            self.assertEqual(st_c1["chair_dispatch"]["status"], "dispatched")
+            self.assertEqual(st_c1["chair_dispatch"]["plan_revision"], 1)
+            self.assertEqual(sorted(st_c1["frozen_stage1"].keys()), ["slot-1", "slot-2"])
+
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_s4g", "taskId": "tc2", "dispatchId": "d2"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="stage4")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["dispatch_id"], "d1")
+
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, chair_dispatch_id="d2")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["dispatch_id"], "d1")
+
+            council.record_run_update(rdir, chair_dispatch_id="d1")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["dispatch_id"], "d1")
+
+    def test_replan_invalidates_prior_audit_and_chair_and_blocks_stale_completion(self) -> None:
+        plan_audit = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="high",
+            critique="off",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="replan-audit",
+                plan=plan_audit,
+                orca_run_id="run_ra",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Rev 1 memo {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            council.record_run_update(rdir, stage="synthesizing")
+            Path(state["decision_brief_path"]).write_text("# Rev 1 Brief\n\nVerdict.\n", encoding="utf-8")
+            au1 = council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["plan_revision"], 1)
+
+            Path(au1["output_path"]).write_text(
+                json.dumps({
+                    "auditor_verdict": "CLEAN",
+                    "attention": [],
+                    "checked": ["Decision Brief"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            parser = council.build_parser()
+            council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit",
+                "--run-dir", str(rdir), "--file", au1["output_path"],
+            ]))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_to_complete")
+
+            council.replan_run(rdir, reassign=["slot-2=host"], reason="fix wrong memo")
+            st_rp = council.load_run_state(rdir)
+            self.assertEqual(st_rp["plan_revision"], 2)
+            self.assertEqual(st_rp["stage"], "stage1_running")
+            self.assertEqual(st_rp["audit"]["status"], "stale")
+            self.assertEqual(st_rp["audit"]["stale_plan_revision"], 1)
+            self.assertEqual(st_rp["frozen_stage1"], {})
+            self.assertFalse(council.inspect_run_status(rdir)["quorum_met"])
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_active_workers")
+
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="completed")
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_review(parser.parse_args([
+                    "validate-review", "--schema", "audit",
+                    "--run-dir", str(rdir), "--file", au1["output_path"],
+                ]))
+
+            Path(st_rp["slots"]["slot-2"]["memo_path"]).write_text("Rev 2 replacement memo.\n", encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_synthesis")
+            council.record_run_update(rdir, stage="synthesizing")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_audit_prepare")
+
+            au2 = council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["plan_revision"], 2)
+            Path(au2["output_path"]).write_text(
+                json.dumps({
+                    "auditor_verdict": "CLEAN",
+                    "attention": [],
+                    "checked": ["Decision Brief rev 2"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit",
+                "--run-dir", str(rdir), "--file", au2["output_path"],
+            ]))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_to_complete")
+            done = council.record_run_update(rdir, stage="completed", epistemic_verdict="GROUNDED")
+            self.assertEqual(done["stage"], "completed")
+
+        plan_chair = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            chair="codex/gpt-6.3-astra",
+            depth="quick",
+            stakes="low",
+            critique="off",
+        )
+        with tempfile.TemporaryDirectory() as tmp2:
+            state2 = council.init_run_dir(
+                topic="replan-chair",
+                plan=plan_chair,
+                orca_run_id="run_rc",
+                base_dir=Path(tmp2),
+            )
+            rdir2 = Path(state2["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state2["slots"][sid]["memo_path"]).write_text(f"Rev 1 memo {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir2, slot_id=sid, status="completed")
+
+            s4_rec = rdir2 / "stage4" / "receipts"
+            s4_rec.mkdir(parents=True, exist_ok=True)
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_rc", "taskId": "tc1", "dispatchId": "dc1"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir2, stage="stage4")
+            council.record_run_update(rdir2, chair_status="succeeded")
+            self.assertEqual(council.inspect_run_next(rdir2)["action"], "ready_to_complete")
+
+            council.replan_run(
+                rdir2,
+                reassign=["slot-1=host", "slot-2=host"],
+                reason="redo all slots",
+            )
+            st2 = council.load_run_state(rdir2)
+            self.assertEqual(st2["plan_revision"], 2)
+            self.assertEqual(st2["stage"], "stage0_planned")
+            self.assertEqual(st2["chair_dispatch"]["status"], "stale")
+            self.assertEqual(st2["chair_dispatch"]["stale_plan_revision"], 1)
+            self.assertEqual(council.inspect_run_next(rdir2)["action"], "wait_for_active_workers")
+
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir2, stage="completed")
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir2, stage="stage4")
+
+            for sid in ("slot-1", "slot-2"):
+                Path(st2["slots"][sid]["memo_path"]).write_text(f"Rev 2 memo {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir2, slot_id=sid, status="completed")
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_rc", "taskId": "tc2", "dispatchId": "dc2"}}),
+                encoding="utf-8",
+            )
+            ing_rev2 = council.ingest_receipts(rdir2, stage="stage4")
+            self.assertTrue(ing_rev2["all_ok"])
+            st2_ch = council.load_run_state(rdir2)["chair_dispatch"]
+            self.assertEqual(st2_ch["status"], "dispatched")
+            self.assertEqual(st2_ch["plan_revision"], 2)
+            self.assertNotIn("stale_plan_revision", st2_ch)
+            council.record_run_update(rdir2, chair_status="succeeded")
+            done2 = council.record_run_update(rdir2, stage="completed")
+            self.assertEqual(done2["stage"], "completed")
+
+    def test_validate_review_rejects_mismatched_expected_memos_and_record_blocks_direct_audit_validated(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="high",
+            critique="on",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="wrong-evidence",
+                plan=plan,
+                orca_run_id="run_we",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Stage 1 memo for {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            prep = council.prepare_stage2_packets(rdir, seed=7)
+            pkt0 = prep["packets"][0]
+            Path(pkt0["output_path"]).write_text(
+                json.dumps({
+                    "summary": "Wrong coverage review",
+                    "findings": [],
+                    "strongest_insights": {"Z": "Fabricated memo Z"},
+                    "cruxes": [],
+                    "coverage": ["Z"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            parser = council.build_parser()
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_review(parser.parse_args([
+                    "validate-review", "--schema", "research",
+                    "--run-dir", str(rdir), "--critique-id", pkt0["critique_id"],
+                    "--expected-memos", "Z", "--file", pkt0["output_path"],
+                ]))
+            self.assertEqual(
+                council.load_run_state(rdir)["critiques"][pkt0["critique_id"]]["status"],
+                "pending",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, critique_id=pkt0["critique_id"], status="validated")
+
+            Path(pkt0["output_path"]).write_text(
+                json.dumps({
+                    "summary": "Matching coverage review",
+                    "findings": [],
+                    "strongest_insights": {m: f"Insight {m}" for m in pkt0["expected_memos"]},
+                    "cruxes": [],
+                    "coverage": pkt0["expected_memos"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            vr_ok = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--run-dir", str(rdir), "--critique-id", pkt0["critique_id"],
+                "--expected-memos", ",".join(pkt0["expected_memos"]),
+                "--file", pkt0["output_path"],
+            ]))
+            self.assertTrue(vr_ok["valid"])
+
+            Path(state["decision_brief_path"]).write_text("# Brief\n\nContent.\n", encoding="utf-8")
+            council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, audit_status="validated")
+
+            tampered = council.load_run_state(rdir)
+            tampered["audit"]["status"] = "validated"
+            tampered["audit"]["validated_path"] = None
+            council.save_json_atomic(council.run_state_path(rdir), tampered)
+            self.assertNotEqual(council.inspect_run_next(rdir)["action"], "ready_to_complete")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="completed")
+
+    def test_stage2_next_action_host_authoring_and_failed_critique_recovery(self) -> None:
+        cfg_2fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            None,
+            disable_models=["antigravity/claude-*"],
+        )
+        plan_2fam = council.build_research_plan(
+            self.catalog,
+            cfg_2fam,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            critique="on",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="s2-host-wait",
+                plan=plan_2fam,
+                orca_run_id="run_2f",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Stage 1 memo for {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            prep = council.prepare_stage2_packets(rdir, seed=2)
+            ext_pkts = [p for p in prep["packets"] if not p["reviewer_is_host"]]
+            host_pkts = [p for p in prep["packets"] if p["reviewer_is_host"]]
+            self.assertEqual(len(ext_pkts), 1)
+            self.assertEqual(len(host_pkts), 1)
+            ext_pkt, host_pkt = ext_pkts[0], host_pkts[0]
+
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_stage2")
+
+            (rdir / "stage2" / "receipts" / f"{ext_pkt['critique_id']}.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_2f", "taskId": "te1", "dispatchId": "de1"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="stage2")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_stage2_critiques")
+
+            parser = council.build_parser()
+            Path(ext_pkt["output_path"]).write_text(
+                json.dumps({
+                    "summary": "External critique",
+                    "findings": [],
+                    "strongest_insights": {m: f"Strong {m}" for m in ext_pkt["expected_memos"]},
+                    "cruxes": [],
+                    "coverage": ext_pkt["expected_memos"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--run-dir", str(rdir), "--critique-id", ext_pkt["critique_id"],
+                "--file", ext_pkt["output_path"],
+            ]))
+            nxt_host = council.inspect_run_next(rdir)
+            self.assertEqual(nxt_host["action"], "author_host_stage2_critique")
+            self.assertEqual(nxt_host["blockers"], [f"critique:{host_pkt['critique_id']}:pending"])
+
+            Path(host_pkt["output_path"]).write_text(
+                json.dumps({
+                    "summary": "Host critique",
+                    "findings": [],
+                    "strongest_insights": {m: f"Strong {m}" for m in host_pkt["expected_memos"]},
+                    "cruxes": [],
+                    "coverage": host_pkt["expected_memos"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "validate_stage2_critiques")
+            council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--run-dir", str(rdir), "--critique-id", host_pkt["critique_id"],
+                "--file", host_pkt["output_path"],
+            ]))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_synthesis")
+
+        plan_3fam = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            critique="on",
+        )
+        with tempfile.TemporaryDirectory() as tmp2:
+            state2 = council.init_run_dir(
+                topic="s2-failed",
+                plan=plan_3fam,
+                orca_run_id="run_3f",
+                base_dir=Path(tmp2),
+            )
+            rdir2 = Path(state2["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state2["slots"][sid]["memo_path"]).write_text(f"Stage 1 memo {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir2, slot_id=sid, status="completed")
+            prep2 = council.prepare_stage2_packets(rdir2, seed=8)
+            cid = prep2["packets"][0]["critique_id"]
+            for fail_status in ("failed", "stopped", "quota_blocked"):
+                council.record_run_update(rdir2, critique_id=cid, status=fail_status)
+                nxt = council.inspect_run_next(rdir2)
+                self.assertEqual(nxt["action"], "recover_failed_critique")
+                self.assertIn(f"critique:{cid}:{fail_status}", nxt["blockers"])
+
+    def test_anonymize_blocked_on_terminal_runs(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+        )
+        for terminal_stage in ("completed", "stopped", "aborted"):
+            with tempfile.TemporaryDirectory() as tmp:
+                state = council.init_run_dir(
+                    topic=f"anon-{terminal_stage}",
+                    plan=plan,
+                    orca_run_id="run_anon",
+                    base_dir=Path(tmp),
+                )
+                rdir = Path(state["run_dir"])
+                for sid in ("slot-1", "slot-2"):
+                    Path(state["slots"][sid]["memo_path"]).write_text(f"Memo for {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, stage=terminal_stage)
+                before_bytes = council.run_state_path(rdir).read_bytes()
+                with self.assertRaises(council.CouncilError):
+                    council.anonymize_memos(run_dir=rdir, seed=1)
+                self.assertEqual(council.run_state_path(rdir).read_bytes(), before_bytes)
+
+    def test_replan_audit_scopes_paths_blocks_old_output_and_reprepares_cleanly(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="high",
+            critique="off",
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="replan-audit-reuse",
+                plan=plan,
+                orca_run_id="run_ar",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Rev 1 memo {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            council.record_run_update(rdir, stage="synthesizing")
+            brief_path = Path(state["decision_brief_path"])
+            brief_path.write_text("# Decision Brief rev 1\n\nVerdict rev 1.\n", encoding="utf-8")
+
+            au1 = council.cmd_audit(parser.parse_args(["audit", "prepare", "--run-dir", str(rdir), "--offline"]))
+            self.assertTrue(au1["packet_path"].endswith("packet-audit.md"))
+            self.assertTrue(au1["output_path"].endswith("audit-result.md"))
+            rev1_sha = au1["brief_sha256"]
+            self.assertEqual(council.load_run_state(rdir)["audit"]["brief_sha256"], rev1_sha)
+
+            au_rec = rdir / "audit" / "receipts" / "audit.out"
+            au_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ar", "taskId": "ta1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="audit")
+            Path(au1["output_path"]).write_text(
+                json.dumps({
+                    "auditor_verdict": "CLEAN",
+                    "attention": [],
+                    "checked": ["Decision Brief rev 1"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            vr1 = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit",
+                "--run-dir", str(rdir), "--file", au1["output_path"],
+            ]))
+            self.assertTrue(vr1["saved_to"].endswith("audit-validated.json"))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_to_complete")
+
+            council.replan_run(rdir, reassign=["slot-2=host"], reason="fix wrong memo")
+            st_rp = council.load_run_state(rdir)
+            Path(st_rp["slots"]["slot-2"]["memo_path"]).write_text("Rev 2 replacement memo.\n", encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+            council.record_run_update(rdir, stage="synthesizing")
+            brief_path.write_text("# Decision Brief rev 2\n\nVerdict rev 2.\n", encoding="utf-8")
+
+            au2 = council.cmd_audit(parser.parse_args(["audit", "prepare", "--run-dir", str(rdir), "--offline"]))
+            self.assertTrue(au2["packet_path"].endswith("packet-audit-r2.md"))
+            self.assertTrue(au2["output_path"].endswith("audit-result-r2.md"))
+            self.assertFalse(Path(au2["output_path"]).exists())
+            self.assertTrue(Path(au1["output_path"]).exists())
+            self.assertNotEqual(au2["brief_sha256"], rev1_sha)
+            self.assertEqual(council.load_run_state(rdir)["audit"]["brief_sha256"], au2["brief_sha256"])
+
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="audit")
+
+            au_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ar", "taskId": "ta2", "dispatchId": "d2"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="audit")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_audit")
+
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_review(parser.parse_args([
+                    "validate-review", "--schema", "audit",
+                    "--run-dir", str(rdir), "--file", au1["output_path"],
+                ]))
+            with mock.patch.object(sys, "stdin", io.StringIO(Path(au1["output_path"]).read_text(encoding="utf-8"))):
+                with self.assertRaises(council.CouncilError):
+                    council.cmd_validate_review(parser.parse_args([
+                        "validate-review", "--schema", "audit",
+                        "--run-dir", str(rdir), "--file", "-",
+                    ]))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_audit")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["status"], "dispatched")
+
+            Path(au2["output_path"]).write_text(
+                json.dumps({
+                    "auditor_verdict": "CLEAN",
+                    "attention": [],
+                    "checked": ["Decision Brief rev 2"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "validate_audit")
+            vr2 = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit",
+                "--run-dir", str(rdir), "--file", au2["output_path"],
+            ]))
+            self.assertEqual(vr2["plan_revision"], 2)
+            self.assertTrue(vr2["saved_to"].endswith("audit-validated-r2.json"))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_to_complete")
+
+            brief_path.write_text("# Decision Brief rev 2 edited\n\nUpdated verdict.\n", encoding="utf-8")
+            au2b = council.cmd_audit(parser.parse_args(["audit", "prepare", "--run-dir", str(rdir), "--offline"]))
+            self.assertTrue(au2b["packet_path"].endswith("packet-audit-r2-a2.md"))
+            self.assertTrue(au2b["output_path"].endswith("audit-result-r2-a2.md"))
+            self.assertFalse(Path(au2b["output_path"]).exists())
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_audit")
+
+            au_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ar", "taskId": "ta3", "dispatchId": "d3"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="audit")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_audit")
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_review(parser.parse_args([
+                    "validate-review", "--schema", "audit",
+                    "--run-dir", str(rdir), "--file", au2["output_path"],
+                ]))
+
+            Path(au2b["output_path"]).write_text(
+                json.dumps({
+                    "auditor_verdict": "CLEAN",
+                    "attention": [],
+                    "checked": ["Decision Brief rev 2 edited"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            vr2b = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit",
+                "--run-dir", str(rdir), "--file", au2b["output_path"],
+            ]))
+            self.assertTrue(vr2b["saved_to"].endswith("audit-validated-r2-a2.json"))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_to_complete")
+            done = council.record_run_update(rdir, stage="completed", epistemic_verdict="GROUNDED")
+            self.assertEqual(done["stage"], "completed")
+
+    def test_replan_stage2_scopes_paths_and_rejects_old_critique_output(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            slots=2,
+            depth="standard",
+            critique="on",
+            reserved_critic=True,
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="replan-s2-reuse",
+                plan=plan,
+                orca_run_id="run_s2r",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(f"Rev 1 memo {sid}.\n", encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            prep1 = council.cmd_stage2(parser.parse_args(["stage2", "prepare", "--run-dir", str(rdir), "--seed", "4"]))
+            self.assertEqual(len(prep1["packets"]), 1)
+            pkt1 = prep1["packets"][0]
+            cid = pkt1["critique_id"]
+            self.assertEqual(cid, "critique-anthropic-on-A-B")
+            self.assertTrue(pkt1["packet_path"].endswith(f"packet-{cid}.md"))
+            self.assertTrue(pkt1["output_path"].endswith(f"{cid}.md"))
+            self.assertTrue(prep1["label_map_path"].endswith("label-map.json"))
+
+            s2_rec = rdir / "stage2" / "receipts" / f"{cid}.out"
+            s2_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_s2r", "taskId": "tc1", "dispatchId": "dc1"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="stage2")
+            Path(pkt1["output_path"]).write_text(
+                json.dumps({
+                    "summary": "Rev 1 critique",
+                    "findings": [],
+                    "strongest_insights": {"A": "Insight A rev 1", "B": "Insight B rev 1"},
+                    "cruxes": [],
+                    "coverage": ["A", "B"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            vr1 = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--run-dir", str(rdir), "--critique-id", cid,
+                "--file", pkt1["output_path"],
+            ]))
+            self.assertEqual(vr1["stage"], "stage2_done")
+            self.assertTrue(vr1["saved_to"].endswith(f"{cid}-validated.json"))
+
+            council.replan_run(rdir, reassign=["slot-2=host"], reason="fix wrong memo")
+            st_rp = council.load_run_state(rdir)
+            Path(st_rp["slots"]["slot-2"]["memo_path"]).write_text("Rev 2 replacement memo.\n", encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+
+            prep2 = council.cmd_stage2(parser.parse_args(["stage2", "prepare", "--run-dir", str(rdir), "--seed", "4"]))
+            self.assertEqual(len(prep2["packets"]), 1)
+            pkt2 = prep2["packets"][0]
+            self.assertEqual(pkt2["critique_id"], cid)
+            self.assertTrue(pkt2["packet_path"].endswith(f"packet-{cid}-r2.md"))
+            self.assertTrue(pkt2["output_path"].endswith(f"{cid}-r2-out.md"))
+            self.assertTrue(prep2["label_map_path"].endswith("label-map-r2.json"))
+            self.assertFalse(Path(pkt2["output_path"]).exists())
+            self.assertTrue(Path(pkt1["output_path"]).exists())
+
+            st_prep2 = council.load_run_state(rdir)
+            c_state = st_prep2["critiques"][cid]
+            self.assertEqual(c_state["plan_revision"], 2)
+            self.assertEqual(c_state["path"], pkt2["output_path"])
+            self.assertEqual(c_state["output_path"], pkt2["output_path"])
+            self.assertIsNone(c_state["validated_path"])
+            self.assertIsNone(c_state["validated_plan_revision"])
+            self.assertEqual(len(st_prep2.get("archived_critiques") or []), 1)
+            self.assertEqual(st_prep2["archived_critiques"][0]["plan_revision"], 1)
+
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="stage2")
+
+            s2_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_s2r", "taskId": "tc2", "dispatchId": "dc2"}}),
+                encoding="utf-8",
+            )
+            council.ingest_receipts(rdir, stage="stage2")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_stage2_critiques")
+
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_review(parser.parse_args([
+                    "validate-review", "--schema", "research",
+                    "--run-dir", str(rdir), "--critique-id", cid,
+                    "--file", pkt1["output_path"],
+                ]))
+            with mock.patch.object(sys, "stdin", io.StringIO(Path(pkt1["output_path"]).read_text(encoding="utf-8"))):
+                with self.assertRaises(council.CouncilError):
+                    council.cmd_validate_review(parser.parse_args([
+                        "validate-review", "--schema", "research",
+                        "--run-dir", str(rdir), "--critique-id", cid,
+                        "--file", "-",
+                    ]))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_stage2_critiques")
+            self.assertEqual(council.load_run_state(rdir)["critiques"][cid]["status"], "dispatched")
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="synthesizing")
+
+            Path(pkt2["output_path"]).write_text(
+                json.dumps({
+                    "summary": "Rev 2 critique",
+                    "findings": [],
+                    "strongest_insights": {"A": "Insight A rev 2", "B": "Insight B rev 2"},
+                    "cruxes": [],
+                    "coverage": ["A", "B"],
+                    "limitations": [],
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "validate_stage2_critiques")
+            vr2 = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--run-dir", str(rdir), "--critique-id", cid,
+                "--file", pkt2["output_path"],
+            ]))
+            self.assertEqual(vr2["plan_revision"], 2)
+            self.assertEqual(vr2["stage"], "stage2_done")
+            self.assertTrue(vr2["saved_to"].endswith(f"{cid}-r2-validated.json"))
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_synthesis")
+            synth = council.record_run_update(rdir, stage="synthesizing")
+            self.assertEqual(synth["stage"], "synthesizing")
+
+    def test_validate_review_allows_standalone_stdin_without_run_dir(self) -> None:
+        parser = council.build_parser()
+        audit_payload = json.dumps({
+            "auditor_verdict": "CLEAN",
+            "attention": [],
+            "checked": ["Decision Brief"],
+            "limitations": [],
+        })
+        with mock.patch.object(sys, "stdin", io.StringIO(audit_payload)):
+            vr_audit = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "audit", "--file", "-",
+            ]))
+        self.assertTrue(vr_audit["valid"])
+        self.assertEqual(vr_audit["review"]["auditor_verdict"], "CLEAN")
+
+        research_payload = json.dumps({
+            "summary": "Standalone critique via stdin",
+            "findings": [],
+            "strongest_insights": {"A": "Insight A", "B": "Insight B"},
+            "cruxes": [],
+            "coverage": ["A", "B"],
+            "limitations": [],
+        })
+        with mock.patch.object(sys, "stdin", io.StringIO(research_payload)):
+            vr_research = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "research",
+                "--critique-id", "critique-anthropic-on-A-B",
+                "--expected-memos", "A,B",
+                "--file", "-",
+            ]))
+        self.assertTrue(vr_research["valid"])
+        self.assertEqual(vr_research["review"]["summary"], "Standalone critique via stdin")
+
+        debate_payload = json.dumps({
+            "verdict": "APPROVED",
+            "summary": "Standalone debate review via stdin",
+            "findings": [],
+            "coverage": ["Memo A"],
+            "limitations": [],
+        })
+        with mock.patch.object(sys, "stdin", io.StringIO(debate_payload)):
+            vr_debate = council.cmd_validate_review(parser.parse_args([
+                "validate-review", "--schema", "debate", "--file", "-",
+            ]))
+        self.assertTrue(vr_debate["valid"])
+        self.assertEqual(vr_debate["review"]["verdict"], "APPROVED")
 
 
 if __name__ == "__main__":
