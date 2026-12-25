@@ -16,7 +16,11 @@ Full cross-family workflow for high-stakes changes: auth, data models, concurren
 Run once before Phase 2 (and again if authorship changes later):
 
 ```text
-python3 HELPER roles --host-agent <agent> --host-model <model> [--reviewer <seat>] [--builder <seat>] [--inspector <seat>] [--tiebreaker <seat>]
+python3 HELPER roles --host-agent <agent> --host-model <model> \
+  [--reviewer <seat>] [--reviewer-effort <level>] \
+  [--builder <seat>] [--builder-effort <level>] \
+  [--inspector <seat>] [--inspector-effort <level>] \
+  [--tiebreaker <seat>] [--tiebreaker-effort <level>]
 ```
 
 Echo the resolved lineup and tunables in one block before starting:
@@ -26,9 +30,10 @@ Echo the resolved lineup and tunables in one block before starting:
 | `plan` / `PLAN_FILE` | `PLAN.md` | Plan file carried through every phase |
 | `log` / `LOG_FILE` | `PLAN-REVIEW-LOG.md` | Append-only record of rounds, models, verdicts, dispositions, and proof |
 | `rounds` / `MAX_ROUNDS` | `5` | Completed plan-review round cap |
-| `reviewer` | `HELPER roles` | Seat reviewing the plan (never host family unless only 1 family exists) |
-| `builder` | `host` | Seat implementing the plan (`host` or delegated Orca worker) |
-| `inspector` | `HELPER roles` | Fresh seat inspecting final code (never builder family; cold 3rd family preferred) |
+| `reviewer` / `reviewer_effort` | `HELPER roles` | Seat and reasoning effort reviewing the plan (never host family unless only 1 family exists) |
+| `builder` / `builder_effort` | `host` | Seat and reasoning effort implementing the plan (`host` or delegated Orca worker) |
+| `inspector` / `inspector_effort` | `HELPER roles` | Fresh seat and reasoning effort inspecting final code (never builder family; cold 3rd family preferred) |
+| `tiebreaker` / `tiebreaker_effort` | `HELPER roles` | Seat and reasoning effort for cap tie-breaks and `/orca-council challenge` |
 | `with both` | `off` | Two independent guests review the plan in parallel |
 | `research` | proportionate | `none`, `web`, or explicit opt-in `deep` |
 | `mode` | `full` | `full` runs Phases 0 to 3; `review` starts from an existing `PLAN_FILE` |

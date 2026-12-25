@@ -37,7 +37,7 @@ Plain language triggers the lowest level that fits the request.
 
 ## Roles and model discovery
 
-Every seat is a tuple of `(agent, model, effort, family)`. Per-role choices live in `~/.agents/orca-council.json` and are configured with `/setup-orca-council`.
+Every seat is a tuple of `(agent, model, effort, family)`. Each role stores its own model and reasoning effort independently in `~/.agents/orca-council.json`, configured with `/setup-orca-council`.
 
 | Role | Purpose | Default |
 |---|---|---|
@@ -51,8 +51,15 @@ Every seat is a tuple of `(agent, model, effort, family)`. Per-role choices live
 Before dispatching any worker, resolve the lineup against live Orca availability:
 
 ```text
-python3 HELPER roles --host-agent <agent> --host-model <model> [--reviewer <seat>] [--builder <seat>] [--inspector <seat>] [--tiebreaker <seat>]
+python3 HELPER roles --host-agent <agent> --host-model <model> \
+  [--default-guest <seat>] [--default-guest-effort <level>] \
+  [--reviewer <seat>] [--reviewer-effort <level>] \
+  [--builder <seat>] [--builder-effort <level>] \
+  [--inspector <seat>] [--inspector-effort <level>] \
+  [--tiebreaker <seat>] [--tiebreaker-effort <level>]
 ```
+
+Any seat override also accepts inline `agent/model:effort` (for example `codex/gpt-6.3-astra:xhigh`).
 
 Read the JSON output:
 
@@ -150,4 +157,4 @@ When the user challenges a specific claim or unresolved disagreement:
 - `levels/hand-off.md`: isolated worktree builds, own versions, and split work.
 - `levels/loop.md`: full 4-phase Recon, Requirements, Plan Review, and Build + Cold Inspect workflow.
 - `formats/CONTEXT-FORMAT.md` and `formats/ADR-FORMAT.md`: lazy glossary and ADR templates.
-- [../setup-orca-council/SKILL.md](../setup-orca-council/SKILL.md): interactive per-role model and budget setup.
+- [../setup-orca-council/SKILL.md](../setup-orca-council/SKILL.md): interactive per-role model and reasoning effort setup.

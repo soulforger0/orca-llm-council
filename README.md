@@ -39,25 +39,31 @@ cd orca-llm-council
 
 Open a new Orca chat session to load `/orca-council` and `/setup-orca-council`.
 
-## Configure models per role
+## Configure models and reasoning effort per role
 
-Run `/setup-orca-council` (or `/orca-council setup`). The setup skill queries live Orca models, asks for a reasoning budget (`large`, `medium`, or `small`), validates every choice against live Orca availability, and writes `~/.agents/orca-council.json`.
+Run `/setup-orca-council` (or `/orca-council setup`). The setup skill queries live Orca models and lets you choose **both the model and the reasoning budget (effort) independently for each role** (`default_guest`, `reviewer`, `builder`, `inspector`, and `tiebreaker`). Every choice is validated against that exact model's live supported efforts and saved to `~/.agents/orca-council.json`.
+
+For example, you can run `default_guest` on a fast model at `low` or `medium` effort for quick second opinions while setting `reviewer` to `gpt-6.3-astra` at `xhigh` or `max` effort and `inspector` to `claude-opus-5-5` at `high` effort.
 
 | Role | Purpose | Default |
 |---|---|---|
 | `host` / `planner` | Current session owning requirements, shared files, arbitration, and proof checks. | Current Orca session |
-| `default_guest` | Guest for Ask, Back and forth, and Hand-off. | First available family outside host |
-| `reviewer` | Independent plan reviewer in the Loop. | Saved `reviewer`, or outside host family |
+| `default_guest` | Guest for Ask, Back and forth, and Hand-off. | First available family outside host (`medium`) |
+| `reviewer` | Independent plan reviewer in the Loop. | Saved `reviewer`, or outside host family (`high`) |
 | `builder` | Implements the approved plan in the Loop. | `host`, or delegated worker in `new-child` |
-| `inspector` | Fresh post-build code inspector. | Cold third family when available, never builder family |
-| `tiebreaker` | Technical tie-break at round cap or `/orca-council challenge`. | Unused family outside host and reviewer |
+| `inspector` | Fresh post-build code inspector. | Cold third family when available (`high`), never builder family |
+| `tiebreaker` | Technical tie-break at round cap or `/orca-council challenge`. | Unused family outside host and reviewer (`high`) |
 
-You can also inspect or edit configuration from the terminal:
+You can also inspect or set any role's model and reasoning effort from the terminal:
 
 ```bash
 python3 skills/orca-council/scripts/council.py discover
 python3 skills/orca-council/scripts/council.py config show
-python3 skills/orca-council/scripts/council.py roles --host-agent antigravity --host-model gemini-4-neon
+python3 skills/orca-council/scripts/council.py config set --role reviewer --agent codex --model gpt-6.3-astra --effort xhigh
+python3 skills/orca-council/scripts/council.py config set --role default_guest --agent codex --model gpt-6.2-sol --effort medium
+python3 skills/orca-council/scripts/council.py config set --role inspector --agent antigravity --model claude-opus-5-5 --effort high
+# Adjust only a role's reasoning effort later without changing its model:
+python3 skills/orca-council/scripts/council.py config set --role reviewer --effort max
 ```
 
 ## Slash commands and levels
@@ -65,7 +71,7 @@ python3 skills/orca-council/scripts/council.py roles --host-agent antigravity --
 | Command | Behavior |
 |---|---|
 | `/orca-council` | Recommend which role, model, and level fit the task, then wait for confirmation. |
-| `/orca-council setup` | Configure per-role models and effort budget from live Orca providers. |
+| `/orca-council setup` | Configure each role's model and reasoning effort individually from live Orca providers. |
 | `/orca-council route` | Return a concise routing brief without launching a worker. |
 | `/orca-council <agent\|model\|family>` | Run a blind one-round Ask on that seat. |
 | `/orca-council loop` | Run the full 4-phase Loop: Recon, Requirements, Plan Review, and Build + Cold Inspect. |
@@ -115,10 +121,9 @@ Run this once in any Orca chat, or whenever you sign in to a new provider:
 
 What happens:
 
-1. The skill runs `council.py discover` and lists every signed-in agent, model, family, and effort level, plus any signed-out agent.
-2. You pick a reasoning budget (`large`, `medium`, or `small`).
-3. You accept the proposed cross-family lineup or customize `default_guest`, `reviewer`, `builder`, `inspector`, and `tiebreaker`.
-4. Every choice is validated against live Orca models and saved to `~/.agents/orca-council.json`.
+1. The skill runs `council.py discover` and lists every signed-in agent, model, family, and exact supported effort levels, plus any signed-out agent.
+2. For each role (`default_guest`, `reviewer`, `builder`, `inspector`, `tiebreaker`), you pick a model (or `host` for `builder`) and pick that role's reasoning effort from the exact levels that model supports.
+3. Every role is validated against live Orca models and saved independently to `~/.agents/orca-council.json`.
 
 ### 2. Blind second opinion (Ask)
 
