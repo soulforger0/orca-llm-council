@@ -2458,6 +2458,33 @@ def _path_nonempty(path_str: Any, file_flags: dict[str, bool] | None = None) -> 
         return False
 
 
+def _revision_attempt_suffix(plan_rev: int, attempt: int = 1) -> str:
+    parts: list[str] = []
+    if plan_rev > 1:
+        parts.append(f"-r{plan_rev}")
+    if attempt > 1:
+        parts.append(f"-a{attempt}")
+    return "".join(parts)
+
+
+def _default_validated_path(
+    run_dir: Path,
+    *,
+    schema: str,
+    plan_rev: int,
+    attempt: int = 1,
+    critique_id: str | None = None,
+) -> Path:
+    suffix = _revision_attempt_suffix(plan_rev, attempt)
+    if schema == "research":
+        if not critique_id:
+            raise CouncilError("Default validated path for research schema requires critique_id.")
+        return (run_dir / "stage2" / f"{critique_id}{suffix}-validated.json").resolve()
+    if schema == "audit":
+        return (run_dir / "audit" / f"audit-validated{suffix}.json").resolve()
+    raise CouncilError(f"Unsupported schema '{schema}' for default validated path.")
+
+
 def _current_critiques(state: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     curr_rev = int(state.get("plan_revision") or 1)
     out: list[tuple[str, dict[str, Any]]] = []
@@ -2761,7 +2788,9 @@ def record_run_update(
         if status is not None:
             c_entry["status"] = status
         if critique_path is not None:
-            c_entry["path"] = str(Path(critique_path).expanduser().resolve())
+            resolved_cpath = str(Path(critique_path).expanduser().resolve())
+            c_entry["path"] = resolved_cpath
+            c_entry["output_path"] = resolved_cpath
         if receipt_path is not None:
             c_entry["receipt_path"] = str(Path(receipt_path).expanduser().resolve())
         if note is not None:
@@ -4338,6 +4367,28 @@ def ingest_receipts(
                     f"{target_entry.get('stale_plan_revision')}; launch a new Chair dispatch for plan_revision {curr_rev}."
                 )
             _assert_can_start_chair(state, new_dispatch_id=dispatch_id_val)
+        elif kind == "audit":
+            archived_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_audits") or [])
+                if isinstance(a, dict) and a.get("dispatch_id")
+            }
+            if new_dispatch_id and new_dispatch_id in archived_dids:
+                raise CouncilError(
+                    f"Stale audit receipt '{dispatch_id_val}' belongs to a superseded audit revision/attempt; "
+                    f"launch a new audit worker for plan_revision {curr_rev}."
+                )
+        elif kind == "critique":
+            archived_dids = {
+                str(c.get("dispatch_id") or "").strip()
+                for c in (state.get("archived_critiques") or [])
+                if isinstance(c, dict) and c.get("dispatch_id") and c.get("critique_id") == tid
+            }
+            if new_dispatch_id and new_dispatch_id in archived_dids:
+                raise CouncilError(
+                    f"Stale critique receipt '{dispatch_id_val}' for '{tid}' belongs to a superseded revision/attempt; "
+                    f"launch a new Stage 2 worker for plan_revision {curr_rev}."
+                )
 
         had_quarantine = "quarantined_receipt" in target_entry
         target_entry.pop("quarantined_receipt", None)
@@ -4654,9 +4705,11 @@ def prepare_stage2_packets(
     if not items:
         raise CouncilError("No eligible Stage 1 memos found on disk to prepare Stage 2 packets.")
 
+    prev_label_map = state.get("label_map") if isinstance(state.get("label_map"), dict) else {}
     actual_seed, label_map, reused = _resolve_frozen_label_map(items, state, seed=seed, reseed=reseed)
     nonce = (state.get("boundary_nonce") if (reused and state.get("boundary_nonce")) else uuid.uuid4().hex[:8])
     plan_rev = int(state.get("plan_revision") or 1)
+    same_label_map = bool(prev_label_map) and prev_label_map == label_map
 
     slot_to_label = {meta["slot_id"]: label for label, meta in label_map.items()}
     accepted_slot_ids = set(slot_to_label.keys())
@@ -4708,20 +4761,60 @@ def prepare_stage2_packets(
 
     stage2_dir = (run_dir / "stage2").resolve()
     (stage2_dir / "receipts").mkdir(parents=True, exist_ok=True)
-    map_path = stage2_dir / "label-map.json"
+    map_filename = f"label-map-r{plan_rev}.json" if plan_rev > 1 else "label-map.json"
+    map_path = stage2_dir / map_filename
     save_json_atomic(map_path, {"seed": actual_seed, "boundary_nonce": nonce, "plan_revision": plan_rev, "label_map": label_map})
 
     packets_out: list[dict[str, Any]] = []
     residual_warnings: list[str] = []
     critiques_state = state.setdefault("critiques", {})
+    prepared_cids: set[str] = set()
 
     for idx, grp in enumerate(grouped.values(), start=1):
         expected_memos = sorted(grp["expected_memos"])
         assigned_slots = sorted(grp["assigned_slots"])
         tag = "host" if grp["reviewer_is_host"] else slugify(grp["reviewer_family"] or f"r{idx}", 16)
         cid = f"critique-{tag}-on-{'-'.join(expected_memos)}"
-        packet_path = stage2_dir / f"packet-{cid}.md"
-        output_path = stage2_dir / f"{cid}.md"
+        prepared_cids.add(cid)
+
+        existing = critiques_state.get(cid)
+        critique_attempt = 1
+        if isinstance(existing, dict):
+            ex_rev = existing.get("plan_revision")
+            ex_status = str(existing.get("status") or "").lower()
+            same_rev = ex_rev is not None and int(ex_rev) == plan_rev and ex_status != "stale"
+            if same_rev:
+                ex_attempt = int(existing.get("attempt") or 1)
+                ex_out = existing.get("output_path") or existing.get("path")
+                reuse_same_attempt = (
+                    same_label_map
+                    and ex_status == "pending"
+                    and not existing.get("dispatch_id")
+                    and not existing.get("validated_path")
+                    and not (ex_out and Path(str(ex_out)).exists())
+                    and sorted(existing.get("assigned_slots") or []) == assigned_slots
+                    and sorted(existing.get("expected_memos") or []) == expected_memos
+                )
+                if reuse_same_attempt:
+                    critique_attempt = ex_attempt
+                else:
+                    archived = dict(existing)
+                    archived.setdefault("archived_at", now_iso())
+                    state.setdefault("archived_critiques", []).append(archived)
+                    critique_attempt = ex_attempt + 1
+            else:
+                archived = dict(existing)
+                archived.setdefault("archived_at", now_iso())
+                state.setdefault("archived_critiques", []).append(archived)
+                critique_attempt = 1
+
+        suffix = _revision_attempt_suffix(plan_rev, critique_attempt)
+        output_path = stage2_dir / (f"{cid}{suffix}-out.md" if suffix else f"{cid}.md")
+        while output_path.exists():
+            critique_attempt += 1
+            suffix = _revision_attempt_suffix(plan_rev, critique_attempt)
+            output_path = stage2_dir / f"{cid}{suffix}-out.md"
+        packet_path = stage2_dir / f"packet-{cid}{suffix}.md"
         tailored_schema = schema_template("research-critique", expected_memos=expected_memos)
 
         sections = [
@@ -4770,6 +4863,7 @@ def prepare_stage2_packets(
             "critique_id": cid,
             "status": "pending",
             "plan_revision": plan_rev,
+            "attempt": critique_attempt,
             "reviewer_is_host": grp["reviewer_is_host"],
             "reviewer_family": grp["reviewer_family"],
             "reviewer_seat": grp["reviewer_seat"],
@@ -4778,6 +4872,11 @@ def prepare_stage2_packets(
             "expected_memos": expected_memos,
             "packet_path": str(packet_path),
             "path": str(output_path),
+            "output_path": str(output_path),
+            "validated_path": None,
+            "validated_plan_revision": None,
+            "validated_verdict": None,
+            "validated_at": None,
             "task_id": None,
             "dispatch_id": None,
             "receipt_path": None,
@@ -4787,6 +4886,7 @@ def prepare_stage2_packets(
         packets_out.append({
             "critique_id": cid,
             "plan_revision": plan_rev,
+            "attempt": critique_attempt,
             "reviewer_is_host": grp["reviewer_is_host"],
             "reviewer_family": grp["reviewer_family"],
             "reviewer_seat": grp["reviewer_seat"],
@@ -4799,11 +4899,24 @@ def prepare_stage2_packets(
             "schema": tailored_schema,
         })
 
+    for old_cid, old_entry in list(critiques_state.items()):
+        if old_cid in prepared_cids or not isinstance(old_entry, dict):
+            continue
+        if str(old_entry.get("status") or "").lower() != "stale":
+            old_entry["status"] = "stale"
+            old_entry["updated_at"] = now_iso()
+            archived = dict(old_entry)
+            archived.setdefault("archived_at", now_iso())
+            state.setdefault("archived_critiques", []).append(archived)
+
     _freeze_accepted_stage1(state)
     state["label_map"] = label_map
     state["shuffle_seed"] = actual_seed
     state["boundary_nonce"] = nonce
-    _advance_stage(state, "stage2_prepared")
+    if state.get("stage") in ("stage2_running", "stage2_done"):
+        state["stage"] = "stage2_prepared"
+    else:
+        _advance_stage(state, "stage2_prepared")
     _bump_state_revision(state)
     save_json_atomic(run_state_path(run_dir), state)
     append_decision_log(
@@ -5011,14 +5124,51 @@ def prepare_brief_audit(
     auditor_seat, independent, warnings = _pick_audit_seat(
         state, catalog=catalog, config=config, seat_override=seat_override
     )
+    plan_rev = int(state.get("plan_revision") or 1)
+    brief_bytes = brief_path.read_bytes()
+    brief_sha256 = sha256_bytes(brief_bytes)
+
+    prev_audit = state.get("audit")
+    audit_attempt = 1
+    if isinstance(prev_audit, dict):
+        prev_rev = prev_audit.get("plan_revision")
+        prev_status = str(prev_audit.get("status") or "").lower()
+        same_rev = prev_rev is not None and int(prev_rev) == plan_rev and prev_status != "stale"
+        if same_rev:
+            prev_attempt = int(prev_audit.get("audit_attempt") or 1)
+            prev_out = prev_audit.get("output_path")
+            reuse_same_attempt = (
+                prev_status == "pending"
+                and not prev_audit.get("dispatch_id")
+                and not prev_audit.get("validated_path")
+                and not (prev_out and Path(str(prev_out)).exists())
+                and prev_audit.get("brief_sha256") == brief_sha256
+            )
+            if reuse_same_attempt:
+                audit_attempt = prev_attempt
+            else:
+                archived = dict(prev_audit)
+                archived.setdefault("archived_at", now_iso())
+                state.setdefault("archived_audits", []).append(archived)
+                audit_attempt = prev_attempt + 1
+        else:
+            archived = dict(prev_audit)
+            archived.setdefault("archived_at", now_iso())
+            state.setdefault("archived_audits", []).append(archived)
+            audit_attempt = 1
+
     audit_dir = (run_dir / "audit").resolve()
     (audit_dir / "receipts").mkdir(parents=True, exist_ok=True)
-    packet_path = audit_dir / "packet-audit.md"
-    output_path = audit_dir / "audit-result.md"
+    suffix = _revision_attempt_suffix(plan_rev, audit_attempt)
+    while (audit_dir / f"audit-result{suffix}.md").exists():
+        audit_attempt += 1
+        suffix = _revision_attempt_suffix(plan_rev, audit_attempt)
+    packet_path = audit_dir / f"packet-audit{suffix}.md"
+    output_path = audit_dir / f"audit-result{suffix}.md"
     nonce = uuid.uuid4().hex[:8]
     tailored_schema = schema_template("brief-audit")
 
-    brief_text = brief_path.read_text(encoding="utf-8", errors="replace").strip()
+    brief_text = brief_bytes.decode("utf-8", errors="replace").strip()
     dlog_path = decisions_log_path(run_dir)
     dlog_text = (
         dlog_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -5101,13 +5251,17 @@ def prepare_brief_audit(
     state["decision_brief_path"] = str(brief_path)
     state["audit"] = {
         "status": "pending",
-        "plan_revision": int(state.get("plan_revision") or 1),
+        "plan_revision": plan_rev,
+        "audit_attempt": audit_attempt,
+        "brief_sha256": brief_sha256,
         "auditor_is_host": False,
         "auditor_seat": auditor_seat,
         "auditor_family": auditor_seat.get("family"),
         "independent": independent,
         "packet_path": str(packet_path),
         "output_path": str(output_path),
+        "validated_path": None,
+        "validated_plan_revision": None,
         "task_id": None,
         "dispatch_id": None,
         "receipt_path": None,
@@ -5121,13 +5275,16 @@ def prepare_brief_audit(
         phase="audit_prepare",
         decision=f"Prepared outside-family Trail+Brief audit ({auditor_seat.get('agent')}/{auditor_seat.get('model')}, independent={independent})",
         why="Verify synthesized Decision Brief and trail against Stage 1 evidence without re-running full critique",
-        evidence="audit/packet-audit.md",
+        evidence=f"audit/{packet_path.name}",
         result="ready_to_launch",
     )
 
     return {
         "run_id": state.get("run_id"),
         "orca_run_id": orca_run_id,
+        "plan_revision": plan_rev,
+        "audit_attempt": audit_attempt,
+        "brief_sha256": brief_sha256,
         "state_revision": state["state_revision"],
         "auditor_seat": auditor_seat,
         "independent": independent,
@@ -5740,13 +5897,12 @@ def record_validated_review(
     *,
     schema: str,
     record: dict[str, Any],
-    validated_path: Path,
+    validated_path: Path | None = None,
     critique_id: str | None = None,
     expected_revision: int | None = None,
 ) -> dict[str, Any]:
     state = load_run_state(run_dir)
     _assert_not_terminal(state, "validate-review")
-    vpath_str = str(validated_path.resolve())
     now_ts = str(record.get("recorded_at") or now_iso())
     review = record.get("review") if isinstance(record.get("review"), dict) else {}
 
@@ -5762,6 +5918,20 @@ def record_validated_review(
             raise CouncilError(
                 f"Critique '{critique_id}' belongs to stale plan_revision {c_rev} (current: {curr_rev})."
             )
+        resolved_vpath = (
+            validated_path.resolve()
+            if validated_path is not None
+            else _default_validated_path(
+                run_dir,
+                schema="research",
+                plan_rev=curr_rev,
+                attempt=int(c_entry.get("attempt") or 1),
+                critique_id=critique_id,
+            )
+        )
+        if validated_path is None:
+            save_json_atomic(resolved_vpath, record)
+        vpath_str = str(resolved_vpath)
         findings = review.get("findings") if isinstance(review.get("findings"), list) else []
         v_verdict = "FLAGS" if findings else "CLEAN"
         c_entry["status"] = "validated"
@@ -5801,6 +5971,19 @@ def record_validated_review(
         else:
             au = {"status": "pending", "plan_revision": curr_rev}
             state["audit"] = au
+        resolved_vpath = (
+            validated_path.resolve()
+            if validated_path is not None
+            else _default_validated_path(
+                run_dir,
+                schema="audit",
+                plan_rev=curr_rev,
+                attempt=int(au.get("audit_attempt") or 1),
+            )
+        )
+        if validated_path is None:
+            save_json_atomic(resolved_vpath, record)
+        vpath_str = str(resolved_vpath)
         auditor_verdict = str(review.get("auditor_verdict") or "")
         attention = review.get("attention") if isinstance(review.get("attention"), list) else []
         au["status"] = "validated"
@@ -5827,10 +6010,10 @@ def record_validated_review(
 
 
 def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
-    raw_text = Path(args.file).read_text(encoding="utf-8") if args.file != "-" else sys.stdin.read()
-    parsed = extract_json_payload(raw_text)
     expected = [m.strip() for m in (args.expected_memos or "").split(",") if m.strip()] or None
     plan_revision: int | None = None
+    attempt_num = 1
+    brief_sha256: str | None = None
     rdir = Path(args.run_dir).expanduser().resolve() if args.run_dir else None
 
     if rdir is not None and args.schema == "research" and args.critique_id:
@@ -5845,7 +6028,18 @@ def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
             raise CouncilError(
                 f"Critique '{args.critique_id}' belongs to stale plan_revision {c_rev} (current: {curr_rev})."
             )
+        if args.file != "-":
+            bound_path = c_entry.get("output_path") or c_entry.get("path")
+            if bound_path:
+                expected_output = Path(str(bound_path)).expanduser().resolve()
+                provided_file = Path(args.file).expanduser().resolve()
+                if provided_file != expected_output:
+                    raise CouncilError(
+                        f"Critique input file '{provided_file}' does not match bound output_path "
+                        f"'{expected_output}' for critique '{args.critique_id}' (plan_revision {curr_rev})."
+                    )
         plan_revision = curr_rev
+        attempt_num = int(c_entry.get("attempt") or 1)
         bound_expected = c_entry.get("expected_memos")
         if bound_expected:
             bound_norm = sorted({str(m).strip() for m in bound_expected if str(m).strip()})
@@ -5871,7 +6065,21 @@ def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
                     f"Audit belongs to stale plan_revision {au_rev} (current: {curr_rev}); "
                     "prepare a new audit for the current plan revision first."
                 )
+            if args.file != "-" and au_entry.get("output_path"):
+                expected_output = Path(str(au_entry["output_path"])).expanduser().resolve()
+                provided_file = Path(args.file).expanduser().resolve()
+                if provided_file != expected_output:
+                    raise CouncilError(
+                        f"Audit input file '{provided_file}' does not match bound output_path "
+                        f"'{expected_output}' for plan_revision {curr_rev}."
+                    )
+            attempt_num = int(au_entry.get("audit_attempt") or 1)
+            if isinstance(au_entry.get("brief_sha256"), str):
+                brief_sha256 = au_entry["brief_sha256"]
         plan_revision = curr_rev
+
+    raw_text = Path(args.file).read_text(encoding="utf-8") if args.file != "-" else sys.stdin.read()
+    parsed = extract_json_payload(raw_text)
 
     if args.schema == "research":
         review = validate_research_review_obj(
@@ -5891,6 +6099,8 @@ def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
         record["critique_id"] = args.critique_id
     if plan_revision is not None:
         record["plan_revision"] = plan_revision
+    if brief_sha256 is not None:
+        record["brief_sha256"] = brief_sha256
     if expected is not None:
         record["expected_memos"] = expected
     if args.agent:
@@ -5906,9 +6116,20 @@ def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
         out_path = Path(args.out).expanduser().resolve()
     elif rdir is not None:
         if args.schema == "research" and args.critique_id:
-            out_path = (rdir / "stage2" / f"{args.critique_id}-validated.json").resolve()
+            out_path = _default_validated_path(
+                rdir,
+                schema="research",
+                plan_rev=plan_revision or 1,
+                attempt=attempt_num,
+                critique_id=args.critique_id,
+            )
         elif args.schema == "audit":
-            out_path = (rdir / "audit" / "audit-validated.json").resolve()
+            out_path = _default_validated_path(
+                rdir,
+                schema="audit",
+                plan_rev=plan_revision or 1,
+                attempt=attempt_num,
+            )
 
     if out_path is not None:
         save_json_atomic(out_path, record)
