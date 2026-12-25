@@ -34,7 +34,7 @@ Run both commands:
 
 ```text
 python3 HELPER config show
-python3 HELPER roles --host-agent <current_agent> --host-model <current_model>
+python3 HELPER roles --host-agent <current_agent> --host-model <current_model> [--host-effort <current_effort>]
 ```
 
 Show a single table of all four configurable roles with their current (or auto-resolved default) `(agent, model, effort, family)` and the model's supported efforts:
@@ -64,26 +64,26 @@ Ask the user (using `ask_question`, `AskUserQuestion`, `AskQuestion`, or numbere
 For each role being configured, collect **two independent choices**:
 
 1. **Model:** offer only live validated `agent / model` entries from step 1 (plus `host (current Orca session)` for `chair`), putting the recommended cross-family choice first.
-2. **Reasoning budget (effort) for that role:** offer only the exact `efforts` supported by the model chosen for that role (skip if `chair` is set to `host`, or if the chosen model has an empty `efforts` list). Put a sensible default first (for example `medium` for fast `default_guest` Ask rounds, `high` or `xhigh` for deep `researcher` and `critic` work), while keeping every supported level selectable (`low`, `medium`, `high`, `xhigh`, `max`, etc.).
+2. **Reasoning budget (effort) for that role:** put `inherit (Recommended): match the current session's reasoning effort (clamped to this model's highest supported level)` first, followed by every exact level in the chosen model's `efforts` list (`low`, `medium`, `high`, `xhigh`, `max`, etc.). Skip this step only when `chair` is set to `host`, or when the chosen model has an empty `efforts` list.
 
 Batch model questions cleanly, then batch the matching per-role effort questions so every effort option shown is guaranteed valid for the exact model chosen for that role.
 
 ### 4. Save and validate each role
 
-Write every confirmed role through `HELPER` (which validates `(agent, model, effort)` against live Orca before saving atomically):
+Write every confirmed role through `HELPER` (which validates `(agent, model, effort)` against live Orca before saving atomically; omitting `--effort` defaults to `inherit`):
 
 ```text
-python3 HELPER config set --role default_guest --agent <agent> --model <model> --effort <effort>
-python3 HELPER config set --role researcher --agent <agent> --model <model> --effort <effort>
-python3 HELPER config set --role critic --agent <agent> --model <model> --effort <effort>
+python3 HELPER config set --role default_guest --agent <agent> --model <model> --effort <inherit|level>
+python3 HELPER config set --role researcher --agent <agent> --model <model> --effort <inherit|level>
+python3 HELPER config set --role critic --agent <agent> --model <model> --effort <inherit|level>
 python3 HELPER config set --role chair --host
-# or: python3 HELPER config set --role chair --agent <agent> --model <model> --effort <effort>
+# or: python3 HELPER config set --role chair --agent <agent> --model <model> --effort <inherit|level>
 ```
 
 To change only a role's reasoning budget later without changing its model, run:
 
 ```text
-python3 HELPER config set --role <role> --effort <effort>
+python3 HELPER config set --role <role> --effort <inherit|level>
 ```
 
 If `same_family_ok` changed, save `--same-family-ok on|off`. Never pass `--no-validate` during setup. If any call fails validation, show the exact error and ask the user to choose a valid model or effort.

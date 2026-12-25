@@ -187,6 +187,44 @@ class TestCouncil(unittest.TestCase):
         self.assertEqual(roles_codex["same_family"], [])
         self.assertTrue(len(roles_codex["warnings"]) >= 1)
 
+    def test_inherit_effort_default_and_clamping(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        roles = council.resolve_roles(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="xhigh",
+        )
+        # Codex supports xhigh directly; Claude Opus 5.5 clamps xhigh -> high
+        self.assertEqual(roles["default_guest"]["configured_effort"], "inherit")
+        self.assertEqual(roles["default_guest"]["effort"], "xhigh")
+        self.assertEqual(roles["critic"]["configured_effort"], "inherit")
+        self.assertEqual(roles["critic"]["effort"], "high")
+        self.assertIn("clamped", roles["critic"]["effort_source"])
+
+        # Alias "Extra" normalizes to "xhigh"
+        extra = council.resolve_roles(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="Extra",
+        )
+        self.assertEqual(extra["researcher"]["effort"], "xhigh")
+        self.assertEqual(extra["critic"]["effort"], "high")
+
+        # Omitting host_effort omits --effort cleanly so provider default applies
+        unknown = council.resolve_roles(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+        )
+        self.assertIsNone(unknown["researcher"]["effort"])
+        self.assertNotIn("--effort", unknown["researcher"]["worker_flags"])
+        self.assertEqual(unknown["researcher"]["configured_effort"], "inherit")
+
     def test_resolve_roles_panel_and_overrides(self) -> None:
         cfg = {"version": 3, "same_family_ok": False, "roles": {}}
         roles = council.resolve_roles(

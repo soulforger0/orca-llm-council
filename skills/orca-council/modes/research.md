@@ -11,7 +11,7 @@ Unlike a fixed template, **the host dynamically breaks down the question, design
 1. **Resolve available cross-family seats** from live Orca models and saved per-role preferences:
 
    ```text
-   python3 HELPER roles --host-agent <agent> --host-model <model>
+   python3 HELPER roles --host-agent <agent> --host-model <model> [--host-effort <current_effort>]
    ```
 
    Inspect `researcher`, `critic`, `chair`, `challenge`, and `panel` (every seat already carries exact `worker_flags` and `family`).

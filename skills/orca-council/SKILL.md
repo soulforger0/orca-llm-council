@@ -44,22 +44,22 @@ Every seat is a tuple of `(agent, model, effort, family)`. Each role owns its ow
 
 | Role | Purpose | Default (auto-selected from live Orca) |
 |---|---|---|
-| `default_guest` | Automatic outside-family guest for **Ask** and default **Debate** partner. | First available model outside host's family (`medium`) |
-| `researcher` | Lead external analyst in **Research** Stage 1. | Strongest available model outside host's family (`high`) |
-| `critic` | Adversarial red-teamer for **Research** anonymous peer critique and **Debate** formal critique. | Distinct family from both host and `researcher` when 3+ families exist (`high`) |
-| `chair` | Synthesizer for **Research** final brief (`host` by default, or a dedicated model) and blind judge for `/orca-council challenge`. | `host` for synthesis; unused third family for `challenge` (`high`) |
+| `default_guest` | Automatic outside-family guest for **Ask** and default **Debate** partner. | First available model outside host's family (`inherit`) |
+| `researcher` | Lead external analyst in **Research** Stage 1. | Strongest available model outside host's family (`inherit`) |
+| `critic` | Adversarial red-teamer for **Research** anonymous peer critique and **Debate** formal critique. | Distinct family from both host and `researcher` when 3+ families exist (`inherit`) |
+| `chair` | Synthesizer for **Research** final brief (`host` by default, or a dedicated model) and blind judge for `/orca-council challenge`. | `host` for synthesis; unused third family for `challenge` (`inherit`) |
 
 Before dispatching any worker, resolve the live lineup:
 
 ```text
-python3 HELPER roles --host-agent <agent> --host-model <model> \
-  [--default-guest <seat>] [--default-guest-effort <level>] \
-  [--researcher <seat>] [--researcher-effort <level>] \
-  [--critic <seat>] [--critic-effort <level>] \
-  [--chair <seat>] [--chair-effort <level>]
+python3 HELPER roles --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
+  [--default-guest <seat>] [--default-guest-effort <inherit|level>] \
+  [--researcher <seat>] [--researcher-effort <inherit|level>] \
+  [--critic <seat>] [--critic-effort <inherit|level>] \
+  [--chair <seat>] [--chair-effort <inherit|level>]
 ```
 
-Any seat override also accepts inline `agent/model:effort` (for example `codex/gpt-6.3-astra:xhigh`).
+Pass `--host-effort` whenever your current session's reasoning effort is known (for example `low`, `medium`, `high`, or `xhigh`) so any role set to `inherit` receives the matching effort (clamped to that model's highest supported level). Any seat override also accepts inline `agent/model:effort` (for example `codex/gpt-6.3-astra:xhigh` or `codex/gpt-6.3-astra:inherit`).
 
 Read the JSON output:
 

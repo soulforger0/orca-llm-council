@@ -46,14 +46,14 @@ Open a new Orca chat session to load `/orca-council` and `/setup-orca-council`.
 
 Run `/setup-orca-council` (or `/orca-council setup`). The setup skill queries live Orca models and lets you choose **both the model and the reasoning budget (effort) independently for each role** (`default_guest`, `researcher`, `critic`, and `chair`). Every choice is validated against that exact model's live supported efforts and saved to `~/.agents/orca-council.json`.
 
-For example, you can put `default_guest` on `codex / gpt-6.2-sol` at `low` or `medium` effort for fast second opinions, `researcher` on `codex / gpt-6.3-astra` at `xhigh` or `max` effort for deep analysis, `critic` on `antigravity / claude-opus-5-5` at `high` effort for red-teaming, and `chair` on `host`.
+The default reasoning effort for every role is **`inherit`**, which tracks your current session's reasoning effort and clamps automatically to the highest level each guest model supports (for example, `xhigh` passes through to `codex/gpt-6.3-astra` and clamps to `high` on `antigravity/claude-opus-5-5`). You can override any individual role to a fixed effort (`low`, `medium`, `high`, `xhigh`, `max`, etc.) whenever you want faster second opinions or deeper analysis.
 
 | Role | Purpose | Default (auto-selected from live Orca) |
 |---|---|---|
-| `default_guest` | Automatic outside-family guest for **Ask** and default **Debate**. | First available family outside host (`medium`) |
-| `researcher` | Lead external analyst in **Research** Stage 1. | Strongest available family outside host (`high`) |
-| `critic` | Adversarial red-teamer in **Research** Stage 2 and **Debate** critiques. | Distinct family from host and `researcher` when 3+ families exist (`high`) |
-| `chair` | Synthesizer in **Research** (`host` by default, or dedicated seat) and `/orca-council challenge`. | `host` for synthesis; unused third family for `challenge` (`high`) |
+| `default_guest` | Automatic outside-family guest for **Ask** and default **Debate**. | First available family outside host (`inherit`) |
+| `researcher` | Lead external analyst in **Research** Stage 1. | Strongest available family outside host (`inherit`) |
+| `critic` | Adversarial red-teamer in **Research** Stage 2 and **Debate** critiques. | Distinct family from host and `researcher` when 3+ families exist (`inherit`) |
+| `chair` | Synthesizer in **Research** (`host` by default, or dedicated seat) and `/orca-council challenge`. | `host` for synthesis; unused third family for `challenge` (`inherit`) |
 
 You can also inspect or configure any role from the terminal:
 
@@ -61,8 +61,8 @@ You can also inspect or configure any role from the terminal:
 python3 skills/orca-council/scripts/council.py discover
 python3 skills/orca-council/scripts/council.py config show
 python3 skills/orca-council/scripts/council.py config set --role default_guest --agent codex --model gpt-6.2-sol --effort medium
-python3 skills/orca-council/scripts/council.py config set --role researcher --agent codex --model gpt-6.3-astra --effort xhigh
-python3 skills/orca-council/scripts/council.py config set --role critic --agent antigravity --model claude-opus-5-5 --effort high
+python3 skills/orca-council/scripts/council.py config set --role researcher --agent codex --model gpt-6.3-astra --effort inherit
+python3 skills/orca-council/scripts/council.py config set --role critic --agent antigravity --model claude-opus-5-5 --effort inherit
 python3 skills/orca-council/scripts/council.py config set --role chair --host
 # Adjust only a role's reasoning effort later without changing its model:
 python3 skills/orca-council/scripts/council.py config set --role researcher --effort max
@@ -124,7 +124,7 @@ Run once in any Orca chat, or whenever you sign in to a new provider:
 What happens:
 
 1. `council.py discover` lists every signed-in agent, model, vendor family, and exact supported effort levels, plus any signed-out agent.
-2. For each role (`default_guest`, `researcher`, `critic`, `chair`), you choose a model (or `host` for `chair`) and pick that role's reasoning effort from the exact levels that model supports.
+2. For each role (`default_guest`, `researcher`, `critic`, `chair`), you choose a model (or `host` for `chair`) and pick either `inherit` (the default, matching your current session's reasoning effort) or a fixed level from the exact efforts that model supports.
 3. Every role is validated against live Orca models and saved independently to `~/.agents/orca-council.json`.
 
 ### 2. Automatic blind second opinion (Ask, no seat required)
