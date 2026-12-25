@@ -95,13 +95,13 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
 
 ## Side-effect monitoring, Orca safety, retries, replanning, and stand-down
 
-- **Verify artifacts on disk, never self-reports:** Run anytime (and after compaction or wakes):
+- **Single wake-driven next-action check and disk verification (never self-reports):** On every wake and after compaction, run `run next` first to read the exact next phase transition, blockers, and terminal state:
 
   ```text
-  python3 HELPER run status --run-dir <run_dir>
+  python3 HELPER run next --run-dir <run_dir>
   ```
 
-  `run status` grades every memo (`COMPLETE`, `PARTIAL`, `STUB`, `MISSING`), excludes `STUB` files (empty, < 3 words, or error-only text) and ineligible statuses (`failed`, `stopped`, `quota_blocked`, `dropped`, `start_failed`, `dispatch_unknown`) from `quorum_met`, surfaces `contract_gaps`, flags `overdue_slots` past `stuck_after_sec`, and prints `next_recommended_action`. Run `python3 HELPER validate-memo --run-dir <run_dir> [--strict]` for a full contract breakdown.
+  When `terminal` is `true` (`completed`, `stopped`, or `aborted`), stop immediately and do not mutate run state or ingest late receipts. Run `python3 HELPER run status --run-dir <run_dir>` whenever you need the full per-slot breakdown (`COMPLETE`, `PARTIAL`, `STUB`, `MISSING`), `contract_gaps`, and `overdue_slots` past `stuck_after_sec`. Both commands share the same state-machine transition engine (`next_recommended_action` matches `run next`'s `action`). Run `python3 HELPER validate-memo --run-dir <run_dir> [--strict]` for a full contract breakdown.
 - **Judge laggards by side effects (never poll):** Never run watch scripts or poll `orchestration check` (Orca wakes you). On any wake -- especially once `quorum_met` is true and a slot appears in `overdue_slots` -- check `<memo_path>`, `ORCA orchestration worker-list --environment local --run <orca_run_id>`, `worker-show --dispatch <id>`, and `worker-read --dispatch <id>`:
   - Waiting on a `question` in your inbox is **not stuck** -- reply to it.
   - A valid memo already written on disk without `worker_done` is recovered file-first.
@@ -140,10 +140,10 @@ Apply the **Chair Synthesis Rules**:
 - **Three-valued Epistemic Verdict:** label every brief `GROUNDED`, `CONDITIONAL` (depends on user risk appetite/goals), or `INCONCLUSIVE` (load-bearing or required `live` evidence unavailable or unresolvable). Inconclusive is an honest output, never a failure to hide.
 - **Graduated verification (match rigor to stakes):**
   - **Tier 0 (`quick` / low stakes):** direct synthesis, no extra round.
-  - **Tier 1 (`standard` / single load-bearing contradiction):** run a single targeted local/web spot-check or one blind `/orca-council challenge` on just the disputed crux (log the check with `HELPER run log`). For `deep`, `stakes=high`, explicit `audit=on`, or when `host_chair_author_overlap` is flagged on non-trivial stakes, optionally run the lightweight outside-family **Trail + Brief Audit** (below).
+  - **Tier 1 (`standard` / single load-bearing contradiction):** run a single targeted local/web spot-check or one blind `/orca-council challenge` on just the disputed crux (log the check with `HELPER run log`). For `deep`, `stakes=high`, explicit `audit=on`, or when `host_chair_author_overlap` or external `chair_author_overlap` is flagged on non-trivial stakes (`stakes != low`), `plan.rigor.recommend_brief_audit` is `true`; run the lightweight outside-family **Trail + Brief Audit** (below).
   - **Tier 2 (explicit `critique=on`):** full cross-family Stage 2 critique (below).
 
-Log any key synthesis choices or spot-checks with:
+Log every post-Stage-1 verification check, spot-check, coverage decision, or synthesis choice into `decisions.tsv` so the Trail + Brief Audit and final operator ledger see the full record:
 
 ```text
 python3 HELPER run log --run-dir <run_dir> --phase synthesis \
@@ -162,7 +162,7 @@ Compare the Git snapshot (`HELPER snapshot --compare`) if in a Git repo, record 
 
 ## Optional Lightweight Audit: Trail + Brief Audit (`audit=on` or high stakes)
 
-Cheaper than full Stage 2 peer critique: one outside-family model scans `<run_dir>/decision-brief.md` + `<run_dir>/decisions.tsv` (with Stage 1 memo paths for targeted spot-checks) to catch weak evidence, glossed contradictions, understated gaps, or host-chair self-favoring:
+Cheaper than full Stage 2 peer critique: one outside-family model scans `<run_dir>/decision-brief.md` + `<run_dir>/decisions.tsv` (with Stage 1 memo paths for targeted spot-checks) to catch weak evidence, glossed contradictions, understated gaps, or Chair self-favoring whenever the host or external Chair shares a model family with a Stage 1 track:
 
 1. Prepare the packet after writing `<run_dir>/decision-brief.md`:
 
@@ -170,10 +170,10 @@ Cheaper than full Stage 2 peer critique: one outside-family model scans `<run_di
    python3 HELPER audit prepare --run-dir <run_dir> [--keep-open]
    ```
 
-2. Launch the returned `command`, ingest its receipt (`HELPER run ingest-receipts --run-dir <run_dir> --stage audit`), wait for `worker_done`, and validate strictly:
+2. Launch the returned `command`, ingest its receipt (`HELPER run ingest-receipts --run-dir <run_dir> --stage audit`), wait for `worker_done`, and validate strictly with `--run-dir <run_dir>` so validation is persisted in `state.json` and advances the run to `audit_done` (required before `run record --stage completed` unless explicitly waived with `--waive-audit-reason`):
 
    ```text
-   python3 HELPER validate-review --schema audit --file <run_dir>/audit/audit-result.md --out <run_dir>/audit/audit-validated.json
+   python3 HELPER validate-review --schema audit --run-dir <run_dir> --file <run_dir>/audit/audit-result.md --out <run_dir>/audit/audit-validated.json
    ```
 
 3. Surface the validated `attention` items under **Attention** in the final brief (or `No flags` when `CLEAN`).
