@@ -1,0 +1,1062 @@
+#!/usr/bin/env python3
+"""Orca Council helper CLI (Python 3.10+, standard library only).
+
+Discovers live Orca agents and models, manages per-role model configuration,
+resolves cross-family council lineups, validates structured reviews, binds
+plan approvals to SHA-256 hashes, and fingerprints Git snapshots.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+from typing import Any
+
+
+CONFIG_VERSION = 1
+ROLES = ("default_guest", "reviewer", "builder", "inspector", "tiebreaker")
+ROLE_BUDGET_BASE = {
+    "default_guest": "high",
+    "reviewer": "xhigh",
+    "builder": "high",
+    "inspector": "xhigh",
+    "tiebreaker": "xhigh",
+}
+EFFORT_LADDER = ("low", "medium", "high", "xhigh")
+BUDGET_SHIFT = {"large": 0, "medium": -1, "small": -2}
+FAMILY_PREFERENCE = ("openai", "anthropic", "google", "deepseek", "xai", "other")
+SEVERITIES = ("high", "medium", "low")
+VERDICTS = ("APPROVED", "REVISE", "BLOCKED")
+
+
+class CouncilError(Exception):
+    pass
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def council_home() -> Path:
+    override = os.environ.get("ORCA_COUNCIL_HOME")
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".agents"
+
+
+def config_path() -> Path:
+    return council_home() / "orca-council.json"
+
+
+def runs_dir() -> Path:
+    return council_home() / "orca-council" / "runs"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def save_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def resolve_orca_cli(explicit: str | None = None) -> str:
+    """Resolve the Orca CLI executable following Orca's own discovery order."""
+    if explicit:
+        return explicit
+    env_cmd = os.environ.get("ORCA_CLI_COMMAND")
+    if env_cmd:
+        return env_cmd
+    if os.environ.get("ORCA_DEV_REPO_ROOT"):
+        found = shutil.which("orca-dev")
+        if found:
+            return found
+    if sys.platform.startswith("linux"):
+        found = shutil.which("orca-ide")
+        if found:
+            return found
+    found = shutil.which("orca")
+    if found:
+        return found
+    mac_bundled = Path("/Applications/Orca.app/Contents/Resources/bin/orca")
+    if mac_bundled.is_file():
+        return str(mac_bundled)
+    raise CouncilError(
+        "Orca CLI not found. Set ORCA_CLI_COMMAND, add `orca` to PATH, or pass --orca-cli."
+    )
+
+
+def run_orca_json(orca_cli: str, args: list[str], timeout: int = 30) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(
+            [orca_cli, *args, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise CouncilError(f"Orca CLI executable not found: {orca_cli}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CouncilError(f"Orca command timed out after {timeout}s: {' '.join(args)}") from exc
+
+    raw = proc.stdout.strip()
+    if not raw:
+        err = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raise CouncilError(f"Orca command returned no JSON ({' '.join(args)}): {err}")
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise CouncilError(f"Invalid JSON from Orca ({' '.join(args)}): {raw[:200]}") from exc
+    if not isinstance(data, dict):
+        raise CouncilError(f"Unexpected Orca JSON shape for {' '.join(args)}.")
+    if not data.get("ok"):
+        err_obj = data.get("error") or {}
+        code = err_obj.get("code", "unknown_error")
+        msg = err_obj.get("message", "Orca command failed.")
+        raise CouncilError(f"Orca error [{code}]: {msg}")
+    return data
+
+
+def infer_family(model_id: str | None, agent_id: str | None = None) -> str:
+    """Infer model vendor family from model ID first, falling back to agent ID."""
+    mid = (model_id or "").lower().strip()
+    # Strip provider prefixes like "openai/gpt-..." or "anthropic/claude-..."
+    prefix = ""
+    if "/" in mid:
+        prefix, mid_tail = mid.split("/", 1)
+    else:
+        mid_tail = mid
+
+    for token in (mid_tail, prefix):
+        if any(k in token for k in ("claude", "anthropic", "opus", "sonnet", "haiku", "fable")):
+            return "anthropic"
+        if (
+            re.search(r"(^|[-_/])(gpt|o1|o3|o4|codex|astra|sol|luna)($|[-_./0-9])", token)
+            or "openai" in token
+        ):
+            return "openai"
+        if any(k in token for k in ("gemini", "google", "neon", "carbon", "helium", "hydrogen")):
+            return "google"
+        if "deepseek" in token:
+            return "deepseek"
+        if "grok" in token or "xai" in token:
+            return "xai"
+        if any(k in token for k in ("qwen", "kimi", "moonshot", "minimax", "glm", "doubao", "llama", "mistral")):
+            return token.split("-")[0].split("/")[0]
+
+    aid = (agent_id or "").lower().strip()
+    if aid == "claude":
+        return "anthropic"
+    if aid == "codex":
+        return "openai"
+    if aid == "antigravity":
+        return "google"
+    if aid == "dsh":
+        return "deepseek"
+    if aid == "grok":
+        return "xai"
+    return "other"
+
+
+def normalize_catalog(installed_resp: dict[str, Any], models_resp: dict[str, Any]) -> dict[str, Any]:
+    """Combine `orca agent installed` and `orca agent models` into a normalized catalog."""
+    installed_list = (installed_resp.get("result") or {}).get("agents") or []
+    installed_map = {a["id"]: a for a in installed_list if isinstance(a, dict) and a.get("id")}
+
+    models_result = models_resp.get("result")
+    entries = models_result if isinstance(models_result, list) else []
+
+    agents_out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("agent"):
+            continue
+        aid = str(entry["agent"])
+        seen_ids.add(aid)
+        meta = installed_map.get(aid, {})
+        error = entry.get("error")
+        raw_models = entry.get("models") if isinstance(entry.get("models"), list) else []
+        norm_models = []
+        for m in raw_models:
+            if not isinstance(m, dict) or not m.get("id"):
+                continue
+            mid = str(m["id"])
+            efforts = [
+                str(e["value"])
+                for e in (m.get("efforts") or [])
+                if isinstance(e, dict) and e.get("value")
+            ]
+            norm_models.append({
+                "id": mid,
+                "label": str(m.get("label") or mid),
+                "family": infer_family(mid, aid),
+                "is_default": bool(m.get("isDefault")),
+                "efforts": efforts,
+                "default_effort": m.get("defaultEffort") or m.get("declaredDefaultEffort"),
+            })
+        agents_out.append({
+            "id": aid,
+            "name": str(meta.get("name") or aid),
+            "is_default_agent": bool(meta.get("default")),
+            "available": (not error) and bool(norm_models),
+            "error": error,
+            "models": norm_models,
+        })
+
+    # Include any installed agents that did not appear in `agent models` (e.g. agents without model listing)
+    for aid, meta in installed_map.items():
+        if aid in seen_ids:
+            continue
+        agents_out.append({
+            "id": aid,
+            "name": str(meta.get("name") or aid),
+            "is_default_agent": bool(meta.get("default")),
+            "available": True,
+            "error": None,
+            "models": [],
+        })
+
+    families: dict[str, list[dict[str, Any]]] = {}
+    for ag in agents_out:
+        if not ag["available"]:
+            continue
+        for m in ag["models"]:
+            families.setdefault(m["family"], []).append({
+                "agent": ag["id"],
+                "model": m["id"],
+                "label": m["label"],
+                "efforts": m["efforts"],
+                "default_effort": m["default_effort"],
+                "is_default": m["is_default"],
+            })
+
+    return {
+        "discovered_at": now_iso(),
+        "agents": agents_out,
+        "available_families": sorted(families.keys()),
+        "models_by_family": families,
+    }
+
+
+def discover_live(orca_cli: str | None = None, worktree: str | None = None) -> dict[str, Any]:
+    cli = resolve_orca_cli(orca_cli)
+    inst_args = ["agent", "installed"]
+    mod_args = ["agent", "models"]
+    if worktree:
+        inst_args.extend(["--worktree", worktree])
+        mod_args.extend(["--worktree", worktree])
+    installed = run_orca_json(cli, inst_args)
+    models = run_orca_json(cli, mod_args)
+    catalog = normalize_catalog(installed, models)
+    catalog["orca_cli"] = cli
+    return catalog
+
+
+def load_config(*, strict: bool = False) -> dict[str, Any]:
+    path = config_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"version": CONFIG_VERSION, "budget": "medium", "same_family_ok": False, "roles": {}}
+    except OSError as exc:
+        if strict:
+            raise CouncilError(f"Cannot read {path}: {exc}") from exc
+        return {"version": CONFIG_VERSION, "budget": "medium", "same_family_ok": False, "roles": {}}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Config root must be a JSON object.")
+    except ValueError as exc:
+        if strict:
+            raise CouncilError(f"Malformed config at {path}: {exc}") from exc
+        return {"version": CONFIG_VERSION, "budget": "medium", "same_family_ok": False, "roles": {}}
+    data.setdefault("version", CONFIG_VERSION)
+    data.setdefault("budget", "medium")
+    data.setdefault("same_family_ok", False)
+    if not isinstance(data.get("roles"), dict):
+        data["roles"] = {}
+    return data
+
+
+def find_model_in_catalog(catalog: dict[str, Any], agent_id: str, model_id: str | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    for ag in catalog.get("agents", []):
+        if ag["id"] != agent_id:
+            continue
+        if model_id is None:
+            default_m = next((m for m in ag["models"] if m.get("is_default")), None)
+            if not default_m and ag["models"]:
+                default_m = ag["models"][0]
+            return ag, default_m
+        for m in ag["models"]:
+            if m["id"] == model_id:
+                return ag, m
+        return ag, None
+    return None, None
+
+
+def pick_effort(supported_efforts: list[str], target: str | None, fallback: str | None = None) -> str | None:
+    """Pick the highest supported effort at or below `target` on EFFORT_LADDER."""
+    if not supported_efforts:
+        return None
+    if target and target in supported_efforts:
+        return target
+    if target and target in EFFORT_LADDER:
+        idx = EFFORT_LADDER.index(target)
+        for cand in reversed(EFFORT_LADDER[: idx + 1]):
+            if cand in supported_efforts:
+                return cand
+        for cand in EFFORT_LADDER[idx + 1 :]:
+            if cand in supported_efforts:
+                return cand
+    if fallback and fallback in supported_efforts:
+        return fallback
+    return supported_efforts[0]
+
+
+def budget_target_effort(role: str, budget: str) -> str:
+    base = ROLE_BUDGET_BASE.get(role, "high")
+    idx = EFFORT_LADDER.index(base)
+    shift = BUDGET_SHIFT.get(budget, 0)
+    clamped = max(0, min(len(EFFORT_LADDER) - 1, idx + shift))
+    return EFFORT_LADDER[clamped]
+
+
+def validate_seat(catalog: dict[str, Any], seat: dict[str, Any]) -> tuple[bool, str | None]:
+    """Validate that a configured seat (agent, model, effort) is currently available in Orca."""
+    if seat.get("mode") == "host":
+        return True, None
+    aid = seat.get("agent")
+    mid = seat.get("model")
+    eff = seat.get("effort")
+    if not aid:
+        return False, "Missing agent id."
+    ag, mod = find_model_in_catalog(catalog, aid, mid)
+    if ag is None:
+        return False, f"Agent '{aid}' is not installed in Orca."
+    if not ag["available"]:
+        return False, f"Agent '{aid}' is unavailable: {ag.get('error') or 'no models available'}."
+    if mid:
+        if mod is None:
+            avail = ", ".join(m["id"] for m in ag["models"]) or "none"
+            return False, f"Model '{mid}' is not available on agent '{aid}' (available: {avail})."
+        if eff and mod["efforts"] and eff not in mod["efforts"]:
+            return False, (
+                f"Effort '{eff}' is not supported by '{aid}/{mid}' "
+                f"(supported: {', '.join(mod['efforts'])})."
+            )
+    elif eff:
+        return False, "Cannot set --effort without --model (Orca requires --model when passing --effort)."
+    return True, None
+
+
+def choose_best_model_for_family(
+    catalog: dict[str, Any],
+    family: str,
+    role: str,
+    budget: str,
+    preferred_agent: str | None = None,
+) -> dict[str, Any] | None:
+    """Pick the strongest available model in `family` for `role` and `budget`."""
+    candidates = catalog.get("models_by_family", {}).get(family) or []
+    if not candidates:
+        return None
+
+    def score(c: dict[str, Any]) -> tuple[int, int, int, int]:
+        mid = c["model"].lower()
+        pref_ag = 1 if (preferred_agent and c["agent"] == preferred_agent) else 0
+        is_def = 1 if c.get("is_default") else 0
+        # Prefer flagship models over orchestrator/mini/lite variants when picking defaults
+        is_orch = -1 if "orchestrator" in mid else 0
+        flagship = 1 if any(k in mid for k in ("astra", "opus", "neon", "fable", "pro")) else 0
+        return (pref_ag, is_orch, is_def, flagship)
+
+    best = sorted(candidates, key=score, reverse=True)[0]
+    target = budget_target_effort(role, budget)
+    effort = pick_effort(best.get("efforts") or [], target, best.get("default_effort"))
+    return {
+        "agent": best["agent"],
+        "model": best["model"],
+        "effort": effort,
+        "family": family,
+    }
+
+
+def format_worker_flags(seat: dict[str, Any]) -> list[str]:
+    if seat.get("mode") == "host":
+        return []
+    flags = ["--agent", seat["agent"]]
+    if seat.get("model"):
+        flags.extend(["--model", seat["model"]])
+        if seat.get("effort"):
+            flags.extend(["--effort", seat["effort"]])
+    return flags
+
+
+def parse_seat_override(raw: str, catalog: dict[str, Any], role: str, budget: str) -> dict[str, Any]:
+    """Parse overrides like 'codex', 'codex:gpt-6.3-astra', 'antigravity/claude-opus-5-5:high', or 'host'."""
+    val = raw.strip()
+    if val.lower() == "host":
+        return {"mode": "host"}
+
+    # Check if raw matches an exact agent id
+    for ag in catalog.get("agents", []):
+        if ag["id"] == val:
+            if not ag["available"]:
+                raise CouncilError(f"Agent '{val}' is unavailable: {ag.get('error') or 'signed out'}")
+            mod = next((m for m in ag["models"] if m["is_default"]), None) or (ag["models"][0] if ag["models"] else None)
+            if not mod:
+                return {"agent": ag["id"], "model": None, "effort": None, "family": infer_family(None, ag["id"])}
+            eff = pick_effort(mod["efforts"], budget_target_effort(role, budget), mod["default_effort"])
+            return {"agent": ag["id"], "model": mod["id"], "effort": eff, "family": mod["family"]}
+
+    # Support agent/model[:effort] or agent:model[:effort]
+    parts = re.split(r"[:/]", val)
+    if len(parts) >= 2:
+        aid = parts[0]
+        mid = parts[1]
+        eff = parts[2] if len(parts) >= 3 else None
+        seat = {"agent": aid, "model": mid, "effort": eff, "family": infer_family(mid, aid)}
+        ok, err = validate_seat(catalog, seat)
+        if not ok:
+            raise CouncilError(err or f"Invalid seat '{raw}'.")
+        if eff is None:
+            _, mod = find_model_in_catalog(catalog, aid, mid)
+            if mod:
+                seat["effort"] = pick_effort(mod["efforts"], budget_target_effort(role, budget), mod["default_effort"])
+        return seat
+
+    # Match by model id alone across available agents
+    for ag in catalog.get("agents", []):
+        if not ag["available"]:
+            continue
+        for m in ag["models"]:
+            if m["id"] == val:
+                eff = pick_effort(m["efforts"], budget_target_effort(role, budget), m["default_effort"])
+                return {"agent": ag["id"], "model": m["id"], "effort": eff, "family": m["family"]}
+
+    # Match by family name (e.g. 'claude', 'anthropic', 'openai', 'gemini', 'google')
+    fam_alias = {"claude": "anthropic", "gemini": "google", "gpt": "openai", "codex": "openai"}
+    fam = fam_alias.get(val.lower(), val.lower())
+    chosen = choose_best_model_for_family(catalog, fam, role, budget)
+    if chosen:
+        return chosen
+
+    raise CouncilError(f"Could not resolve '{raw}' to an available Orca agent, model, or family.")
+
+
+def resolve_roles(
+    catalog: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    host_agent: str,
+    host_model: str | None = None,
+    reviewer: str | None = None,
+    builder: str | None = None,
+    inspector: str | None = None,
+    tiebreaker: str | None = None,
+    budget_override: str | None = None,
+) -> dict[str, Any]:
+    budget = budget_override or config.get("budget") or "medium"
+    same_family_ok = bool(config.get("same_family_ok"))
+    host_family = infer_family(host_model, host_agent)
+    host_seat = {
+        "agent": host_agent,
+        "model": host_model,
+        "effort": None,
+        "family": host_family,
+        "mode": "host",
+    }
+
+    avail_families = [
+        f for f in FAMILY_PREFERENCE if f in catalog.get("available_families", [])
+    ] + [
+        f for f in catalog.get("available_families", []) if f not in FAMILY_PREFERENCE
+    ]
+    if not avail_families:
+        raise CouncilError("No signed-in Orca agents with available models were found.")
+
+    saved_roles = config.get("roles") or {}
+    warnings: list[str] = []
+
+    def from_saved(role_name: str) -> dict[str, Any] | None:
+        raw = saved_roles.get(role_name)
+        if not isinstance(raw, dict):
+            return None
+        if raw.get("mode") == "host":
+            return dict(host_seat)
+        ok, err = validate_seat(catalog, raw)
+        if not ok:
+            warnings.append(f"Saved role '{role_name}' is currently unavailable ({err}).")
+            return None
+        seat = {
+            "agent": raw["agent"],
+            "model": raw.get("model"),
+            "effort": raw.get("effort"),
+            "family": infer_family(raw.get("model"), raw.get("agent")),
+        }
+        return seat
+
+    def pick_outside(exclude_families: set[str], role_name: str, allow_fallback: bool) -> dict[str, Any] | None:
+        for fam in avail_families:
+            if fam not in exclude_families:
+                cand = choose_best_model_for_family(catalog, fam, role_name, budget)
+                if cand:
+                    return cand
+        if allow_fallback:
+            for fam in avail_families:
+                cand = choose_best_model_for_family(catalog, fam, role_name, budget)
+                if cand:
+                    return cand
+        return None
+
+    # 1. Default guest
+    default_guest = from_saved("default_guest")
+    if default_guest is None or (default_guest["family"] == host_family and len(avail_families) > 1):
+        auto_guest = pick_outside({host_family}, "default_guest", allow_fallback=True)
+        if default_guest is None:
+            default_guest = auto_guest
+
+    # 2. Reviewer
+    if reviewer:
+        reviewer_seat = parse_seat_override(reviewer, catalog, "reviewer", budget)
+    else:
+        reviewer_seat = from_saved("reviewer")
+        if reviewer_seat is None:
+            reviewer_seat = pick_outside({host_family}, "reviewer", allow_fallback=True)
+        elif reviewer_seat["family"] == host_family and len(avail_families) > 1 and not same_family_ok:
+            warnings.append(
+                f"Saved reviewer ({reviewer_seat['agent']}/{reviewer_seat['model']}) shares host family '{host_family}'; "
+                "pass --reviewer explicitly or set same_family_ok to keep it."
+            )
+            reviewer_seat = pick_outside({host_family}, "reviewer", allow_fallback=True)
+
+    if reviewer_seat is None:
+        raise CouncilError("No available seat found for reviewer.")
+
+    # 3. Builder (defaults to host unless configured or overridden)
+    if builder:
+        builder_seat = parse_seat_override(builder, catalog, "builder", budget)
+        if builder_seat.get("mode") == "host":
+            builder_seat = dict(host_seat)
+    else:
+        saved_builder = from_saved("builder")
+        builder_seat = saved_builder if saved_builder else dict(host_seat)
+
+    # 4. Inspector: NEVER the builder's family (prefer a cold family that neither planned nor reviewed)
+    if inspector:
+        inspector_seat = parse_seat_override(inspector, catalog, "inspector", budget)
+        if inspector_seat.get("mode") == "host":
+            inspector_seat = dict(host_seat)
+    else:
+        saved_insp = from_saved("inspector")
+        if saved_insp and saved_insp["family"] != builder_seat["family"]:
+            inspector_seat = saved_insp
+        else:
+            if saved_insp and saved_insp["family"] == builder_seat["family"]:
+                warnings.append(
+                    f"Saved inspector shares builder family '{builder_seat['family']}'; "
+                    "selecting a different family automatically."
+                )
+            # Prefer cold 3rd family (neither builder, planner/host, nor reviewer)
+            inspector_seat = (
+                pick_outside({builder_seat["family"], host_family, reviewer_seat["family"]}, "inspector", allow_fallback=False)
+                or pick_outside({builder_seat["family"], host_family}, "inspector", allow_fallback=False)
+                or pick_outside({builder_seat["family"]}, "inspector", allow_fallback=True)
+            )
+
+    if inspector_seat is None:
+        raise CouncilError("No available seat found for inspector.")
+
+    # 5. Tiebreaker / Challenge seat: prefer family outside host + reviewer
+    if tiebreaker:
+        tiebreaker_seat = parse_seat_override(tiebreaker, catalog, "tiebreaker", budget)
+    else:
+        saved_tie = from_saved("tiebreaker")
+        if saved_tie and saved_tie["family"] not in {host_family, reviewer_seat["family"]}:
+            tiebreaker_seat = saved_tie
+        else:
+            tiebreaker_seat = (
+                pick_outside({host_family, reviewer_seat["family"]}, "tiebreaker", allow_fallback=False)
+                or saved_tie
+                or pick_outside({host_family}, "tiebreaker", allow_fallback=True)
+            )
+
+    same_family_roles: list[str] = []
+    if reviewer_seat["family"] == host_family:
+        same_family_roles.append("reviewer")
+    if inspector_seat["family"] == builder_seat["family"]:
+        same_family_roles.append("inspector")
+    if default_guest and default_guest["family"] == host_family:
+        same_family_roles.append("default_guest")
+
+    cold_inspector = inspector_seat["family"] not in {builder_seat["family"], host_family, reviewer_seat["family"]}
+
+    def decorate(seat: dict[str, Any] | None) -> dict[str, Any] | None:
+        if seat is None:
+            return None
+        out = dict(seat)
+        out["worker_flags"] = format_worker_flags(out)
+        return out
+
+    return {
+        "budget": budget,
+        "available_families": avail_families,
+        "host": decorate(host_seat),
+        "planner": decorate(host_seat),
+        "default_guest": decorate(default_guest),
+        "reviewer": decorate(reviewer_seat),
+        "builder": decorate(builder_seat),
+        "inspector": decorate(inspector_seat),
+        "tiebreaker": decorate(tiebreaker_seat),
+        "cold_inspector": cold_inspector,
+        "same_family": same_family_roles,
+        "warnings": warnings,
+    }
+
+
+def extract_json_payload(text: str) -> dict[str, Any]:
+    """Parse raw JSON or a ```json fenced block from a review output file."""
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        return json.loads(stripped)
+    matches = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", stripped, flags=re.DOTALL)
+    for candidate in reversed(matches):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            continue
+    # Fallback: scan for outermost JSON object
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(stripped[start : end + 1])
+    raise CouncilError("No JSON object found in review output.")
+
+
+def validate_review_obj(obj: Any) -> dict[str, Any]:
+    """Enforce structured review schema matching chaseai-yt/council."""
+    if not isinstance(obj, dict):
+        raise CouncilError("Review payload must be a JSON object.")
+    required = ("verdict", "summary", "findings", "coverage", "limitations")
+    missing = [k for k in required if k not in obj]
+    if missing:
+        raise CouncilError(f"Review missing required keys: {', '.join(missing)}")
+    verdict = obj["verdict"]
+    if verdict not in VERDICTS:
+        raise CouncilError(f"Invalid verdict '{verdict}'; expected one of {', '.join(VERDICTS)}.")
+    summary = obj["summary"]
+    if not isinstance(summary, str) or not summary.strip():
+        raise CouncilError("Review summary must be a non-empty string.")
+    findings = obj["findings"]
+    if not isinstance(findings, list):
+        raise CouncilError("Review findings must be a list.")
+    seen_ids: set[str] = set()
+    material_findings: list[str] = []
+    for idx, f in enumerate(findings):
+        if not isinstance(f, dict):
+            raise CouncilError(f"Finding #{idx} must be an object.")
+        for key in ("id", "severity", "path", "evidence", "fix"):
+            val = f.get(key)
+            if not isinstance(val, str) or not val.strip():
+                raise CouncilError(f"Finding #{idx} missing non-empty string '{key}'.")
+        fid = f["id"]
+        if fid in seen_ids:
+            raise CouncilError(f"Duplicate finding id '{fid}'.")
+        seen_ids.add(fid)
+        sev = f["severity"]
+        if sev not in SEVERITIES:
+            raise CouncilError(f"Finding '{fid}' has invalid severity '{sev}' (expected high/medium/low).")
+        if sev in ("high", "medium"):
+            material_findings.append(fid)
+
+    if verdict == "APPROVED" and material_findings:
+        raise CouncilError(
+            f"Verdict APPROVED conflicts with material findings: {', '.join(material_findings)}."
+        )
+
+    coverage = obj["coverage"]
+    if not isinstance(coverage, list) or not coverage or not all(isinstance(c, str) and c.strip() for c in coverage):
+        raise CouncilError("Review coverage must be a non-empty list of strings.")
+
+    limitations = obj["limitations"]
+    if not isinstance(limitations, list) or not all(isinstance(x, str) for x in limitations):
+        raise CouncilError("Review limitations must be a list of strings.")
+
+    return {
+        "verdict": verdict,
+        "summary": summary.strip(),
+        "findings": findings,
+        "coverage": coverage,
+        "limitations": limitations,
+    }
+
+
+def git_bytes(repo: Path, *args: str) -> bytes:
+    proc = subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=30)
+    if proc.returncode != 0:
+        raise CouncilError(proc.stderr.decode("utf-8", errors="replace").strip() or f"git {' '.join(args)} failed")
+    return proc.stdout
+
+
+def compute_snapshot(repo: Path, base: str = "HEAD") -> dict[str, Any]:
+    """Compute a complete manifest and fingerprint of tracked, staged, deleted, and untracked changes."""
+    repo = repo.resolve()
+    base_commit = git_bytes(repo, "rev-parse", "--verify", f"{base}^{{commit}}").decode("utf-8").strip()
+
+    # Tracked changes (staged + unstaged) relative to base
+    name_status_raw = git_bytes(repo, "diff", "--no-renames", "--name-status", "-z", base_commit)
+    tokens = [t.decode("utf-8", errors="surrogateescape") for t in name_status_raw.split(b"\0") if t]
+    tracked: list[dict[str, str]] = []
+    i = 0
+    while i + 1 < len(tokens):
+        status = tokens[i]
+        rel = tokens[i + 1]
+        i += 2
+        full = repo / rel
+        if status.startswith("D") or not full.exists():
+            file_hash = "DELETED"
+        elif full.is_symlink():
+            file_hash = "SYMLINK:" + sha256_bytes(os.readlink(full).encode("utf-8"))
+        elif full.is_file():
+            file_hash = sha256_bytes(full.read_bytes())
+        else:
+            file_hash = "NONFILE"
+        tracked.append({"status": status, "path": rel, "sha256": file_hash})
+
+    untracked_raw = git_bytes(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    untracked_paths = sorted(
+        t.decode("utf-8", errors="surrogateescape") for t in untracked_raw.split(b"\0") if t
+    )
+    untracked: list[dict[str, str]] = []
+    for rel in untracked_paths:
+        full = repo / rel
+        if full.is_symlink():
+            file_hash = "SYMLINK:" + sha256_bytes(os.readlink(full).encode("utf-8"))
+        elif full.is_file():
+            file_hash = sha256_bytes(full.read_bytes())
+        else:
+            file_hash = "NONFILE"
+        untracked.append({"status": "??", "path": rel, "sha256": file_hash})
+
+    tracked.sort(key=lambda x: x["path"])
+    manifest_blob = json.dumps({"base": base_commit, "tracked": tracked, "untracked": untracked}, sort_keys=True).encode("utf-8")
+    return {
+        "repo": str(repo),
+        "base": base_commit,
+        "tracked": tracked,
+        "untracked": untracked,
+        "clean": not tracked and not untracked,
+        "fingerprint": sha256_bytes(manifest_blob),
+    }
+
+
+def cmd_discover(args: argparse.Namespace) -> dict[str, Any]:
+    return discover_live(args.orca_cli, args.worktree)
+
+
+def cmd_config_show(args: argparse.Namespace) -> dict[str, Any]:
+    cfg = load_config(strict=False)
+    out: dict[str, Any] = {
+        "config_path": str(config_path()),
+        "exists": config_path().is_file(),
+        "config": cfg,
+    }
+    if not args.offline:
+        catalog = discover_live(args.orca_cli, args.worktree)
+        checks = {}
+        for role, seat in (cfg.get("roles") or {}).items():
+            ok, err = validate_seat(catalog, seat)
+            checks[role] = {"valid": ok, "error": err}
+        out["validation"] = checks
+        out["available_families"] = catalog["available_families"]
+    return out
+
+
+def cmd_config_set(args: argparse.Namespace) -> dict[str, Any]:
+    cfg = load_config(strict=True)
+    catalog = discover_live(args.orca_cli, args.worktree) if not args.no_validate else None
+
+    if args.budget:
+        if args.budget not in BUDGET_SHIFT:
+            raise CouncilError(f"Invalid budget '{args.budget}'; expected large, medium, or small.")
+        cfg["budget"] = args.budget
+
+    if args.same_family_ok is not None:
+        cfg["same_family_ok"] = args.same_family_ok == "on"
+
+    if args.role:
+        if args.role not in ROLES:
+            raise CouncilError(f"Unknown role '{args.role}'. Valid roles: {', '.join(ROLES)}.")
+        if args.clear:
+            cfg["roles"].pop(args.role, None)
+        elif args.host:
+            if args.role != "builder":
+                raise CouncilError("Only 'builder' can be set to --host.")
+            cfg["roles"][args.role] = {"mode": "host"}
+        else:
+            if not args.agent:
+                raise CouncilError("--agent is required when setting a role (or pass --host / --clear).")
+            if args.effort and not args.model:
+                raise CouncilError("--effort requires --model.")
+            seat = {
+                "agent": args.agent,
+                "model": args.model,
+                "effort": args.effort,
+                "family": infer_family(args.model, args.agent),
+            }
+            if catalog is not None:
+                ok, err = validate_seat(catalog, seat)
+                if not ok:
+                    raise CouncilError(err or "Seat validation failed.")
+                if seat["model"] and not seat["effort"]:
+                    _, mod = find_model_in_catalog(catalog, seat["agent"], seat["model"])
+                    if mod and mod["efforts"]:
+                        seat["effort"] = pick_effort(
+                            mod["efforts"],
+                            budget_target_effort(args.role, cfg["budget"]),
+                            mod["default_effort"],
+                        )
+            cfg["roles"][args.role] = seat
+
+    cfg["updated_at"] = now_iso()
+    save_json_atomic(config_path(), cfg)
+    return {"saved": True, "config_path": str(config_path()), "config": cfg}
+
+
+def cmd_config_apply_budget(args: argparse.Namespace) -> dict[str, Any]:
+    if args.budget not in BUDGET_SHIFT:
+        raise CouncilError(f"Invalid budget '{args.budget}'; expected large, medium, or small.")
+    cfg = load_config(strict=True)
+    catalog = discover_live(args.orca_cli, args.worktree)
+    cfg["budget"] = args.budget
+    for role, seat in list((cfg.get("roles") or {}).items()):
+        if not isinstance(seat, dict) or seat.get("mode") == "host" or not seat.get("model"):
+            continue
+        _, mod = find_model_in_catalog(catalog, seat["agent"], seat["model"])
+        if mod and mod["efforts"]:
+            seat["effort"] = pick_effort(
+                mod["efforts"],
+                budget_target_effort(role, args.budget),
+                mod["default_effort"],
+            )
+    cfg["updated_at"] = now_iso()
+    save_json_atomic(config_path(), cfg)
+    return {"saved": True, "config_path": str(config_path()), "config": cfg}
+
+
+def cmd_roles(args: argparse.Namespace) -> dict[str, Any]:
+    catalog = discover_live(args.orca_cli, args.worktree)
+    cfg = load_config(strict=False)
+    return resolve_roles(
+        catalog,
+        cfg,
+        host_agent=args.host_agent,
+        host_model=args.host_model,
+        reviewer=args.reviewer,
+        builder=args.builder,
+        inspector=args.inspector,
+        tiebreaker=args.tiebreaker,
+        budget_override=args.budget,
+    )
+
+
+def cmd_plan_hash(args: argparse.Namespace) -> dict[str, Any]:
+    plan = Path(args.plan).resolve()
+    if not plan.is_file():
+        raise CouncilError(f"Plan file not found: {plan}")
+    data = plan.read_bytes()
+    return {"plan": str(plan), "sha256": sha256_bytes(data), "bytes": len(data)}
+
+
+def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
+    raw_text = Path(args.file).read_text(encoding="utf-8") if args.file != "-" else sys.stdin.read()
+    parsed = extract_json_payload(raw_text)
+    review = validate_review_obj(parsed)
+    record: dict[str, Any] = {
+        "valid": True,
+        "recorded_at": now_iso(),
+        "review": review,
+    }
+    if args.plan:
+        plan = Path(args.plan).resolve()
+        if not plan.is_file():
+            raise CouncilError(f"Plan file not found: {plan}")
+        record["plan"] = str(plan)
+        record["plan_sha256"] = sha256_bytes(plan.read_bytes())
+    if args.agent:
+        record["seat"] = {
+            "agent": args.agent,
+            "model": args.model,
+            "effort": args.effort,
+            "family": infer_family(args.model, args.agent),
+        }
+    if args.out:
+        out_path = Path(args.out).resolve()
+        save_json_atomic(out_path, record)
+        record["saved_to"] = str(out_path)
+    return record
+
+
+def cmd_verify_approval(args: argparse.Namespace) -> dict[str, Any]:
+    plan = Path(args.plan).resolve()
+    approval_path = Path(args.approval).resolve()
+    if not plan.is_file():
+        raise CouncilError(f"Plan file not found: {plan}")
+    if not approval_path.is_file():
+        raise CouncilError(f"Approval record not found: {approval_path}")
+    data = json.loads(approval_path.read_text(encoding="utf-8"))
+    review = validate_review_obj(data.get("review"))
+    if review["verdict"] != "APPROVED":
+        raise CouncilError(f"Approval record verdict is '{review['verdict']}', not APPROVED.")
+    recorded_plan = data.get("plan")
+    recorded_hash = data.get("plan_sha256")
+    current_hash = sha256_bytes(plan.read_bytes())
+    if recorded_plan and Path(recorded_plan).resolve() != plan:
+        raise CouncilError(f"Approval binds plan '{recorded_plan}', not '{plan}'.")
+    if recorded_hash != current_hash:
+        raise CouncilError(
+            f"Plan changed after approval (approved sha256={recorded_hash}, current={current_hash})."
+        )
+    return {
+        "approved": True,
+        "plan": str(plan),
+        "plan_sha256": current_hash,
+        "seat": data.get("seat"),
+        "recorded_at": data.get("recorded_at"),
+    }
+
+
+def cmd_snapshot(args: argparse.Namespace) -> dict[str, Any]:
+    snap = compute_snapshot(Path(args.repo), args.base)
+    if args.compare:
+        prev = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        unchanged = prev.get("fingerprint") == snap["fingerprint"]
+        snap["unchanged"] = unchanged
+        if not unchanged:
+            prev_map = {x["path"]: x["sha256"] for x in prev.get("tracked", []) + prev.get("untracked", [])}
+            curr_map = {x["path"]: x["sha256"] for x in snap["tracked"] + snap["untracked"]}
+            changed_paths = sorted(
+                p for p in set(prev_map) | set(curr_map) if prev_map.get(p) != curr_map.get(p)
+            )
+            snap["changed_since_baseline"] = changed_paths
+    if args.out:
+        out_path = Path(args.out).resolve()
+        save_json_atomic(out_path, snap)
+        snap["saved_to"] = str(out_path)
+    return snap
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="council.py", description="Orca Council helper CLI")
+    p.add_argument("--orca-cli", default=None, help="Explicit Orca CLI path")
+    p.add_argument("--worktree", default=None, help="Optional Orca worktree selector for model discovery")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("discover", help="Discover installed Orca agents, models, efforts, and families")
+
+    cfg = sub.add_parser("config", help="View or edit per-role council configuration")
+    cfg_sub = cfg.add_subparsers(dest="config_cmd", required=True)
+
+    c_show = cfg_sub.add_parser("show", help="Show current configuration and validate against Orca")
+    c_show.add_argument("--offline", action="store_true", help="Skip live Orca validation")
+
+    c_set = cfg_sub.add_parser("set", help="Set a role model, budget, or option")
+    c_set.add_argument("--role", choices=ROLES, default=None)
+    c_set.add_argument("--agent", default=None)
+    c_set.add_argument("--model", default=None)
+    c_set.add_argument("--effort", default=None)
+    c_set.add_argument("--host", action="store_true", help="Assign builder to current host")
+    c_set.add_argument("--clear", action="store_true", help="Remove saved assignment for --role")
+    c_set.add_argument("--budget", choices=tuple(BUDGET_SHIFT.keys()), default=None)
+    c_set.add_argument("--same-family-ok", choices=("on", "off"), default=None)
+    c_set.add_argument("--no-validate", action="store_true", help="Skip live Orca validation (testing only)")
+
+    c_bud = cfg_sub.add_parser("budget", help="Apply a reasoning budget across all configured roles")
+    c_bud.add_argument("budget", choices=tuple(BUDGET_SHIFT.keys()))
+
+    roles_p = sub.add_parser("roles", help="Resolve cross-family council lineup for a run")
+    roles_p.add_argument("--host-agent", required=True, help="Current Orca agent id (e.g. antigravity, codex, claude)")
+    roles_p.add_argument("--host-model", default=None, help="Current session model id (e.g. gemini-4-neon)")
+    roles_p.add_argument("--reviewer", default=None)
+    roles_p.add_argument("--builder", default=None)
+    roles_p.add_argument("--inspector", default=None)
+    roles_p.add_argument("--tiebreaker", default=None)
+    roles_p.add_argument("--budget", choices=tuple(BUDGET_SHIFT.keys()), default=None)
+
+    ph = sub.add_parser("plan-hash", help="Compute SHA-256 hash of a plan file")
+    ph.add_argument("--plan", required=True)
+
+    vr = sub.add_parser("validate-review", help="Validate structured JSON review and optionally save approval record")
+    vr.add_argument("--file", required=True, help="Path to review output file or '-' for stdin")
+    vr.add_argument("--plan", default=None, help="Plan path to bind SHA-256")
+    vr.add_argument("--agent", default=None)
+    vr.add_argument("--model", default=None)
+    vr.add_argument("--effort", default=None)
+    vr.add_argument("--out", default=None, help="Write validated record JSON to this path")
+
+    va = sub.add_parser("verify-approval", help="Verify an approval record matches the current plan file")
+    va.add_argument("--plan", required=True)
+    va.add_argument("--approval", required=True)
+
+    sn = sub.add_parser("snapshot", help="Fingerprint tracked, staged, deleted, and untracked Git changes")
+    sn.add_argument("--repo", required=True)
+    sn.add_argument("--base", default="HEAD")
+    sn.add_argument("--out", default=None)
+    sn.add_argument("--compare", default=None, help="Compare against a previous snapshot JSON")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "discover":
+            result = cmd_discover(args)
+        elif args.cmd == "config":
+            if args.config_cmd == "show":
+                result = cmd_config_show(args)
+            elif args.config_cmd == "set":
+                result = cmd_config_set(args)
+            elif args.config_cmd == "budget":
+                result = cmd_config_apply_budget(args)
+            else:
+                raise CouncilError(f"Unknown config subcommand: {args.config_cmd}")
+        elif args.cmd == "roles":
+            result = cmd_roles(args)
+        elif args.cmd == "plan-hash":
+            result = cmd_plan_hash(args)
+        elif args.cmd == "validate-review":
+            result = cmd_validate_review(args)
+        elif args.cmd == "verify-approval":
+            result = cmd_verify_approval(args)
+        elif args.cmd == "snapshot":
+            result = cmd_snapshot(args)
+        else:
+            raise CouncilError(f"Unknown command: {args.cmd}")
+    except CouncilError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+        return 1
+
+    print(json.dumps({"ok": True, **result}, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
