@@ -10,7 +10,7 @@ read-only snapshots.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import fnmatch
 import hashlib
 import json
@@ -2910,6 +2910,32 @@ _MONTH_NAME_PATTERN = (
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?"
     r"|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 )
+_MONTH_NAME_TO_NUM = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
 _MONTH_NAME_RE = re.compile(rf"^{_MONTH_NAME_PATTERN}\.?$", flags=re.IGNORECASE)
 _ISO_DATE_PATTERN = (
     r"(?<!\d)(?:19|20)\d{2}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01])(?!\d)|(?!-\d)(?!\d))"
@@ -2924,6 +2950,16 @@ _DATE_RE = re.compile(
     + rf"|{_MONTH_NAME_PATTERN}\.?\s+(?:{_DAY_NUM_PATTERN},?\s+)?(?:19|20)\d{{2}}(?!\d))",
     flags=re.IGNORECASE,
 )
+_ISO_DATE_MATCH_RE = re.compile(r"^((?:19|20)\d{2})-(\d{2})(?:-(\d{2}))?$")
+_MDY_DATE_MATCH_RE = re.compile(
+    rf"^({_MONTH_NAME_PATTERN})\.?\s+(?:(\d{{1,2}}),?\s+)?((?:19|20)\d{{2}})$",
+    flags=re.IGNORECASE,
+)
+_DMY_DATE_MATCH_RE = re.compile(
+    rf"^(\d{{1,2}})\s+({_MONTH_NAME_PATTERN})\.?\s+((?:19|20)\d{{2}})$",
+    flags=re.IGNORECASE,
+)
+_AS_OF_YEAR_OR_QUARTER_RE = re.compile(r"^(?:Q[1-4]\s*)?(?:19|20)\d{2}$", flags=re.IGNORECASE)
 _QUARTER_OR_YEAR_RE = re.compile(
     r"(?<!\d)(?:Q[1-4]\s*)?(?:19|20)\d{2}(?!\d)",
     flags=re.IGNORECASE,
@@ -2974,7 +3010,8 @@ _SOURCE_PLACEHOLDER_WORDS = frozenset({
     "refs",
 })
 _DATE_CONNECTOR_RE = re.compile(
-    r"\b(?:as\s+of|dated|on|circa|to|from|through|thru|and)\b",
+    r"\b(?:as[\s-]+of|dated|accessed|updated|checked|since|until|through|thru|on|at|by|from|to|circa|and)\b"
+    r"|(?:截至|截止|为止|至今|日期|时间|于)",
     flags=re.IGNORECASE,
 )
 _WORD_TOKEN_RE = re.compile(
@@ -3009,12 +3046,20 @@ _SOURCE_CONT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _LIVE_VERIFICATION_PHASES = frozenset({"verification", "spot_check", "audit"})
-_VERIFICATION_NEGATED_PASS_RE = re.compile(
-    r"\b(?:no|zero|0)\s+(?:flags?|errors?|failures?|blockers?)\b",
+_VERIFICATION_CLEAN_PHRASE_RE = re.compile(
+    r"\b(?:no|zero|0)\s+(?:flags?|issues?|errors?|failures?|blockers?)\b",
     flags=re.IGNORECASE,
 )
 _VERIFICATION_FAILURE_RESULT_RE = re.compile(
-    r"\b(?:fail\w*|error\w*|unavailable|inconclusive|blocked|unverified|unconfirmed|skipped|flags?|missing|not\s+(?:verified|confirmed)|could\s+not\s+verify|unable\s+to\s+verify|no\s+(?:live\s+)?data|inaccessible|timeout|timed\s+out|aborted|stopped|rejected|denied)\b",
+    r"\b(?:not|never|unverified|unconfirmed|unchecked|unresolved|pending|waiting|open|todo|tbd|tba|unknown|partial|false"
+    r"|fail\w*|error\w*|unavailable|inaccessible|inconclusive|blocked|skipped|missing|mismatch\w*|refut\w*|disput\w*"
+    r"|reverted|rejected|denied|aborted|stopped|timeout|timed\s+out|contradict\w*|flags?|cannot|could\s+not|unable\s+to"
+    r"|(?:can|could|did|does|is|are|was|were|wo|has|have|had)n't"
+    r"|no\s+(?:(?:live\s+)?(?:data|evidence|sources?|match\w*|proof)|verified|confirmed|valid|passing|grounded))\b",
+    flags=re.IGNORECASE,
+)
+_VERIFICATION_PASS_RESULT_RE = re.compile(
+    r"\b(?:verified|confirmed|passed|pass|ok|clean|grounded|matched|corroborated|supported|accurate|valid|validated|true|checked|reconciled)\b",
     flags=re.IGNORECASE,
 )
 _URL_OR_INTERNAL_ARTIFACT_RE = re.compile(
@@ -3041,6 +3086,53 @@ def _is_placeholder_phrase(text: str) -> bool:
     return all(tok.strip("._-*`'\"!?") in _SOURCE_PLACEHOLDER_WORDS for tok in tokens)
 
 
+def _is_valid_date_match(raw: str) -> bool:
+    stripped = raw.strip()
+    has_as_of = bool(re.match(r"^as\s+of\s+", stripped, flags=re.IGNORECASE))
+    token = re.sub(r"^as\s+of\s+", "", stripped, flags=re.IGNORECASE)
+    m_iso = _ISO_DATE_MATCH_RE.fullmatch(token)
+    if m_iso:
+        year = int(m_iso.group(1))
+        month = int(m_iso.group(2))
+        day = int(m_iso.group(3)) if m_iso.group(3) else 1
+        try:
+            date(year, month, day)
+            return True
+        except ValueError:
+            return False
+    m_mdy = _MDY_DATE_MATCH_RE.fullmatch(token)
+    if m_mdy:
+        month = _MONTH_NAME_TO_NUM.get(m_mdy.group(1).lower())
+        if month is None:
+            return False
+        day = int(m_mdy.group(2)) if m_mdy.group(2) else 1
+        year = int(m_mdy.group(3))
+        try:
+            date(year, month, day)
+            return True
+        except ValueError:
+            return False
+    m_dmy = _DMY_DATE_MATCH_RE.fullmatch(token)
+    if m_dmy:
+        day = int(m_dmy.group(1))
+        month = _MONTH_NAME_TO_NUM.get(m_dmy.group(2).lower())
+        if month is None:
+            return False
+        year = int(m_dmy.group(3))
+        try:
+            date(year, month, day)
+            return True
+        except ValueError:
+            return False
+    if has_as_of:
+        return bool(_AS_OF_YEAR_OR_QUARTER_RE.fullmatch(token))
+    return False
+
+
+def _has_valid_date(text: str) -> bool:
+    return any(_is_valid_date_match(m.group(0)) for m in _DATE_RE.finditer(text))
+
+
 def _is_valid_source_target(raw_target: str) -> bool:
     segment = _SOURCE_TARGET_SPLIT_RE.split(raw_target, maxsplit=1)[0].strip()
     if "(" in segment and not segment.startswith("("):
@@ -3054,14 +3146,14 @@ def _is_valid_source_target(raw_target: str) -> bool:
     without_dates = _DATE_RE.sub(" ", cleaned)
     without_dates = _QUARTER_OR_YEAR_RE.sub(" ", without_dates)
     if without_dates != cleaned:
-        without_dates = _DATE_CONNECTOR_RE.sub(" ", without_dates)
         without_dates = re.sub(
             rf"(?<![A-Za-z]){_MONTH_NAME_PATTERN}\.?(?![A-Za-z])",
             " ",
             without_dates,
             flags=re.IGNORECASE,
         )
-    remainder = without_dates.strip(" \t*_`'\"()[]{}<>.,;:!?/-\u2013\u2014")
+    without_dates = _DATE_CONNECTOR_RE.sub(" ", without_dates)
+    remainder = without_dates.strip(" \t*_`'\"()[]{}<>.,;:!?/-\u2013\u2014\uff0c\u3002\uff1a\uff1b\u3001\uff08\uff09\u3010\u3011\u300a\u300b")
     if not remainder or not any(ch.isalpha() for ch in remainder):
         return False
     if _MONTH_NAME_RE.fullmatch(remainder):
@@ -3097,11 +3189,14 @@ def _strip_internal_council_artifacts(text: str) -> str:
 
 
 def _is_passing_verification_result(result: str) -> bool:
-    cleaned = result.strip()
-    if not cleaned or _is_placeholder_phrase(cleaned):
+    low = result.strip().lower()
+    if not low:
         return False
-    normalized = _VERIFICATION_NEGATED_PASS_RE.sub(" ", cleaned)
-    return not bool(_VERIFICATION_FAILURE_RESULT_RE.search(normalized))
+    has_clean_phrase = bool(_VERIFICATION_CLEAN_PHRASE_RE.search(low))
+    normalized = _VERIFICATION_CLEAN_PHRASE_RE.sub(" ", low)
+    if _VERIFICATION_FAILURE_RESULT_RE.search(normalized):
+        return False
+    return has_clean_phrase or bool(_VERIFICATION_PASS_RESULT_RE.search(normalized))
 
 
 def _extract_shared_question_ids(shared_questions: list[Any] | None) -> list[str]:
@@ -3249,7 +3344,7 @@ def _parse_claim_entries(text: str) -> list[dict[str, Any]]:
             "id": m.group("cid").upper(),
             "types": _extract_claim_header_types(lines[start_idx], m.end("cid"), is_table, block),
             "has_source_locator": _has_source_locator(block),
-            "has_date": bool(_DATE_RE.search(block)),
+            "has_date": _has_valid_date(block),
             "marked_unverified": bool(_UNVERIFIED_CLAIM_RE.search(block)),
         })
     return entries
@@ -3454,7 +3549,7 @@ def validate_memo_file(
         else bool(_CLAIM_TYPE_RE.search(stripped))
     )
     has_source_locator = _has_source_locator(stripped)
-    has_dates = bool(_DATE_RE.search(stripped))
+    has_dates = _has_valid_date(stripped)
     has_rival = bool(_RIVAL_OR_FALSIFIER_RE.search(stripped))
     access_gaps = bool(_ACCESS_GAP_RE.search(stripped))
 

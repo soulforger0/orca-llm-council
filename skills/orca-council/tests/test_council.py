@@ -3710,6 +3710,209 @@ class TestCouncil(unittest.TestCase):
                 self.assertTrue(sl["quorum_eligible"])
                 self.assertEqual(sl["memo_grade"], "COMPLETE")
 
+    def test_live_verification_requires_affirmative_pass_and_rejects_negations(self) -> None:
+        complete_live = (
+            "# Live Grounded Memo\n\n"
+            "- **C1 (fact):** Ten-year TIPS real yields stood at 1.91 percent on 2026-12-26 "
+            "([FRED DFII10](https://fred.stlouisfed.org/series/DFII10)), setting an explicit "
+            "real-rate hurdle across institutional portfolios and sovereign allocation benchmarks.\n"
+            "- **C2 (judgment):** Hedge sizing depends on correlation behavior during fiscal stress "
+            "rather than standalone carry returns across quiet macro regimes.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected net real return remains modestly positive if real yields stabilize.\n"
+            "Q2: Main downside catalyst is a sharp upward repricing in long-end real rates.\n\n"
+            "## Strongest Rival Case\n"
+            "Productivity gains paired with deficit reduction could raise real yields and falsify the hedge thesis.\n"
+        )
+        ungrounded_c2_live = (
+            "# Live Memo With Unsupported C2 Fact\n\n"
+            "1) C1 (fact): Ten-year TIPS real yields stood at 1.91 percent on 2026-12-26 "
+            "(https://fred.stlouisfed.org/series/DFII10), setting a measurable real-rate hurdle "
+            "across institutional portfolios and sovereign allocation benchmarks.\n"
+            "2) C2 (fact): Sovereign reserve desks purchased over one thousand metric tons in 2026 "
+            "across emerging market central banks seeking balance-sheet diversification.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected net real return remains modestly positive if real yields stabilize.\n"
+            "Q2: Main downside catalyst is a sharp upward repricing in long-end real rates.\n\n"
+            "## Strongest Rival Case\n"
+            "Productivity gains paired with deficit reduction could raise real yields and falsify the hedge thesis.\n"
+        )
+        brief = {
+            "stakes": "high",
+            "freshness": "live",
+            "shared_questions": ["Q1: Net real return?", "Q2: Downside catalyst?"],
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            freshness="live",
+            brief_spec=brief,
+        )
+        parser = council.build_parser()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="live-negation-guard",
+                question="Should we buy gold today?",
+                plan=plan,
+                orca_run_id="run_live_neg",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(complete_live, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(ungrounded_c2_live, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="completed")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+
+            before_bytes = council.run_state_path(rdir).read_bytes()
+            for bad_result in (
+                "not passed",
+                "not checked",
+                "pending",
+                "unknown",
+                "failed: live data unavailable",
+                "pending; no flags",
+                "unverified",
+            ):
+                council.cmd_run(parser.parse_args([
+                    "run", "log", "--run-dir", str(rdir),
+                    "--phase", "verification",
+                    "--decision", "Check live traffic",
+                    "--why", "Resolve missing source",
+                    "--evidence", "https://example.org/data",
+                    "--result", bad_result,
+                ]))
+                with self.assertRaises(council.CouncilError, msg=f"Should block result={bad_result!r}"):
+                    council.cmd_run(parser.parse_args([
+                        "run", "record", "--run-dir", str(rdir),
+                        "--stage", "completed", "--epistemic-verdict", "GROUNDED",
+                    ]))
+                self.assertEqual(council.run_state_path(rdir).read_bytes(), before_bytes)
+
+        for good_result in ("verified", "confirmed", "no flags", "passed", "clean", "ok"):
+            with tempfile.TemporaryDirectory() as tmp_ok:
+                st_ok = council.init_run_dir(
+                    topic="live-pass-guard",
+                    question="Should we buy gold today?",
+                    plan=plan,
+                    orca_run_id="run_live_pass",
+                    base_dir=Path(tmp_ok),
+                )
+                rdir_ok = Path(st_ok["run_dir"])
+                Path(st_ok["slots"]["slot-1"]["memo_path"]).write_text(complete_live, encoding="utf-8")
+                Path(st_ok["slots"]["slot-2"]["memo_path"]).write_text(ungrounded_c2_live, encoding="utf-8")
+                council.record_run_update(rdir_ok, slot_id="slot-1", status="completed")
+                council.record_run_update(rdir_ok, slot_id="slot-2", status="completed")
+                council.cmd_run(parser.parse_args([
+                    "run", "log", "--run-dir", str(rdir_ok),
+                    "--phase", "verification",
+                    "--decision", "Check live traffic",
+                    "--why", "Resolve missing source",
+                    "--evidence", "https://example.org/data",
+                    "--result", good_result,
+                ]))
+                done = council.cmd_run(parser.parse_args([
+                    "run", "record", "--run-dir", str(rdir_ok),
+                    "--stage", "completed", "--epistemic-verdict", "GROUNDED",
+                ]))
+                self.assertEqual(done["stage"], "completed", msg=f"good_result={good_result!r}")
+                self.assertEqual(done["epistemic_verdict"], "GROUNDED", msg=f"good_result={good_result!r}")
+
+    def test_temporal_wrapper_sources_and_impossible_calendar_dates_fail_strict_validation(self) -> None:
+        base_body = (
+            "Core inflation eased across housing, shelter, transportation, apparel, dining, healthcare, "
+            "insurance, utilities, airfare, lodging, telecom, furniture, appliances, childcare, groceries, "
+            "beverages, electronics, recreation, education, and personal care while real wages recovered "
+            "steadily across manufacturing, logistics, retail, finance, software, hospitality, construction, "
+            "energy, agriculture, mining, aerospace, biotechnology, semiconductors, and municipal services.\n\n"
+            "Q1: Growth decelerates mildly without recessionary job losses across regional labor markets, "
+            "private payrolls, household balance sheets, credit card delinquencies, and small business hiring.\n"
+            "Q2: Monetary policy normalizes gradually through measured rate adjustments when core services soften "
+            "alongside anchored inflation expectations and steady sovereign term premia.\n"
+            "Q3: Portfolio positioning favors balanced duration paired with quality cash flows and diversified "
+            "international earnings across cyclical and defensive sectors.\n\n"
+            "Strongest rival explanation: Persistent fiscal deficits and energy supply shocks could "
+            "reaccelerate core services and flip this conclusion.\n"
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, claim_line in (
+                ("cjk-temporal-source", "1) C1 (fact): Visits increased. Source: 截至2026-12-26为止\n"),
+                ("en-as-of-source", "1) C1 (fact): Visits increased. Source: as of 2026-12-26\n"),
+                ("en-accessed-source", "1) C1 (fact): Visits increased. Source: accessed 2026-12-26\n"),
+                ("cjk-label-source", "1) C1 (fact): Visits increased. Source: 日期: 2026-12-26\n"),
+            ):
+                memo = Path(tmp) / f"{label}.md"
+                memo.write_text(f"# Memo {label}\n\n{claim_line}{base_body}", encoding="utf-8")
+                for freshness in ("recent", "live"):
+                    res = council.validate_memo_file(
+                        memo,
+                        shared_questions=["Q1", "Q2", "Q3"],
+                        depth="standard",
+                        freshness=freshness,
+                    )
+                    self.assertFalse(res["has_source_locator"], msg=f"{label}/{freshness}: {res}")
+                    self.assertEqual(res["grade"], "PARTIAL", msg=f"{label}/{freshness}: {res}")
+                    self.assertIn("missing_source_locator", res["issues"], msg=f"{label}/{freshness}: {res}")
+                    self.assertEqual(res["ungrounded_fact_claims"], ["C1"], msg=f"{label}/{freshness}: {res}")
+                    with self.assertRaises(council.CouncilError, msg=f"{label}/{freshness}"):
+                        council.cmd_validate_memo(parser.parse_args([
+                            "validate-memo", "--file", str(memo),
+                            "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                            "--freshness", freshness, "--strict",
+                        ]))
+
+            for bad_date in ("2026-02-30", "2026-04-31", "2025-02-29", "Feb 30, 2026", "31 Apr 2026"):
+                memo_bad = Path(tmp) / f"bad-date-{bad_date.replace(' ', '_').replace(',', '')}.md"
+                memo_bad.write_text(
+                    f"# Bad Date {bad_date}\n\n"
+                    f"1) C1 (fact): Visits increased. {bad_date} https://example.org/data\n{base_body}",
+                    encoding="utf-8",
+                )
+                res_bad = council.validate_memo_file(
+                    memo_bad,
+                    shared_questions=["Q1", "Q2", "Q3"],
+                    depth="standard",
+                    freshness="live",
+                )
+                self.assertFalse(res_bad["has_dates"], msg=f"{bad_date}: {res_bad}")
+                self.assertTrue(res_bad["has_source_locator"], msg=f"{bad_date}: {res_bad}")
+                self.assertEqual(res_bad["grade"], "PARTIAL", msg=f"{bad_date}: {res_bad}")
+                self.assertEqual(res_bad["issues"], ["live_freshness_ungrounded"], msg=f"{bad_date}: {res_bad}")
+                with self.assertRaises(council.CouncilError, msg=f"bad_date={bad_date}"):
+                    council.cmd_validate_memo(parser.parse_args([
+                        "validate-memo", "--file", str(memo_bad),
+                        "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                        "--freshness", "live", "--strict",
+                    ]))
+
+            for good_date in ("2026-02-28", "2024-02-29", "2026-02", "May 2026"):
+                memo_good = Path(tmp) / f"good-date-{good_date.replace(' ', '_')}.md"
+                memo_good.write_text(
+                    f"# Good Date {good_date}\n\n"
+                    f"1) C1 (fact): Visits increased. {good_date} https://example.org/data\n{base_body}",
+                    encoding="utf-8",
+                )
+                res_good = council.validate_memo_file(
+                    memo_good,
+                    shared_questions=["Q1", "Q2", "Q3"],
+                    depth="standard",
+                    freshness="live",
+                )
+                self.assertTrue(res_good["has_dates"], msg=f"{good_date}: {res_good}")
+                self.assertTrue(res_good["has_source_locator"], msg=f"{good_date}: {res_good}")
+                self.assertEqual(res_good["grade"], "COMPLETE", msg=f"{good_date}: {res_good}")
+                self.assertEqual(res_good["issues"], [], msg=f"{good_date}: {res_good}")
+                strict_ok = council.cmd_validate_memo(parser.parse_args([
+                    "validate-memo", "--file", str(memo_good),
+                    "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                    "--freshness", "live", "--strict",
+                ]))
+                self.assertEqual(strict_ok["grade"], "COMPLETE", msg=f"good_date={good_date}")
+
 
 if __name__ == "__main__":
     unittest.main()
