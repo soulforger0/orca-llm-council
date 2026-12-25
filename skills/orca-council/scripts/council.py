@@ -10,7 +10,7 @@ read-only snapshots.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import fnmatch
 import hashlib
 import json
@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 import uuid
-from typing import Any
+from typing import Any, NamedTuple
 
 
 CONFIG_VERSION = 3
@@ -2623,8 +2623,7 @@ def _freeze_accepted_stage1(state: dict[str, Any]) -> dict[str, Any]:
     for sid, entry in sorted((state.get("slots") or {}).items()):
         if not isinstance(entry, dict):
             continue
-        eligible, _, _, _ = _slot_is_quorum_eligible(entry)
-        if not eligible or not entry.get("memo_path"):
+        if not _slot_is_quorum_eligible(entry).quorum_eligible or not entry.get("memo_path"):
             continue
         mpath = Path(entry["memo_path"]).resolve()
         frozen[sid] = {
@@ -2881,6 +2880,9 @@ def record_run_update(
                 "waived",
             ))
 
+    if state.get("epistemic_verdict") == "GROUNDED" and (epistemic_verdict is not None or stage == "completed"):
+        _assert_live_grounded_verdict(run_dir, state)
+
     if stage in TERMINAL_STAGES:
         ev_str = state.get("epistemic_verdict") or stage
         log_events.append((
@@ -2904,10 +2906,119 @@ _ERROR_STUB_RE = re.compile(
 )
 _CLAIM_ID_RE = re.compile(r"\bC\d+\b")
 _CLAIM_TYPE_RE = re.compile(r"\b(fact|estimate|assumption|judgment)\b", flags=re.IGNORECASE)
-_SOURCE_OR_DATE_RE = re.compile(
-    r"https?://\S+|\b20\d{2}-\d{2}(?:-\d{2})?\b|\b[\w./-]+\.(?:py|ts|tsx|js|md|json|yaml|yml|go|rs|sql):\d+\b|\b(?:as of|source:|citation|cited|per )\b",
+_MONTH_NAME_PATTERN = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?"
+    r"|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+_MONTH_NAME_TO_NUM = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+_MONTH_NAME_RE = re.compile(rf"^{_MONTH_NAME_PATTERN}\.?$", flags=re.IGNORECASE)
+_ISO_DATE_PATTERN = (
+    r"(?<!\d)(?:19|20)\d{2}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01])(?!\d)|(?!-\d)(?!\d))"
+)
+_DAY_NUM_PATTERN = r"(?:0?[1-9]|[12]\d|3[01])"
+_DATE_RE = re.compile(
+    _ISO_DATE_PATTERN
+    + rf"|(?<![A-Za-z0-9]){_MONTH_NAME_PATTERN}\.?\s+(?:{_DAY_NUM_PATTERN},?\s+)?(?:19|20)\d{{2}}(?!\d)"
+    + rf"|(?<!\d){_DAY_NUM_PATTERN}\s+{_MONTH_NAME_PATTERN}\.?\s+(?:19|20)\d{{2}}(?!\d)"
+    + rf"|\bas of\s+(?:(?:19|20)\d{{2}}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?(?!-\d)(?!\d)"
+    + rf"|Q[1-4]\s*(?:19|20)\d{{2}}(?!\d)"
+    + rf"|{_MONTH_NAME_PATTERN}\.?\s+(?:{_DAY_NUM_PATTERN},?\s+)?(?:19|20)\d{{2}}(?!\d))",
     flags=re.IGNORECASE,
 )
+_ISO_DATE_MATCH_RE = re.compile(r"^((?:19|20)\d{2})-(\d{2})(?:-(\d{2}))?$")
+_MDY_DATE_MATCH_RE = re.compile(
+    rf"^({_MONTH_NAME_PATTERN})\.?\s+(?:(\d{{1,2}}),?\s+)?((?:19|20)\d{{2}})$",
+    flags=re.IGNORECASE,
+)
+_DMY_DATE_MATCH_RE = re.compile(
+    rf"^(\d{{1,2}})\s+({_MONTH_NAME_PATTERN})\.?\s+((?:19|20)\d{{2}})$",
+    flags=re.IGNORECASE,
+)
+_AS_OF_YEAR_OR_QUARTER_RE = re.compile(r"^(?:Q[1-4]\s*)?(?:19|20)\d{2}$", flags=re.IGNORECASE)
+_QUARTER_OR_YEAR_RE = re.compile(
+    r"(?<!\d)(?:Q[1-4]\s*)?(?:19|20)\d{2}(?!\d)",
+    flags=re.IGNORECASE,
+)
+_CONCRETE_SOURCE_LOCATOR_RE = re.compile(
+    r"(?i:https?://[a-z0-9][^\s)\]>]*)"
+    r"|(?i:[\w./-]+\.(?:py|ts|tsx|js|jsx|md|json|yaml|yml|go|rs|sql|sh|toml))`?(?::\d+|#L\d+|\s*\(L\d+)"
+    r"|(?i:\blines?\s+\d+)"
+    r"|\b[A-Z]:\d+(?:[-\u2013]\d+)?\b"
+    r"|(?i:\([^)]*\bet\s+al\.?\b[^)]*\))"
+    r"|(?i:\b(?:arXiv:\d|RFC\s+\d+|doi:10\.\d+/\S+))"
+    r"|(?i:\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|gov|edu|io|ai|net|to)\b)"
+)
+_PAREN_SOURCE_REF_RE = re.compile(
+    r"\([^)]*\b(?:arXiv|RFC|SEC|BLS|Fed|FRED|IMF|BIS|OECD|docs|documentation|report|paper|cookbook|announcement|filing|release|benchmark|study|survey|spec)\b[^)]*\)",
+    flags=re.IGNORECASE,
+)
+_MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s][^)]*)\)")
+_PER_SOURCE_RE = re.compile(r"\bper\s+(?!Q\d+\b)([A-Z][\w./-]+)")
+_SOURCE_LABEL_RE = re.compile(
+    r"\b(?:sources?|citations?|cited|refs?)\b[*_`]*[ \t]*:[ \t]*[*_`]*([^;\r\n|\)\]]+)",
+    flags=re.IGNORECASE,
+)
+_SOURCE_TARGET_SPLIT_RE = re.compile(r"\.(?:\s|$)|:(?:\s|$)|\s+[\u2013\u2014-]\s+")
+_SOURCE_PLACEHOLDER_WORDS = frozenset({
+    "none",
+    "n/a",
+    "na",
+    "n.a",
+    "unknown",
+    "tbd",
+    "tba",
+    "missing",
+    "unverified",
+    "unconfirmed",
+    "unavailable",
+    "nil",
+    "null",
+    "not",
+    "applicable",
+    "available",
+    "no",
+    "source",
+    "sources",
+    "citation",
+    "citations",
+    "ref",
+    "refs",
+})
+_DATE_CONNECTOR_RE = re.compile(
+    r"\b(?:as[\s-]+of|dated|accessed|updated|checked|since|until|through|thru|on|at|by|from|to|circa|and)\b"
+    r"|(?:截至|截止|为止|至今|日期|时间|于)",
+    flags=re.IGNORECASE,
+)
+_WORD_TOKEN_RE = re.compile(
+    r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]"
+    r"|[^\W_\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+(?:['-][^\W_\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+)*"
+)
+_SINGLE_CHAR_WORD_RE = re.compile(r"^[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]$")
 _RIVAL_OR_FALSIFIER_RE = re.compile(
     r"\b(rival|counter-?case|counter-?argument|counter-?evidence|falsif\w*|disprove|bear case|what would (?:change|flip)|change (?:my|our|the) (?:conclusion|mind|view|recommendation)|concession trigger)\b",
     flags=re.IGNORECASE,
@@ -2916,6 +3027,176 @@ _ACCESS_GAP_RE = re.compile(
     r"\b(no web access|without web access|cannot browse|unable to browse|unable to access|inaccessible|paywall|live data unavailable|no internet access|could not verify live)\b",
     flags=re.IGNORECASE,
 )
+_UNVERIFIED_CLAIM_RE = re.compile(
+    r"(?:[\(\[][^)\]]*\b(?:unverified|unconfirmed|unavailable|inaccessible)\b[^)\]]*[\)\]]"
+    r"|\b(?:is|are|was|were|remains?|currently|marked|still)\s+(?:unverified|unconfirmed|unavailable|inaccessible)\b"
+    r"|\b(?:sources?|data|evidence)\s+(?:is|are|was|were|remains?)?\s*(?:unverified|unconfirmed|unavailable|inaccessible)\b"
+    r"|\b(?:unverified|unconfirmed|unavailable)\s*(?:[:;\u2013\u2014-]|due\s+to|because)\b"
+    r"|\b(?:could not|cannot|unable to|not)\s+verif(?:y|ied)\b)"
+    r"|" + _ACCESS_GAP_RE.pattern,
+    flags=re.IGNORECASE,
+)
+_CLAIM_HEADER_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?P<prefix>(?:#{1,6}|[-*+]|\d+[.)])[ \t]+|\|[ \t]*)?[*_`]*\b(?P<cid>C\d+)\b[*_`]*[ \t]*(?=(?:[:.|\(\[\u00b7\u2022\u2013\u2014]|-(?=\s)|(?i:(?:fact|estimate|assumption|judgment)\b)))"
+)
+_HEADING_OR_HR_RE = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+|(?:---+|___+|\*\*\*+)[ \t]*$)")
+_LIST_ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d+[.)])[ \t]+")
+_SOURCE_CONT_RE = re.compile(
+    r"^[ \t]*[*_`]*\b(?:sources?|citations?|cited|refs?|evidence)\s*:",
+    flags=re.IGNORECASE,
+)
+_LIVE_VERIFICATION_PHASES = frozenset({"verification", "spot_check", "audit"})
+_VERIFICATION_CLEAN_PHRASE_RE = re.compile(
+    r"\b(?:no|zero|0)\s+(?:flags?|issues?|errors?|failures?|blockers?)\b",
+    flags=re.IGNORECASE,
+)
+_VERIFICATION_FAILURE_RESULT_RE = re.compile(
+    r"\b(?:not|never|unverified|unconfirmed|unchecked|unresolved|pending|waiting|open|todo|tbd|tba|unknown|partial|false"
+    r"|fail\w*|error\w*|unavailable|inaccessible|inconclusive|blocked|skipped|missing|mismatch\w*|refut\w*|disput\w*"
+    r"|reverted|rejected|denied|aborted|stopped|timeout|timed\s+out|contradict\w*|flags?|cannot|could\s+not|unable\s+to"
+    r"|(?:can|could|did|does|is|are|was|were|wo|has|have|had)n't"
+    r"|no\s+(?:(?:live\s+)?(?:data|evidence|sources?|match\w*|proof)|verified|confirmed|valid|passing|grounded))\b",
+    flags=re.IGNORECASE,
+)
+_VERIFICATION_PASS_RESULT_RE = re.compile(
+    r"\b(?:verified|confirmed|passed|pass|ok|clean|grounded|matched|corroborated|supported|accurate|valid|validated|true|checked|reconciled)\b",
+    flags=re.IGNORECASE,
+)
+_URL_OR_INTERNAL_ARTIFACT_RE = re.compile(
+    r"(?i)https?://[^\s)\]>]+"
+    r"|(?:[/\\]?[\w.~-]+[/\\])*(?:stage1|stage2|audit)[/\\][^\s,;)\]>\"'`]*(?:\s*\(L\d+(?:[-\u2013]\d+)?\)|\s+lines?\s+\d+(?:[-\u2013]\d+)?)?"
+    r"|(?:[/\\]?[\w.~-]+[/\\])*(?:state\.json|plan\.json|stage0-brief\.json|decisions\.tsv|decision-brief\.md|pre-snapshot\.json)(?::\d+(?:[-\u2013]\d+)?|#L\d+|\s*\(L\d+(?:[-\u2013]\d+)?\)|\s+lines?\s+\d+(?:[-\u2013]\d+)?)?"
+)
+
+
+class SlotQuorumCheck(NamedTuple):
+    quorum_eligible: bool
+    memo_exists: bool
+    memo_bytes: int
+    validation: dict[str, Any]
+
+
+def _is_placeholder_phrase(text: str) -> bool:
+    cleaned = text.strip(" \t*_`'\"()[]{}<>.,;:!?-\u2013\u2014/")
+    if not cleaned:
+        return True
+    tokens = re.findall(r"[^\s,;:/|()\[\]{}]+(?:/[^\s,;:|()\[\]{}]+)?", cleaned.lower())
+    if not tokens:
+        return True
+    return all(tok.strip("._-*`'\"!?") in _SOURCE_PLACEHOLDER_WORDS for tok in tokens)
+
+
+def _is_valid_date_match(raw: str) -> bool:
+    stripped = raw.strip()
+    has_as_of = bool(re.match(r"^as\s+of\s+", stripped, flags=re.IGNORECASE))
+    token = re.sub(r"^as\s+of\s+", "", stripped, flags=re.IGNORECASE)
+    m_iso = _ISO_DATE_MATCH_RE.fullmatch(token)
+    if m_iso:
+        year = int(m_iso.group(1))
+        month = int(m_iso.group(2))
+        day = int(m_iso.group(3)) if m_iso.group(3) else 1
+        try:
+            date(year, month, day)
+            return True
+        except ValueError:
+            return False
+    m_mdy = _MDY_DATE_MATCH_RE.fullmatch(token)
+    if m_mdy:
+        month = _MONTH_NAME_TO_NUM.get(m_mdy.group(1).lower())
+        if month is None:
+            return False
+        day = int(m_mdy.group(2)) if m_mdy.group(2) else 1
+        year = int(m_mdy.group(3))
+        try:
+            date(year, month, day)
+            return True
+        except ValueError:
+            return False
+    m_dmy = _DMY_DATE_MATCH_RE.fullmatch(token)
+    if m_dmy:
+        day = int(m_dmy.group(1))
+        month = _MONTH_NAME_TO_NUM.get(m_dmy.group(2).lower())
+        if month is None:
+            return False
+        year = int(m_dmy.group(3))
+        try:
+            date(year, month, day)
+            return True
+        except ValueError:
+            return False
+    if has_as_of:
+        return bool(_AS_OF_YEAR_OR_QUARTER_RE.fullmatch(token))
+    return False
+
+
+def _has_valid_date(text: str) -> bool:
+    return any(_is_valid_date_match(m.group(0)) for m in _DATE_RE.finditer(text))
+
+
+def _is_valid_source_target(raw_target: str) -> bool:
+    segment = _SOURCE_TARGET_SPLIT_RE.split(raw_target, maxsplit=1)[0].strip()
+    if "(" in segment and not segment.startswith("("):
+        segment = segment.split("(", 1)[0].strip()
+    cleaned = segment.strip(" \t*_`'\"()[]{}<>.,;:!?-\u2013\u2014")
+    if not cleaned:
+        return False
+    first_clause = cleaned.split(",", 1)[0]
+    if _is_placeholder_phrase(first_clause):
+        return False
+    without_dates = _DATE_RE.sub(" ", cleaned)
+    without_dates = _QUARTER_OR_YEAR_RE.sub(" ", without_dates)
+    if without_dates != cleaned:
+        without_dates = re.sub(
+            rf"(?<![A-Za-z]){_MONTH_NAME_PATTERN}\.?(?![A-Za-z])",
+            " ",
+            without_dates,
+            flags=re.IGNORECASE,
+        )
+    without_dates = _DATE_CONNECTOR_RE.sub(" ", without_dates)
+    remainder = without_dates.strip(" \t*_`'\"()[]{}<>.,;:!?/-\u2013\u2014\uff0c\u3002\uff1a\uff1b\u3001\uff08\uff09\u3010\u3011\u300a\u300b")
+    if not remainder or not any(ch.isalpha() for ch in remainder):
+        return False
+    if _MONTH_NAME_RE.fullmatch(remainder):
+        return False
+    return not _is_placeholder_phrase(remainder)
+
+
+def _has_source_locator(text: str) -> bool:
+    if _CONCRETE_SOURCE_LOCATOR_RE.search(text):
+        return True
+    for m in _PAREN_SOURCE_REF_RE.finditer(text):
+        if not _UNVERIFIED_CLAIM_RE.search(m.group(0)):
+            return True
+    for m in _MD_LINK_RE.finditer(text):
+        target = m.group(1).strip()
+        if target and not target.startswith("#") and _is_valid_source_target(target):
+            return True
+    for m in _PER_SOURCE_RE.finditer(text):
+        tok = m.group(1).rstrip(".,;:")
+        if tok.lower() not in _SOURCE_PLACEHOLDER_WORDS and not _MONTH_NAME_RE.fullmatch(tok):
+            return True
+    for m in _SOURCE_LABEL_RE.finditer(text):
+        if _is_valid_source_target(m.group(1)):
+            return True
+    return False
+
+
+def _strip_internal_council_artifacts(text: str) -> str:
+    return _URL_OR_INTERNAL_ARTIFACT_RE.sub(
+        lambda m: m.group(0) if m.group(0).lower().startswith(("http://", "https://")) else "",
+        text,
+    )
+
+
+def _is_passing_verification_result(result: str) -> bool:
+    low = result.strip().lower()
+    if not low:
+        return False
+    has_clean_phrase = bool(_VERIFICATION_CLEAN_PHRASE_RE.search(low))
+    normalized = _VERIFICATION_CLEAN_PHRASE_RE.sub(" ", low)
+    if _VERIFICATION_FAILURE_RESULT_RE.search(normalized):
+        return False
+    return has_clean_phrase or bool(_VERIFICATION_PASS_RESULT_RE.search(normalized))
 
 
 def _extract_shared_question_ids(shared_questions: list[Any] | None) -> list[str]:
@@ -2929,6 +3210,260 @@ def _extract_shared_question_ids(shared_questions: list[Any] | None) -> list[str
     return qids
 
 
+def _extract_claim_header_types(line: str, cid_end: int, is_table: bool, block: str) -> list[str]:
+    rest = line[cid_end:]
+    seen: list[str] = []
+
+    def add_matches(fragment: str) -> None:
+        for m in _CLAIM_TYPE_RE.finditer(fragment):
+            tok = m.group(1).lower()
+            if tok not in seen:
+                seen.append(tok)
+
+    if is_table:
+        cells = [c.strip() for c in rest.split("|")]
+        for cell in cells[:3]:
+            if re.fullmatch(
+                r"[*_`\s]*(?:fact|estimate|assumption|judgment)(?:[*_`\s/|]+(?:fact|estimate|assumption|judgment))*[*_`\s]*",
+                cell,
+                flags=re.IGNORECASE,
+            ):
+                add_matches(cell)
+        return seen
+
+    after_fmt = rest.lstrip(" \t*_`")
+    after_sep = after_fmt[1:].lstrip(" \t*_`") if after_fmt[:1] in (":", ".") else after_fmt
+    if after_sep.startswith("("):
+        close = after_sep.find(")")
+        if close != -1:
+            add_matches(after_sep[1:close])
+    elif after_sep.startswith("["):
+        close = after_sep.find("]")
+        if close != -1:
+            add_matches(after_sep[1:close])
+    elif after_fmt[:1] in (":", "."):
+        m_after_sep = re.match(
+            r"^[ \t*_`]*((?:fact|estimate|assumption|judgment)(?:[ \t*_`/|]+(?:fact|estimate|assumption|judgment))*)[ \t*_`]*(?=[:.|,\u00b7\u2022\u2013\u2014]|-(?=\s)|$)",
+            after_sep,
+            flags=re.IGNORECASE,
+        )
+        if m_after_sep:
+            add_matches(m_after_sep.group(1))
+    else:
+        m_meta = re.match(r"^[ \t]*(?:[|\u00b7\u2022\u2013\u2014/\-][ \t]*)+(.{1,80})", after_fmt)
+        if m_meta:
+            seg = m_meta.group(1)
+            for stop in (". ", ".**", "**", ":", "\u2014", " -- "):
+                idx = seg.find(stop)
+                if idx != -1:
+                    seg = seg[:idx]
+            add_matches(seg)
+        else:
+            m_plain = re.match(
+                r"^[ \t]*((?:fact|estimate|assumption|judgment)(?:[ \t*_`/|]+(?:fact|estimate|assumption|judgment))*)[ \t*_`]*(?=[:.|,\u00b7\u2022\u2013\u2014]|-(?=\s)|$)",
+                after_fmt,
+                flags=re.IGNORECASE,
+            )
+            if m_plain:
+                add_matches(m_plain.group(1))
+
+    if not seen:
+        for m in re.finditer(
+            r"[\(\[][ \t*_`]*(fact|estimate|assumption|judgment)(?:[ \t*_`/|]+(fact|estimate|assumption|judgment))*[ \t*_`]*[\)\]]",
+            rest,
+            flags=re.IGNORECASE,
+        ):
+            add_matches(m.group(0))
+        for m in re.finditer(
+            r"^[ \t]*(?:[-*+][ \t]+)?[*_`]*type[*_`]*[ \t]*:[ \t]*(.+)$",
+            block,
+            flags=re.IGNORECASE | re.MULTILINE,
+        ):
+            add_matches(m.group(1))
+    return seen
+
+
+def _parse_claim_entries(text: str) -> list[dict[str, Any]]:
+    lines = text.splitlines()
+    starts: list[tuple[int, re.Match[str]]] = []
+    for idx, line in enumerate(lines):
+        m = _CLAIM_HEADER_RE.match(line)
+        if m:
+            starts.append((idx, m))
+
+    entries: list[dict[str, Any]] = []
+    for pos, (start_idx, m) in enumerate(starts):
+        next_claim_idx = starts[pos + 1][0] if pos + 1 < len(starts) else len(lines)
+        prefix = (m.group("prefix") or "").strip()
+        indent = len(m.group("indent") or "")
+        is_table = prefix.startswith("|")
+        is_heading = prefix.startswith("#")
+        is_list = bool(prefix) and not is_table and not is_heading
+
+        if is_table:
+            end_idx = start_idx + 1
+        else:
+            end_idx = start_idx + 1
+            while end_idx < next_claim_idx:
+                cur = lines[end_idx]
+                if _HEADING_OR_HR_RE.match(cur):
+                    break
+                if is_heading:
+                    end_idx += 1
+                    continue
+                if is_list:
+                    if not cur.strip():
+                        la = end_idx + 1
+                        while la < next_claim_idx and not lines[la].strip():
+                            la += 1
+                        if la < next_claim_idx:
+                            la_indent = len(lines[la]) - len(lines[la].lstrip(" \t"))
+                            if la_indent > indent or _SOURCE_CONT_RE.match(lines[la]):
+                                end_idx += 1
+                                continue
+                        break
+                    lm = _LIST_ITEM_RE.match(cur)
+                    if lm and len(lm.group("indent")) <= indent:
+                        break
+                    end_idx += 1
+                else:
+                    if not cur.strip():
+                        la = end_idx + 1
+                        while la < next_claim_idx and not lines[la].strip():
+                            la += 1
+                        if la < next_claim_idx and _SOURCE_CONT_RE.match(lines[la]):
+                            end_idx += 1
+                            continue
+                        break
+                    if _LIST_ITEM_RE.match(cur):
+                        break
+                    end_idx += 1
+
+        block = "\n".join(lines[start_idx:end_idx])
+        entries.append({
+            "id": m.group("cid").upper(),
+            "types": _extract_claim_header_types(lines[start_idx], m.end("cid"), is_table, block),
+            "has_source_locator": _has_source_locator(block),
+            "has_date": _has_valid_date(block),
+            "marked_unverified": bool(_UNVERIFIED_CLAIM_RE.search(block)),
+        })
+    return entries
+
+
+def _memo_validation_result(
+    *,
+    exists: bool,
+    size: int,
+    word_count: int,
+    unique_words: int,
+    lexical_ratio: float,
+    grade: str,
+    is_stub: bool,
+    issues: list[str],
+    missing_questions: list[str],
+    has_claim_ids: bool = False,
+    has_claim_types: bool = False,
+    has_source_locator: bool = False,
+    has_dates: bool = False,
+    has_rival_or_falsifier: bool = False,
+    access_gaps_noted: bool = False,
+    claims_checked: int = 0,
+    untyped_claims: list[str] | None = None,
+    ungrounded_fact_claims: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "exists": exists,
+        "bytes": size,
+        "word_count": word_count,
+        "unique_words": unique_words,
+        "lexical_ratio": lexical_ratio,
+        "grade": grade,
+        "is_stub": is_stub,
+        "issues": issues,
+        "missing_questions": missing_questions,
+        "has_claim_ids": has_claim_ids,
+        "has_claim_types": has_claim_types,
+        "has_source_locator": has_source_locator,
+        "has_dates": has_dates,
+        "has_sources_or_dates": has_source_locator,
+        "has_rival_or_falsifier": has_rival_or_falsifier,
+        "access_gaps_noted": access_gaps_noted,
+        "claims_checked": claims_checked,
+        "untyped_claims": list(untyped_claims or []),
+        "ungrounded_fact_claims": list(ungrounded_fact_claims or []),
+    }
+
+
+def _slot_live_grounding_reasons(mval: dict[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    if mval.get("access_gaps_noted"):
+        reasons.append("access_gaps_noted")
+    if not mval.get("has_source_locator"):
+        reasons.append("missing_source_locator")
+    if not mval.get("has_dates"):
+        reasons.append("missing_dates")
+    if mval.get("ungrounded_fact_claims"):
+        reasons.append(f"ungrounded_fact_claims ({', '.join(mval['ungrounded_fact_claims'])})")
+    return reasons
+
+
+def _has_logged_live_verification(run_dir: Path) -> bool:
+    log_path = decisions_log_path(run_dir)
+    if not log_path.is_file():
+        return False
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for idx, line in enumerate(lines):
+        if idx == 0 and line.strip().lower().startswith("ts\tphase\t"):
+            continue
+        cols = line.split("\t")
+        if len(cols) < 6:
+            continue
+        phase = cols[1].lstrip("'").strip().lower()
+        evidence = cols[4].lstrip("'").strip()
+        result = cols[5].lstrip("'").strip()
+        if phase not in _LIVE_VERIFICATION_PHASES:
+            continue
+        if not _is_passing_verification_result(result):
+            continue
+        external_evidence = _strip_internal_council_artifacts(evidence)
+        if _has_source_locator(external_evidence):
+            return True
+    return False
+
+
+def _assert_live_grounded_verdict(run_dir: Path, state: dict[str, Any]) -> None:
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    if str(plan.get("freshness") or "").strip().lower() != "live":
+        return
+    brief_spec = plan.get("brief_spec") if isinstance(plan.get("brief_spec"), dict) else {}
+    shared_q = brief_spec.get("shared_questions") if isinstance(brief_spec.get("shared_questions"), list) else None
+    depth = str(plan.get("depth") or "standard")
+
+    accepted_count = 0
+    gap_details: list[str] = []
+    for sid, entry in sorted((state.get("slots") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        check = _slot_is_quorum_eligible(
+            entry, shared_questions=shared_q, depth=depth, freshness="live"
+        )
+        if not check.quorum_eligible:
+            continue
+        accepted_count += 1
+        reasons = _slot_live_grounding_reasons(check.validation)
+        if reasons:
+            gap_details.append(f"{sid} ({', '.join(reasons)})")
+
+    if (accepted_count == 0 or gap_details) and not _has_logged_live_verification(run_dir):
+        detail_str = ", ".join(gap_details) if gap_details else "no accepted memos on disk"
+        raise CouncilError(
+            f"Cannot record epistemic_verdict='GROUNDED' under freshness='live' because live grounding is incomplete "
+            f"for {detail_str} and no passing verification/spot-check row is logged in decisions.tsv "
+            "(phase in verification|spot_check|audit with external source locator evidence and passing result). "
+            "Use CONDITIONAL or INCONCLUSIVE, or log a live verification check via `council.py run log` first."
+        )
+
+
 def validate_memo_file(
     memo_path: Path,
     *,
@@ -2938,56 +3473,64 @@ def validate_memo_file(
 ) -> dict[str, Any]:
     """Inspect a Stage 1 memo artifact on disk and classify as MISSING, STUB, PARTIAL, or COMPLETE.
 
-    STUB files (empty, <3 words, <12 non-whitespace chars, or short error-only text) never
-    count toward quorum. PARTIAL memos remain readable while surfacing exact contract gaps.
+    STUB files (empty, <3 words, <12 non-whitespace chars, short error-only text, or extreme
+    low-diversity filler) never count toward quorum. PARTIAL memos remain readable while
+    surfacing exact contract gaps.
     """
     profile = DEPTH_PROFILES.get(depth, DEPTH_PROFILES["standard"])
     if not memo_path.is_file():
-        return {
-            "exists": False,
-            "bytes": 0,
-            "word_count": 0,
-            "grade": "MISSING",
-            "is_stub": True,
-            "issues": ["memo_missing"],
-            "missing_questions": _extract_shared_question_ids(shared_questions),
-            "has_claim_ids": False,
-            "has_claim_types": False,
-            "has_sources_or_dates": False,
-            "has_rival_or_falsifier": False,
-            "access_gaps_noted": False,
-        }
+        return _memo_validation_result(
+            exists=False,
+            size=0,
+            word_count=0,
+            unique_words=0,
+            lexical_ratio=0.0,
+            grade="MISSING",
+            is_stub=True,
+            issues=["memo_missing"],
+            missing_questions=_extract_shared_question_ids(shared_questions),
+        )
 
     size = memo_path.stat().st_size
     text = memo_path.read_text(encoding="utf-8", errors="replace")
     stripped = text.strip()
     non_ws_chars = len(re.sub(r"\s+", "", stripped))
-    words = re.findall(r"[A-Za-z0-9_'-]+|[\u4e00-\u9fff]", stripped)
+    words = _WORD_TOKEN_RE.findall(stripped)
     word_count = len(words)
+    unique_words = len({w.lower() for w in words if len(w) >= 2 or _SINGLE_CHAR_WORD_RE.match(w)})
+    lexical_ratio = round(unique_words / max(1, word_count), 3)
 
     is_error_stub = word_count < 15 and bool(_ERROR_STUB_RE.search(stripped))
-    if size == 0 or word_count < 3 or non_ws_chars < 12 or is_error_stub:
-        reason = "error_stub_text" if is_error_stub else "empty_or_trivial_stub"
-        return {
-            "exists": size > 0,
-            "bytes": size,
-            "word_count": word_count,
-            "grade": "STUB",
-            "is_stub": True,
-            "issues": [reason],
-            "missing_questions": _extract_shared_question_ids(shared_questions),
-            "has_claim_ids": False,
-            "has_claim_types": False,
-            "has_sources_or_dates": False,
-            "has_rival_or_falsifier": False,
-            "access_gaps_noted": bool(_ACCESS_GAP_RE.search(stripped)),
-        }
+    is_extreme_filler = word_count >= 20 and unique_words < 12
+    if size == 0 or word_count < 3 or non_ws_chars < 12 or is_error_stub or is_extreme_filler:
+        if is_error_stub:
+            reason = "error_stub_text"
+        elif is_extreme_filler:
+            reason = "low_lexical_substance_stub"
+        else:
+            reason = "empty_or_trivial_stub"
+        return _memo_validation_result(
+            exists=size > 0,
+            size=size,
+            word_count=word_count,
+            unique_words=unique_words,
+            lexical_ratio=lexical_ratio,
+            grade="STUB",
+            is_stub=True,
+            issues=[reason],
+            missing_questions=_extract_shared_question_ids(shared_questions),
+            access_gaps_noted=bool(_ACCESS_GAP_RE.search(stripped)),
+        )
 
     issues: list[str] = []
     if word_count < int(profile["word_min"]):
         issues.append(f"below_substance_floor ({word_count}w < {profile['word_min']}w)")
     if word_count > int(profile["word_max"] * 1.4):
         issues.append(f"exceeds_word_ceiling ({word_count}w > {profile['word_max']}w)")
+
+    min_unique = max(25, min(60, int(profile["word_min"]) // 3))
+    if unique_words < min_unique or lexical_ratio < 0.20:
+        issues.append("low_lexical_substance")
 
     qids = _extract_shared_question_ids(shared_questions)
     missing_q = [
@@ -2997,36 +3540,71 @@ def validate_memo_file(
     if missing_q:
         issues.append(f"missing_shared_questions ({', '.join(missing_q)})")
 
+    claims = _parse_claim_entries(stripped)
+    claims_checked = len(claims)
     has_claim_ids = bool(_CLAIM_ID_RE.search(stripped))
-    has_claim_types = bool(_CLAIM_TYPE_RE.search(stripped))
-    has_sources = bool(_SOURCE_OR_DATE_RE.search(stripped))
+    has_claim_types = (
+        any(bool(c["types"]) for c in claims)
+        if claims_checked > 0
+        else bool(_CLAIM_TYPE_RE.search(stripped))
+    )
+    has_source_locator = _has_source_locator(stripped)
+    has_dates = _has_valid_date(stripped)
     has_rival = bool(_RIVAL_OR_FALSIFIER_RE.search(stripped))
     access_gaps = bool(_ACCESS_GAP_RE.search(stripped))
 
+    untyped_claims: list[str] = []
+    ungrounded_fact_claims: list[str] = []
+    for c in claims:
+        types = c["types"]
+        if not types and c["id"] not in untyped_claims:
+            untyped_claims.append(c["id"])
+        is_pure_fact = "fact" in types and not any(
+            t in types for t in ("assumption", "estimate", "judgment")
+        )
+        if is_pure_fact and not c["has_source_locator"] and not c["marked_unverified"]:
+            if c["id"] not in ungrounded_fact_claims:
+                ungrounded_fact_claims.append(c["id"])
+
     if not has_claim_ids:
         issues.append("missing_claim_ids (C1..)")
-    if not has_sources:
-        issues.append("missing_sources_or_dates")
+    if not has_claim_types:
+        issues.append("missing_claim_types (fact|estimate|assumption|judgment)")
+    if untyped_claims:
+        issues.append(f"untyped_claims ({', '.join(untyped_claims)})")
+    if not has_source_locator:
+        issues.append("missing_source_locator")
+    if ungrounded_fact_claims:
+        issues.append(f"ungrounded_fact_claims ({', '.join(ungrounded_fact_claims)})")
     if not has_rival:
         issues.append("missing_rival_or_falsifier")
-    if freshness == "live" and not has_sources and not access_gaps:
-        issues.append("live_freshness_ungrounded")
+    if freshness == "live":
+        if access_gaps:
+            issues.append("live_freshness_access_gap")
+        elif not has_source_locator or not has_dates:
+            issues.append("live_freshness_ungrounded")
 
     grade = "COMPLETE" if not issues else "PARTIAL"
-    return {
-        "exists": True,
-        "bytes": size,
-        "word_count": word_count,
-        "grade": grade,
-        "is_stub": False,
-        "issues": issues,
-        "missing_questions": missing_q,
-        "has_claim_ids": has_claim_ids,
-        "has_claim_types": has_claim_types,
-        "has_sources_or_dates": has_sources,
-        "has_rival_or_falsifier": has_rival,
-        "access_gaps_noted": access_gaps,
-    }
+    return _memo_validation_result(
+        exists=True,
+        size=size,
+        word_count=word_count,
+        unique_words=unique_words,
+        lexical_ratio=lexical_ratio,
+        grade=grade,
+        is_stub=False,
+        issues=issues,
+        missing_questions=missing_q,
+        has_claim_ids=has_claim_ids,
+        has_claim_types=has_claim_types,
+        has_source_locator=has_source_locator,
+        has_dates=has_dates,
+        has_rival_or_falsifier=has_rival,
+        access_gaps_noted=access_gaps,
+        claims_checked=claims_checked,
+        untyped_claims=untyped_claims,
+        ungrounded_fact_claims=ungrounded_fact_claims,
+    )
 
 
 def _slot_is_quorum_eligible(
@@ -3035,37 +3613,33 @@ def _slot_is_quorum_eligible(
     shared_questions: list[Any] | None = None,
     depth: str = "standard",
     freshness: str | None = None,
-) -> tuple[bool, bool, int, dict[str, Any]]:
-    """Return (quorum_eligible, memo_exists, memo_bytes, memo_validation).
-
-    Non-stub files on eligible slots count toward quorum (file-first recovery), while
-    stubs (<3 words, <12 non-ws chars, or short error text) and files on failed/stopped/
-    quota_blocked/dropped/start_failed/dispatch_unknown slots never satisfy quorum.
-    """
+) -> SlotQuorumCheck:
     mpath = Path(entry["memo_path"]) if entry.get("memo_path") else None
     val = (
         validate_memo_file(mpath, shared_questions=shared_questions, depth=depth, freshness=freshness)
         if mpath
-        else {
-            "exists": False,
-            "bytes": 0,
-            "word_count": 0,
-            "grade": "MISSING",
-            "is_stub": True,
-            "issues": ["memo_missing"],
-            "missing_questions": [],
-            "has_claim_ids": False,
-            "has_claim_types": False,
-            "has_sources_or_dates": False,
-            "has_rival_or_falsifier": False,
-            "access_gaps_noted": False,
-        }
+        else _memo_validation_result(
+            exists=False,
+            size=0,
+            word_count=0,
+            unique_words=0,
+            lexical_ratio=0.0,
+            grade="MISSING",
+            is_stub=True,
+            issues=["memo_missing"],
+            missing_questions=[],
+        )
     )
     exists = bool(val["exists"])
     size = int(val["bytes"])
     status = str(entry.get("status") or "pending").lower()
     eligible = exists and (not val["is_stub"]) and (status not in INELIGIBLE_SLOT_STATUSES)
-    return eligible, exists, size, val
+    return SlotQuorumCheck(
+        quorum_eligible=eligible,
+        memo_exists=exists,
+        memo_bytes=size,
+        validation=val,
+    )
 
 
 def _collect_file_flags(state: dict[str, Any]) -> dict[str, bool]:
@@ -3445,6 +4019,7 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
     slots_out: list[dict[str, Any]] = []
     unconfirmed_artifacts: list[dict[str, Any]] = []
     contract_gaps: list[dict[str, Any]] = []
+    live_grounding_warnings: list[str] = []
     overdue_slots: list[str] = []
     accepted_slots: list[str] = []
     ready_memos = 0
@@ -3475,6 +4050,13 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
             fam = entry.get("author_family")
             if fam:
                 ready_families.add(fam)
+            if freshness == "live":
+                live_reasons = _slot_live_grounding_reasons(mval)
+                if live_reasons:
+                    live_grounding_warnings.append(
+                        f"{sid}: live freshness grounding gap ({', '.join(live_reasons)}); "
+                        "log a live verification check in decisions.tsv before using GROUNDED."
+                    )
             if mval["grade"] == "COMPLETE":
                 complete_memos += 1
                 if fam:
@@ -3523,6 +4105,10 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
             "memo_words": mval["word_count"],
             "memo_grade": mval["grade"],
             "memo_issues": mval["issues"],
+            "has_source_locator": mval["has_source_locator"],
+            "has_dates": mval["has_dates"],
+            "untyped_claims": mval["untyped_claims"],
+            "ungrounded_fact_claims": mval["ungrounded_fact_claims"],
             "access_gaps_noted": mval["access_gaps_noted"],
             "quorum_eligible": eligible,
             "last_error": entry.get("last_error"),
@@ -3569,6 +4155,7 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
         "accepted_slots": accepted_slots,
         "overdue_slots": overdue_slots,
         "contract_gaps": contract_gaps,
+        "live_grounding_warnings": live_grounding_warnings,
         "unconfirmed_artifacts": unconfirmed_artifacts,
         "critiques": state.get("critiques") or {},
         "audit": state.get("audit"),
@@ -4541,8 +5128,7 @@ def _collect_memo_items(
                 if isinstance(val, str) and len(val.strip()) >= 3:
                     inferred_terms.add(val.strip())
             if not memo_specs:
-                eligible, _, _, _ = _slot_is_quorum_eligible(entry)
-                if eligible:
+                if _slot_is_quorum_eligible(entry).quorum_eligible:
                     items.append({
                         "slot_id": sid,
                         "author_family": entry.get("author_family") or seat.get("family") or "unknown",

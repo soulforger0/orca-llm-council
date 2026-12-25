@@ -2934,6 +2934,985 @@ class TestCouncil(unittest.TestCase):
         self.assertTrue(vr_debate["valid"])
         self.assertEqual(vr_debate["review"]["verdict"], "APPROVED")
 
+    def test_filler_exploit_grades_stub_and_never_satisfies_quorum(self) -> None:
+        filler = "Q1 Q2 Q3 C1 2026-12-26 rival " + "filler " * 114
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            memo = Path(tmp) / "filler.md"
+            memo.write_text(filler, encoding="utf-8")
+
+            for freshness in ("recent", "live"):
+                res = council.validate_memo_file(
+                    memo,
+                    shared_questions=["Q1", "Q2", "Q3"],
+                    depth="standard",
+                    freshness=freshness,
+                )
+                self.assertEqual(res["grade"], "STUB")
+                self.assertTrue(res["is_stub"])
+                self.assertIn("low_lexical_substance_stub", res["issues"])
+                self.assertLess(res["unique_words"], 12)
+                with self.assertRaises(council.CouncilError):
+                    council.cmd_validate_memo(parser.parse_args([
+                        "validate-memo", "--file", str(memo),
+                        "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                        "--freshness", freshness, "--strict",
+                    ]))
+
+            plan = council.build_research_plan(
+                self.catalog,
+                {"version": 3, "same_family_ok": False, "roles": {}},
+                host_agent="antigravity",
+                host_model="gemini-4-neon",
+                depth="standard",
+                freshness="live",
+                brief_spec={"shared_questions": ["Q1", "Q2", "Q3"]},
+            )
+            state = council.init_run_dir(
+                topic="filler-quorum",
+                plan=plan,
+                orca_run_id="run_filler",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(filler, encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            st = council.inspect_run_status(rdir)
+            self.assertEqual(st["ready_memos"], 0)
+            self.assertEqual(st["complete_memos"], 0)
+            self.assertFalse(st["quorum_met"])
+            self.assertFalse(st["strict_quorum_met"])
+            for sl in st["slots"]:
+                self.assertFalse(sl["quorum_eligible"])
+                self.assertEqual(sl["memo_grade"], "STUB")
+
+            low_div_tokens = [
+                "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+                "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+                "quebec", "romeo", "sierra", "tango", "uniform",
+            ]
+            moderate_filler = (
+                "C1 (fact, 2026-12-26, https://example.com/data): "
+                "Q1 Q2 Q3 rival falsifier "
+                + " ".join(low_div_tokens[i % len(low_div_tokens)] for i in range(135))
+                + "\n"
+            )
+            mod_memo = Path(tmp) / "moderate.md"
+            mod_memo.write_text(moderate_filler, encoding="utf-8")
+            mod_res = council.validate_memo_file(
+                mod_memo,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="recent",
+            )
+            self.assertFalse(mod_res["is_stub"])
+            self.assertEqual(mod_res["grade"], "PARTIAL")
+            self.assertEqual(mod_res["issues"], ["low_lexical_substance"])
+
+    def test_bare_date_only_memo_grades_partial_never_complete(self) -> None:
+        bare_date_memo = (
+            "# Inflation Outlook Without Source Locators\n\n"
+            "C1 (fact, as of 2026-12-26): Core inflation eased across housing, shelter, transportation, "
+            "apparel, dining, healthcare, insurance, utilities, airfare, lodging, telecom, furniture, "
+            "appliances, childcare, groceries, beverages, electronics, recreation, education, and personal "
+            "care between May 2026 and December 26, 2026, averaging two percent per year while real wages "
+            "recovered steadily across manufacturing, logistics, retail, finance, software, hospitality, "
+            "construction, energy, agriculture, mining, aerospace, biotechnology, semiconductors, and "
+            "municipal services.\n\n"
+            "Q1: Growth decelerates mildly per Q1 survey tracking without recessionary job losses across "
+            "regional labor markets, private payrolls, household balance sheets, credit card delinquencies, "
+            "auto loans, commercial leases, regional banks, or small business hiring intentions.\n"
+            "Q2: Monetary policy normalizes gradually through measured rate adjustments whenever core "
+            "services soften alongside stable inflation expectations and anchored bond term premia.\n"
+            "Q3: Portfolio positioning favors balanced duration exposure paired with quality cash flows "
+            "and diversified international revenues.\n\n"
+            "Strongest rival explanation: Persistent fiscal deficits, tariff shocks, energy supply "
+            "bottlenecks, and tight immigration flows could reaccelerate core services above three "
+            "percent and flip this conclusion.\n"
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            memo = Path(tmp) / "bare-date.md"
+            memo.write_text(bare_date_memo, encoding="utf-8")
+
+            res_recent = council.validate_memo_file(
+                memo,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="recent",
+            )
+            self.assertGreaterEqual(res_recent["unique_words"], 120)
+            self.assertTrue(res_recent["has_dates"])
+            self.assertFalse(res_recent["has_source_locator"])
+            self.assertFalse(res_recent["has_sources_or_dates"])
+            self.assertEqual(res_recent["grade"], "PARTIAL")
+            self.assertEqual(res_recent["ungrounded_fact_claims"], ["C1"])
+            self.assertEqual(
+                res_recent["issues"],
+                ["missing_source_locator", "ungrounded_fact_claims (C1)"],
+            )
+
+            res_live = council.validate_memo_file(
+                memo,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="live",
+            )
+            self.assertEqual(res_live["grade"], "PARTIAL")
+            self.assertEqual(
+                res_live["issues"],
+                ["missing_source_locator", "ungrounded_fact_claims (C1)", "live_freshness_ungrounded"],
+            )
+
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_memo(parser.parse_args([
+                    "validate-memo", "--file", str(memo),
+                    "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                    "--freshness", "recent", "--strict",
+                ]))
+
+    def test_missing_claim_types_grades_partial(self) -> None:
+        untyped_memo = (
+            "# Storage Benchmark Summary\n\n"
+            "- **C1:** Query throughput reached four hundred thousand rows per second across partitioned "
+            "parquet archives, vectorized scans, columnar compression, predicate pushdown, late "
+            "materialization, dictionary encoding, bloom indexes, cache warming, parallel readers, "
+            "sequential prefetching, memory pools, and spill directories (https://example.com/bench, 2026-12-26). "
+            "In fact, latency remained stable across concurrent analytical dashboards, scheduled batch "
+            "rollups, interactive funnel queries, retention cohorts, attribution joins, anomaly alerts, "
+            "and backfill pipelines.\n\n"
+            "Q1: Operational maintenance stays manageable for two engineers running single-region clusters "
+            "with automated backups, schema migrations, rolling upgrades, alerting runbooks, and capacity "
+            "monitors.\n"
+            "Q2: Ninety-ninth percentile query latency remains below seven hundred milliseconds under "
+            "peak dashboard concurrency.\n"
+            "Q3: Migration risk stays bounded when dual writes run cleanly for fourteen days.\n\n"
+            "Strongest rival counter-case: Unbounded cardinality explosions on ad-hoc user tags could "
+            "exhaust cluster memory and falsify the single-node sizing thesis.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            memo = Path(tmp) / "untyped.md"
+            memo.write_text(untyped_memo, encoding="utf-8")
+
+            res = council.validate_memo_file(
+                memo,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="recent",
+            )
+            self.assertTrue(res["has_claim_ids"])
+            self.assertFalse(res["has_claim_types"])
+            self.assertEqual(res["untyped_claims"], ["C1"])
+            self.assertTrue(res["has_source_locator"])
+            self.assertEqual(res["grade"], "PARTIAL")
+            self.assertEqual(
+                res["issues"],
+                [
+                    "missing_claim_types (fact|estimate|assumption|judgment)",
+                    "untyped_claims (C1)",
+                ],
+            )
+
+    def test_per_claim_ungrounded_fact_caught_despite_document_url(self) -> None:
+        mixed_memo = (
+            "# Per-Claim Grounding Check\n\n"
+            "- **C1 (fact):** Ten-year TIPS real yields stood near 1.9 percent on 2026-12-26 "
+            "(https://fred.stlouisfed.org/series/DFII10), establishing a concrete hurdle rate for "
+            "non-yielding bullion across multi-year horizons and institutional asset allocation models.\n"
+            "- **C2 (fact):** Sovereign reserve desks purchased over one thousand metric tons in 2026, "
+            "contradicting every mainstream assumption and consensus estimate regarding dollar reserve "
+            "stickiness, gold custody preferences, bullion vaulting capacity, bilateral trade settlement, "
+            "currency diversification, sanctions resilience, and central bank balance sheet hedging.\n"
+            "- **C3 (estimate):** Under a fifty basis point real-yield decline, gold could deliver four "
+            "to six percent annualized real appreciation while dampening equity drawdowns during "
+            "stagflationary macro shocks.\n\n"
+            "## Strongest Rival Explanation\n"
+            "Sustained productivity gains and fiscal consolidation could push real yields above three "
+            "percent (https://example.com/rival-macro, 2026-12-26) and flip the constructive view.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected return trails cash unless real yields compress or equity volatility spikes.\n"
+            "Q2: Primary downside catalyst is hawkish disinflation paired with dollar appreciation.\n"
+            "Q3: Position sizing belongs in the three to five percent hedge sleeve.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            memo = Path(tmp) / "mixed.md"
+            memo.write_text(mixed_memo, encoding="utf-8")
+
+            res = council.validate_memo_file(
+                memo,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="recent",
+            )
+            self.assertTrue(res["has_source_locator"])
+            self.assertEqual(res["claims_checked"], 3)
+            self.assertEqual(res["ungrounded_fact_claims"], ["C2"])
+            self.assertEqual(res["grade"], "PARTIAL")
+            self.assertEqual(res["issues"], ["ungrounded_fact_claims (C2)"])
+
+            explicit_unverified = mixed_memo.replace(
+                "- **C2 (fact):**",
+                "- **C2 (fact, unverified):**",
+            )
+            memo_unv = Path(tmp) / "mixed-unverified.md"
+            memo_unv.write_text(explicit_unverified, encoding="utf-8")
+            res_unv = council.validate_memo_file(
+                memo_unv,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="recent",
+            )
+            self.assertEqual(res_unv["ungrounded_fact_claims"], [])
+            self.assertEqual(res_unv["grade"], "COMPLETE")
+
+    def test_live_freshness_grounding_and_grounded_verdict_guard(self) -> None:
+        live_complete_memo = (
+            "# Live Rate Regime Assessment\n\n"
+            "- **C1 (fact):** Ten-year TIPS real yields stood at 1.91 percent as of 2026-12-26 "
+            "([FRED DFII10](https://fred.stlouisfed.org/series/DFII10)), setting a measurable "
+            "opportunity cost against non-yielding commodities across institutional portfolios.\n"
+            "- **C2 (judgment):** Allocation value depends on correlation benefits during fiscal "
+            "dominance or stagflationary shocks rather than standalone carry returns.\n\n"
+            "## Strongest Rival Case\n"
+            "Rapid productivity growth paired with deficit reduction could push real yields higher "
+            "and falsify the defensive hedge rationale.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected net real return sits modestly above zero if yields stabilize.\n"
+            "Q2: Main downside catalyst is a sharp upward repricing in long-end real rates.\n"
+        )
+        live_web_blocked_memo = (
+            "# Live Sovereign Flow Assessment\n\n"
+            "- **C1 (fact):** Central bank bullion accumulation remained elevated through recent "
+            "quarters across emerging market reserve managers seeking geopolitical diversification "
+            "and reduced exposure to single-currency sanctions risk.\n"
+            "- **C2 (assumption):** Reserve buying continues near recent pace unless domestic "
+            "currency defense forces reserve liquidation.\n\n"
+            "## Strongest Rival Case\n"
+            "A sharp dollar liquidity crunch could force reserve selling and flip this conclusion.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected return is positive only when sovereign demand absorbs ETF outflows.\n"
+            "Q2: Main downside catalyst is abrupt central bank pausing.\n\n"
+            "## Gaps\n"
+            "No web access was available during this run to fetch live Q4 bullion tonnage or spot quotes.\n"
+        )
+        live_undated_memo = live_complete_memo.replace("as of 2026-12-26 ", "")
+
+        brief = {
+            "stakes": "high",
+            "freshness": "live",
+            "shared_questions": ["Q1: Net real return?", "Q2: Downside catalyst?"],
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            freshness="live",
+            brief_spec=brief,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            undated_path = Path(tmp) / "undated.md"
+            undated_path.write_text(live_undated_memo, encoding="utf-8")
+            res_undated = council.validate_memo_file(
+                undated_path,
+                shared_questions=["Q1", "Q2"],
+                depth="quick",
+                freshness="live",
+            )
+            self.assertTrue(res_undated["has_source_locator"])
+            self.assertFalse(res_undated["has_dates"])
+            self.assertEqual(res_undated["grade"], "PARTIAL")
+            self.assertEqual(res_undated["issues"], ["live_freshness_ungrounded"])
+
+            state = council.init_run_dir(
+                topic="live-guard",
+                question="Should we buy gold today?",
+                plan=plan,
+                orca_run_id="run_live_guard",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(live_complete_memo, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(live_web_blocked_memo, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="completed")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+
+            st = council.inspect_run_status(rdir)
+            by_slot = {s["slot_id"]: s for s in st["slots"]}
+            self.assertEqual(by_slot["slot-1"]["memo_grade"], "COMPLETE")
+            self.assertEqual(by_slot["slot-2"]["memo_grade"], "PARTIAL")
+            self.assertTrue(by_slot["slot-2"]["quorum_eligible"])
+            self.assertTrue(by_slot["slot-2"]["access_gaps_noted"])
+            self.assertIn("live_freshness_access_gap", by_slot["slot-2"]["memo_issues"])
+            self.assertTrue(st["quorum_met"])
+            self.assertFalse(st["strict_quorum_met"])
+            self.assertEqual(len(st["live_grounding_warnings"]), 1)
+            self.assertIn("slot-2", st["live_grounding_warnings"][0])
+
+            before_bytes = council.run_state_path(rdir).read_bytes()
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="completed", epistemic_verdict="GROUNDED")
+            self.assertEqual(council.run_state_path(rdir).read_bytes(), before_bytes)
+
+            council.append_decision_log(
+                rdir,
+                phase="synthesis",
+                decision="Reviewed run state",
+                why="Check state",
+                evidence="state.json",
+                result="checked",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="completed", epistemic_verdict="GROUNDED")
+
+            cond_state = council.record_run_update(
+                rdir, stage="synthesizing", epistemic_verdict="CONDITIONAL"
+            )
+            self.assertEqual(cond_state["epistemic_verdict"], "CONDITIONAL")
+            inc_state = council.record_run_update(
+                rdir, stage="synthesizing", epistemic_verdict="INCONCLUSIVE"
+            )
+            self.assertEqual(inc_state["epistemic_verdict"], "INCONCLUSIVE")
+
+            council.append_decision_log(
+                rdir,
+                phase="verification",
+                decision="Spot-checked live gold spot and TIPS yields",
+                why="Verify live data missing from web-blocked slot-2",
+                evidence="https://fred.stlouisfed.org/series/DFII10 checked 2026-12-26",
+                result="confirmed 1.91%",
+            )
+            done = council.record_run_update(rdir, stage="completed", epistemic_verdict="GROUNDED")
+            self.assertEqual(done["stage"], "completed")
+            self.assertEqual(done["epistemic_verdict"], "GROUNDED")
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            state2 = council.init_run_dir(
+                topic="live-all-grounded",
+                question="Should we buy gold today?",
+                plan=plan,
+                orca_run_id="run_live_ok",
+                base_dir=Path(tmp2),
+            )
+            rdir2 = Path(state2["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state2["slots"][sid]["memo_path"]).write_text(live_complete_memo, encoding="utf-8")
+                council.record_run_update(rdir2, slot_id=sid, status="completed")
+            st2 = council.inspect_run_status(rdir2)
+            self.assertEqual(st2["live_grounding_warnings"], [])
+            self.assertTrue(st2["strict_quorum_met"])
+            done2 = council.record_run_update(rdir2, stage="completed", epistemic_verdict="GROUNDED")
+            self.assertEqual(done2["epistemic_verdict"], "GROUNDED")
+
+    def test_real_world_claim_citation_formats_grade_complete(self) -> None:
+        real_formats_memo = (
+            "# Real-World Claim Citation Formats\n\n"
+            "**C1 · fact · 2026-12-26.** [Claude Code workflows](https://code.claude.com/docs/en/workflows) "
+            "documents a generated JavaScript orchestration program that keeps intermediate arrays out of "
+            "the lead conversation while exposing schema-validated agent calls.\n\n"
+            "- **C2 (`fact`):** `validate_memo_file` enforces per-claim grounding in "
+            "`skills/orca-council/scripts/council.py:2932` across typed factual claims and shared questions.\n"
+            "- **C3 [fact]** Anthropic released Dynamic Workflows with Managed Agents lifecycle checkpoints "
+            "and bounded concurrent threads *(Sources: Anthropic Managed Agents docs, May 2026)*.\n"
+            "- **C4 (fact):** Cross-family rotation rules remain documented in `R:8-11` while real-yield "
+            "benchmarks track sovereign curve repricing per FRED across quarterly policy cycles.\n"
+            "- **C5 (`fact` / `judgment`):** Against `SKILL.md` (L1-142), audited Python transitions avoid "
+            "ad-hoc host script drift while preserving read-only worker guarantees.\n\n"
+            "**C6 · estimate · 2026-12-26.** Compact claim extraction cuts first-pass chair reading load "
+            "by half on four-slot panels without hiding minority dissent.\n\n"
+            "## Shared Questions\n"
+            "Q1: Separating control flow from prompt context produces the main reliability gain.\n"
+            "Q2: Audited local Python scripts outperform generated host code on small multi-vendor panels.\n"
+            "Q3: Enforce per-claim source locators before compressing memos for synthesis.\n\n"
+            "## Strongest Rival Explanation\n"
+            "Careful hosts may already spot ungrounded prose manually on two-slot runs, which would "
+            "falsify the payoff of stricter structural gates.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            memo = Path(tmp) / "real-formats.md"
+            memo.write_text(real_formats_memo, encoding="utf-8")
+
+            for freshness in ("recent", "live"):
+                res = council.validate_memo_file(
+                    memo,
+                    shared_questions=["Q1", "Q2", "Q3"],
+                    depth="standard",
+                    freshness=freshness,
+                )
+                self.assertEqual(res["grade"], "COMPLETE", msg=f"freshness={freshness}, res={res}")
+                self.assertEqual(res["issues"], [])
+                self.assertEqual(res["claims_checked"], 6)
+                self.assertEqual(res["untyped_claims"], [])
+                self.assertEqual(res["ungrounded_fact_claims"], [])
+                self.assertTrue(res["has_source_locator"])
+                self.assertTrue(res["has_dates"])
+                self.assertTrue(res["has_claim_types"])
+
+    def test_source_label_rejects_dates_placeholders_and_invalid_dates_while_allowing_cjk_dates(self) -> None:
+        base_body = (
+            "Core inflation eased across housing, shelter, transportation, apparel, dining, healthcare, "
+            "insurance, utilities, airfare, lodging, telecom, furniture, appliances, childcare, groceries, "
+            "beverages, electronics, recreation, education, and personal care while real wages recovered "
+            "steadily across manufacturing, logistics, retail, finance, software, hospitality, construction, "
+            "energy, agriculture, mining, aerospace, biotechnology, semiconductors, and municipal services.\n\n"
+            "Q1: Growth decelerates mildly without recessionary job losses across regional labor markets, "
+            "private payrolls, household balance sheets, credit card delinquencies, and small business hiring.\n"
+            "Q2: Monetary policy normalizes gradually through measured rate adjustments when core services soften "
+            "alongside anchored inflation expectations and steady sovereign term premia.\n"
+            "Q3: Portfolio positioning favors balanced duration paired with quality cash flows and diversified "
+            "international earnings across cyclical and defensive sectors.\n\n"
+            "Strongest rival explanation: Persistent fiscal deficits and energy supply shocks could "
+            "reaccelerate core services and flip this conclusion.\n"
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, header in (
+                ("date-only-source", "C1 (fact, Source: 2026-12-26): "),
+                ("paren-date-source", "- **C1 (fact):** (Source: 2026-12-26) "),
+                ("na-source", "C1 (fact, 2026-12-26, Source: N/A): "),
+                ("none-source", "C1 (fact, 2026-12-26, Source: none): "),
+                ("dash-source", "C1 (fact, 2026-12-26, Source: -): "),
+                ("tbd-source", "C1 (fact, 2026-12-26, Source: TBD): "),
+                ("unknown-source", "C1 (fact, 2026-12-26, Source: unknown): "),
+                ("md-link-na", "C1 (fact, 2026-12-26, [ref](N/A)): "),
+                ("md-link-date", "C1 (fact, [ref](2026-12-26)): "),
+            ):
+                memo = Path(tmp) / f"{label}.md"
+                memo.write_text(f"# Memo {label}\n\n{header}{base_body}", encoding="utf-8")
+                res = council.validate_memo_file(
+                    memo,
+                    shared_questions=["Q1", "Q2", "Q3"],
+                    depth="standard",
+                    freshness="recent",
+                )
+                self.assertFalse(res["has_source_locator"], msg=f"{label}: {res}")
+                self.assertEqual(res["grade"], "PARTIAL", msg=f"{label}: {res}")
+                self.assertEqual(
+                    res["issues"],
+                    ["missing_source_locator", "ungrounded_fact_claims (C1)"],
+                    msg=f"{label}: {res}",
+                )
+                self.assertEqual(res["ungrounded_fact_claims"], ["C1"], msg=f"{label}: {res}")
+                with self.assertRaises(council.CouncilError):
+                    council.cmd_validate_memo(parser.parse_args([
+                        "validate-memo", "--file", str(memo),
+                        "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                        "--freshness", "live", "--strict",
+                    ]))
+
+            invalid_date_memo = Path(tmp) / "invalid-date.md"
+            invalid_date_memo.write_text(
+                "# Invalid Date Memo\n\n"
+                "C1 (fact, 2026-99-99, https://example.org/cpi): " + base_body,
+                encoding="utf-8",
+            )
+            res_bad_date = council.validate_memo_file(
+                invalid_date_memo,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="live",
+            )
+            self.assertFalse(res_bad_date["has_dates"])
+            self.assertTrue(res_bad_date["has_source_locator"])
+            self.assertEqual(res_bad_date["grade"], "PARTIAL")
+            self.assertEqual(res_bad_date["issues"], ["live_freshness_ungrounded"])
+
+            cjk_date_memo = Path(tmp) / "cjk-date.md"
+            cjk_date_memo.write_text(
+                "# 中文日期校准\n\n"
+                "C1 (fact, https://example.org/cpi): 截至2026-12-26为止，" + base_body,
+                encoding="utf-8",
+            )
+            res_cjk = council.validate_memo_file(
+                cjk_date_memo,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="live",
+            )
+            self.assertTrue(res_cjk["has_dates"])
+            self.assertTrue(res_cjk["has_source_locator"])
+            self.assertEqual(res_cjk["grade"], "COMPLETE")
+            self.assertEqual(res_cjk["issues"], [])
+
+    def test_c1_never_masks_untyped_or_ungrounded_c2_and_unrelated_gaps_do_not_excuse(self) -> None:
+        shared_tail = (
+            "\n## Shared Questions\n"
+            "Q1: Growth slows modestly across enterprise infrastructure budgets, cloud migrations, "
+            "storage expansion, network modernization, developer tooling, security renewals, "
+            "data warehousing, observability pipelines, and disaster recovery commitments.\n"
+            "Q2: Gross margins remain resilient when compute utilization stays above seventy percent "
+            "and multi-region egress fees remain disciplined across customer tiers.\n"
+            "Q3: Capital allocation prioritizes verified bottlenecks, regional capacity headroom, "
+            "customer contract duration, and disciplined hardware depreciation over speculative expansion.\n\n"
+            "## Strongest Rival Explanation\n"
+            "A sharp enterprise renewal freeze across regulated banking, healthcare, and public-sector "
+            "industries could reverse demand projections and falsify the margin durability thesis.\n"
+        )
+        c1_line = (
+            "- **C1 (fact):** Ten-year TIPS real yields sat near 1.91 percent on 2026-12-26 "
+            "([FRED DFII10](https://fred.stlouisfed.org/series/DFII10)), anchoring discount rates "
+            "across sovereign curves and corporate borrowing facilities.\n"
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            untyped_c2 = Path(tmp) / "untyped-c2.md"
+            untyped_c2.write_text(
+                "# Mixed Claim Types\n\n"
+                + c1_line
+                + "- **C2:** Traffic doubled across all billing regions during the holiday quarter.\n"
+                + shared_tail,
+                encoding="utf-8",
+            )
+            res_untyped = council.validate_memo_file(
+                untyped_c2,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="recent",
+            )
+            self.assertEqual(res_untyped["claims_checked"], 2)
+            self.assertEqual(res_untyped["untyped_claims"], ["C2"])
+            self.assertEqual(res_untyped["grade"], "PARTIAL")
+            self.assertEqual(res_untyped["issues"], ["untyped_claims (C2)"])
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_memo(parser.parse_args([
+                    "validate-memo", "--file", str(untyped_c2),
+                    "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                    "--freshness", "recent", "--strict",
+                ]))
+
+            numbered_c2 = Path(tmp) / "numbered-c2.md"
+            numbered_c2.write_text(
+                "# Numbered Claim Parsing\n\n"
+                "1) C1 (fact): Ten-year TIPS real yields sat near 1.91 percent on 2026-12-26 "
+                "(https://fred.stlouisfed.org/series/DFII10), anchoring discount rates across markets.\n"
+                "2) C2 (fact): Traffic doubled across all billing regions during the holiday quarter.\n"
+                + shared_tail
+                + "\n## Gaps\n"
+                "No web access to check the separate billing portal.\n",
+                encoding="utf-8",
+            )
+            res_num = council.validate_memo_file(
+                numbered_c2,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="recent",
+            )
+            self.assertEqual(res_num["claims_checked"], 2)
+            self.assertEqual(res_num["untyped_claims"], [])
+            self.assertEqual(res_num["ungrounded_fact_claims"], ["C2"])
+            self.assertFalse(res_num["is_stub"])
+            self.assertEqual(res_num["grade"], "PARTIAL")
+            self.assertEqual(res_num["issues"], ["ungrounded_fact_claims (C2)"])
+
+            self_marked_c2 = Path(tmp) / "self-marked-c2.md"
+            self_marked_c2.write_text(
+                "# Self-Marked Unverified Claim\n\n"
+                "1) C1 (fact): Ten-year TIPS real yields sat near 1.91 percent on 2026-12-26 "
+                "(https://fred.stlouisfed.org/series/DFII10), anchoring discount rates across markets.\n"
+                "2) C2 (fact, unavailable): Billing portal traffic metrics remain inaccessible without login.\n"
+                + shared_tail,
+                encoding="utf-8",
+            )
+            res_self = council.validate_memo_file(
+                self_marked_c2,
+                shared_questions=["Q1", "Q2", "Q3"],
+                depth="standard",
+                freshness="recent",
+            )
+            self.assertEqual(res_self["ungrounded_fact_claims"], [])
+            self.assertEqual(res_self["grade"], "COMPLETE")
+
+    def test_live_grounded_verdict_rejects_failed_synthesis_internal_logs_and_ungrounded_c2(self) -> None:
+        complete_live = (
+            "# Live Grounded Memo\n\n"
+            "- **C1 (fact):** Ten-year TIPS real yields stood at 1.91 percent on 2026-12-26 "
+            "([FRED DFII10](https://fred.stlouisfed.org/series/DFII10)), setting an explicit "
+            "real-rate hurdle across institutional portfolios and sovereign allocation benchmarks.\n"
+            "- **C2 (judgment):** Hedge sizing depends on correlation behavior during fiscal stress "
+            "rather than standalone carry returns across quiet macro regimes.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected net real return remains modestly positive if real yields stabilize.\n"
+            "Q2: Main downside catalyst is a sharp upward repricing in long-end real rates.\n\n"
+            "## Strongest Rival Case\n"
+            "Productivity gains paired with deficit reduction could raise real yields and falsify the hedge thesis.\n"
+        )
+        ungrounded_c2_live = (
+            "# Live Memo With Unsupported C2 Fact\n\n"
+            "1) C1 (fact): Ten-year TIPS real yields stood at 1.91 percent on 2026-12-26 "
+            "(https://fred.stlouisfed.org/series/DFII10), setting a measurable real-rate hurdle "
+            "across institutional portfolios and sovereign allocation benchmarks.\n"
+            "2) C2 (fact): Sovereign reserve desks purchased over one thousand metric tons in 2026 "
+            "across emerging market central banks seeking balance-sheet diversification.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected net real return remains modestly positive if real yields stabilize.\n"
+            "Q2: Main downside catalyst is a sharp upward repricing in long-end real rates.\n\n"
+            "## Strongest Rival Case\n"
+            "Productivity gains paired with deficit reduction could raise real yields and falsify the hedge thesis.\n"
+        )
+        brief = {
+            "stakes": "high",
+            "freshness": "live",
+            "shared_questions": ["Q1: Net real return?", "Q2: Downside catalyst?"],
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            freshness="live",
+            brief_spec=brief,
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="live-c2-guard",
+                question="Should we buy gold today?",
+                plan=plan,
+                orca_run_id="run_live_c2",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(complete_live, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(ungrounded_c2_live, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="completed")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+
+            st = council.inspect_run_status(rdir)
+            self.assertEqual(len(st["live_grounding_warnings"]), 1)
+            self.assertIn("slot-2", st["live_grounding_warnings"][0])
+            self.assertIn("ungrounded_fact_claims (C2)", st["live_grounding_warnings"][0])
+
+            before_bytes = council.run_state_path(rdir).read_bytes()
+            for phase, evidence, result in (
+                ("verification", "https://example.org/data", "failed: live data unavailable"),
+                ("verification", "https://example.org/data", "inconclusive"),
+                ("verification", "https://example.org/data", "not verified"),
+                ("audit", "https://example.org/data", "FLAGS"),
+                ("synthesis", "decision-brief.md", "ok"),
+                ("synthesis", "https://example.org/data", "confirmed"),
+                ("audit", "decision-brief.md:12", "CLEAN"),
+                ("verification", "stage1/slot-1.md lines 1-10", "verified"),
+                ("spot_check", "Source: 2026-12-26", "verified"),
+                ("spot_check", "Source: N/A", "verified"),
+            ):
+                council.cmd_run(parser.parse_args([
+                    "run", "log", "--run-dir", str(rdir),
+                    "--phase", phase,
+                    "--decision", "Attempt live check",
+                    "--why", "Verify live evidence",
+                    "--evidence", evidence,
+                    "--result", result,
+                ]))
+                with self.assertRaises(council.CouncilError, msg=f"Should block for {(phase, evidence, result)}"):
+                    council.cmd_run(parser.parse_args([
+                        "run", "record", "--run-dir", str(rdir),
+                        "--stage", "completed", "--epistemic-verdict", "GROUNDED",
+                    ]))
+                self.assertEqual(council.run_state_path(rdir).read_bytes(), before_bytes)
+
+            council.cmd_run(parser.parse_args([
+                "run", "log", "--run-dir", str(rdir),
+                "--phase", "verification",
+                "--decision", "Verified sovereign reserve tonnage",
+                "--why", "Check ungrounded C2 live claim",
+                "--evidence", "https://www.gold.org/goldhub/data/gold-demand-trends",
+                "--result", "confirmed 1037t (No flags)",
+            ]))
+            done = council.cmd_run(parser.parse_args([
+                "run", "record", "--run-dir", str(rdir),
+                "--stage", "completed", "--epistemic-verdict", "GROUNDED",
+            ]))
+            self.assertEqual(done["stage"], "completed")
+            self.assertEqual(done["epistemic_verdict"], "GROUNDED")
+
+    def test_cyrillic_russian_memo_tokenization_grades_complete_and_meets_quorum(self) -> None:
+        russian_memo = (
+            "# Аналитический меморандум по рынку облачной инфраструктуры\n\n"
+            "- **C1 (fact, 2026-12-26, data.md:1):** Квартальная выручка корпоративного сегмента "
+            "выросла на восемнадцать процентов благодаря миграции аналитических хранилищ, "
+            "расширению резервных кластеров, автоматизации развертывания, оптимизации сетевых "
+            "маршрутов, распределенному кэшированию, снижению задержек и обновлению вычислительных узлов.\n"
+            "- **C2 (fact, 2026-12-26, data.md:2):** Средняя загрузка графических ускорителей "
+            "достигла семидесяти четырех процентов в рабочих регионах при сохранении стабильной "
+            "пропускной способности систем хранения, балансировщиков нагрузки, очередей сообщений, "
+            "сервисов аутентификации, журналов аудита и механизмов мониторинга.\n"
+            "- **C3 (fact, 2026-12-26, data.md:3):** Операционные расходы на поддержку единицы "
+            "трафика сократились на двенадцать процентов за счет унификации образов контейнеров, "
+            "прогнозирования пиковых нагрузок и автоматического масштабирования мощностей.\n\n"
+            "## Общие вопросы\n"
+            "Q1: Текущая маржинальность остается положительной при сохранении дисциплины "
+            "капитальных затрат и высокой утилизации оборудования.\n"
+            "Q2: Главный риск связан с резким ростом тарифов на электроэнергию и задержками "
+            "поставок специализированного серверного оборудования.\n"
+            "Q3: Оптимальная стратегия предполагает поэтапное расширение емкости с ежеквартальной "
+            "проверкой фактического корпоративного спроса.\n\n"
+            "## Rival explanation\n"
+            "Если корпоративные клиенты заморозят бюджеты модернизации и перенесут нагрузки на "
+            "собственные серверные площадки, темпы роста упадут ниже пяти процентов.\n"
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            memo = Path(tmp) / "russian.md"
+            memo.write_text(russian_memo, encoding="utf-8")
+
+            for freshness in ("recent", "live"):
+                res = council.validate_memo_file(
+                    memo,
+                    shared_questions=["Q1", "Q2", "Q3"],
+                    depth="standard",
+                    freshness=freshness,
+                )
+                self.assertFalse(res["is_stub"], msg=res)
+                self.assertGreaterEqual(res["word_count"], 140)
+                self.assertGreaterEqual(res["unique_words"], 100)
+                self.assertEqual(res["claims_checked"], 3)
+                self.assertEqual(res["untyped_claims"], [])
+                self.assertEqual(res["ungrounded_fact_claims"], [])
+                self.assertEqual(res["grade"], "COMPLETE", msg=res)
+                self.assertEqual(res["issues"], [])
+                strict_out = council.cmd_validate_memo(parser.parse_args([
+                    "validate-memo", "--file", str(memo),
+                    "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                    "--freshness", freshness, "--strict",
+                ]))
+                self.assertEqual(strict_out["grade"], "COMPLETE")
+
+            plan = council.build_research_plan(
+                self.catalog,
+                {"version": 3, "same_family_ok": False, "roles": {}},
+                host_agent="antigravity",
+                host_model="gemini-4-neon",
+                depth="standard",
+                freshness="live",
+                brief_spec={"shared_questions": ["Q1", "Q2", "Q3"]},
+            )
+            state = council.init_run_dir(
+                topic="cyrillic-quorum",
+                plan=plan,
+                orca_run_id="run_ru",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(russian_memo, encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="completed")
+
+            st = council.inspect_run_status(rdir)
+            self.assertTrue(st["quorum_met"])
+            self.assertTrue(st["strict_quorum_met"])
+            self.assertEqual(st["live_grounding_warnings"], [])
+            for sl in st["slots"]:
+                self.assertTrue(sl["quorum_eligible"])
+                self.assertEqual(sl["memo_grade"], "COMPLETE")
+
+    def test_live_verification_requires_affirmative_pass_and_rejects_negations(self) -> None:
+        complete_live = (
+            "# Live Grounded Memo\n\n"
+            "- **C1 (fact):** Ten-year TIPS real yields stood at 1.91 percent on 2026-12-26 "
+            "([FRED DFII10](https://fred.stlouisfed.org/series/DFII10)), setting an explicit "
+            "real-rate hurdle across institutional portfolios and sovereign allocation benchmarks.\n"
+            "- **C2 (judgment):** Hedge sizing depends on correlation behavior during fiscal stress "
+            "rather than standalone carry returns across quiet macro regimes.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected net real return remains modestly positive if real yields stabilize.\n"
+            "Q2: Main downside catalyst is a sharp upward repricing in long-end real rates.\n\n"
+            "## Strongest Rival Case\n"
+            "Productivity gains paired with deficit reduction could raise real yields and falsify the hedge thesis.\n"
+        )
+        ungrounded_c2_live = (
+            "# Live Memo With Unsupported C2 Fact\n\n"
+            "1) C1 (fact): Ten-year TIPS real yields stood at 1.91 percent on 2026-12-26 "
+            "(https://fred.stlouisfed.org/series/DFII10), setting a measurable real-rate hurdle "
+            "across institutional portfolios and sovereign allocation benchmarks.\n"
+            "2) C2 (fact): Sovereign reserve desks purchased over one thousand metric tons in 2026 "
+            "across emerging market central banks seeking balance-sheet diversification.\n\n"
+            "## Shared Questions\n"
+            "Q1: Expected net real return remains modestly positive if real yields stabilize.\n"
+            "Q2: Main downside catalyst is a sharp upward repricing in long-end real rates.\n\n"
+            "## Strongest Rival Case\n"
+            "Productivity gains paired with deficit reduction could raise real yields and falsify the hedge thesis.\n"
+        )
+        brief = {
+            "stakes": "high",
+            "freshness": "live",
+            "shared_questions": ["Q1: Net real return?", "Q2: Downside catalyst?"],
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            freshness="live",
+            brief_spec=brief,
+        )
+        parser = council.build_parser()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="live-negation-guard",
+                question="Should we buy gold today?",
+                plan=plan,
+                orca_run_id="run_live_neg",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(complete_live, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(ungrounded_c2_live, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="completed")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+
+            before_bytes = council.run_state_path(rdir).read_bytes()
+            for bad_result in (
+                "not passed",
+                "not checked",
+                "pending",
+                "unknown",
+                "failed: live data unavailable",
+                "pending; no flags",
+                "unverified",
+            ):
+                council.cmd_run(parser.parse_args([
+                    "run", "log", "--run-dir", str(rdir),
+                    "--phase", "verification",
+                    "--decision", "Check live traffic",
+                    "--why", "Resolve missing source",
+                    "--evidence", "https://example.org/data",
+                    "--result", bad_result,
+                ]))
+                with self.assertRaises(council.CouncilError, msg=f"Should block result={bad_result!r}"):
+                    council.cmd_run(parser.parse_args([
+                        "run", "record", "--run-dir", str(rdir),
+                        "--stage", "completed", "--epistemic-verdict", "GROUNDED",
+                    ]))
+                self.assertEqual(council.run_state_path(rdir).read_bytes(), before_bytes)
+
+        for good_result in ("verified", "confirmed", "no flags", "passed", "clean", "ok"):
+            with tempfile.TemporaryDirectory() as tmp_ok:
+                st_ok = council.init_run_dir(
+                    topic="live-pass-guard",
+                    question="Should we buy gold today?",
+                    plan=plan,
+                    orca_run_id="run_live_pass",
+                    base_dir=Path(tmp_ok),
+                )
+                rdir_ok = Path(st_ok["run_dir"])
+                Path(st_ok["slots"]["slot-1"]["memo_path"]).write_text(complete_live, encoding="utf-8")
+                Path(st_ok["slots"]["slot-2"]["memo_path"]).write_text(ungrounded_c2_live, encoding="utf-8")
+                council.record_run_update(rdir_ok, slot_id="slot-1", status="completed")
+                council.record_run_update(rdir_ok, slot_id="slot-2", status="completed")
+                council.cmd_run(parser.parse_args([
+                    "run", "log", "--run-dir", str(rdir_ok),
+                    "--phase", "verification",
+                    "--decision", "Check live traffic",
+                    "--why", "Resolve missing source",
+                    "--evidence", "https://example.org/data",
+                    "--result", good_result,
+                ]))
+                done = council.cmd_run(parser.parse_args([
+                    "run", "record", "--run-dir", str(rdir_ok),
+                    "--stage", "completed", "--epistemic-verdict", "GROUNDED",
+                ]))
+                self.assertEqual(done["stage"], "completed", msg=f"good_result={good_result!r}")
+                self.assertEqual(done["epistemic_verdict"], "GROUNDED", msg=f"good_result={good_result!r}")
+
+    def test_temporal_wrapper_sources_and_impossible_calendar_dates_fail_strict_validation(self) -> None:
+        base_body = (
+            "Core inflation eased across housing, shelter, transportation, apparel, dining, healthcare, "
+            "insurance, utilities, airfare, lodging, telecom, furniture, appliances, childcare, groceries, "
+            "beverages, electronics, recreation, education, and personal care while real wages recovered "
+            "steadily across manufacturing, logistics, retail, finance, software, hospitality, construction, "
+            "energy, agriculture, mining, aerospace, biotechnology, semiconductors, and municipal services.\n\n"
+            "Q1: Growth decelerates mildly without recessionary job losses across regional labor markets, "
+            "private payrolls, household balance sheets, credit card delinquencies, and small business hiring.\n"
+            "Q2: Monetary policy normalizes gradually through measured rate adjustments when core services soften "
+            "alongside anchored inflation expectations and steady sovereign term premia.\n"
+            "Q3: Portfolio positioning favors balanced duration paired with quality cash flows and diversified "
+            "international earnings across cyclical and defensive sectors.\n\n"
+            "Strongest rival explanation: Persistent fiscal deficits and energy supply shocks could "
+            "reaccelerate core services and flip this conclusion.\n"
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, claim_line in (
+                ("cjk-temporal-source", "1) C1 (fact): Visits increased. Source: 截至2026-12-26为止\n"),
+                ("en-as-of-source", "1) C1 (fact): Visits increased. Source: as of 2026-12-26\n"),
+                ("en-accessed-source", "1) C1 (fact): Visits increased. Source: accessed 2026-12-26\n"),
+                ("cjk-label-source", "1) C1 (fact): Visits increased. Source: 日期: 2026-12-26\n"),
+            ):
+                memo = Path(tmp) / f"{label}.md"
+                memo.write_text(f"# Memo {label}\n\n{claim_line}{base_body}", encoding="utf-8")
+                for freshness in ("recent", "live"):
+                    res = council.validate_memo_file(
+                        memo,
+                        shared_questions=["Q1", "Q2", "Q3"],
+                        depth="standard",
+                        freshness=freshness,
+                    )
+                    self.assertFalse(res["has_source_locator"], msg=f"{label}/{freshness}: {res}")
+                    self.assertEqual(res["grade"], "PARTIAL", msg=f"{label}/{freshness}: {res}")
+                    self.assertIn("missing_source_locator", res["issues"], msg=f"{label}/{freshness}: {res}")
+                    self.assertEqual(res["ungrounded_fact_claims"], ["C1"], msg=f"{label}/{freshness}: {res}")
+                    with self.assertRaises(council.CouncilError, msg=f"{label}/{freshness}"):
+                        council.cmd_validate_memo(parser.parse_args([
+                            "validate-memo", "--file", str(memo),
+                            "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                            "--freshness", freshness, "--strict",
+                        ]))
+
+            for bad_date in ("2026-02-30", "2026-04-31", "2025-02-29", "Feb 30, 2026", "31 Apr 2026"):
+                memo_bad = Path(tmp) / f"bad-date-{bad_date.replace(' ', '_').replace(',', '')}.md"
+                memo_bad.write_text(
+                    f"# Bad Date {bad_date}\n\n"
+                    f"1) C1 (fact): Visits increased. {bad_date} https://example.org/data\n{base_body}",
+                    encoding="utf-8",
+                )
+                res_bad = council.validate_memo_file(
+                    memo_bad,
+                    shared_questions=["Q1", "Q2", "Q3"],
+                    depth="standard",
+                    freshness="live",
+                )
+                self.assertFalse(res_bad["has_dates"], msg=f"{bad_date}: {res_bad}")
+                self.assertTrue(res_bad["has_source_locator"], msg=f"{bad_date}: {res_bad}")
+                self.assertEqual(res_bad["grade"], "PARTIAL", msg=f"{bad_date}: {res_bad}")
+                self.assertEqual(res_bad["issues"], ["live_freshness_ungrounded"], msg=f"{bad_date}: {res_bad}")
+                with self.assertRaises(council.CouncilError, msg=f"bad_date={bad_date}"):
+                    council.cmd_validate_memo(parser.parse_args([
+                        "validate-memo", "--file", str(memo_bad),
+                        "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                        "--freshness", "live", "--strict",
+                    ]))
+
+            for good_date in ("2026-02-28", "2024-02-29", "2026-02", "May 2026"):
+                memo_good = Path(tmp) / f"good-date-{good_date.replace(' ', '_')}.md"
+                memo_good.write_text(
+                    f"# Good Date {good_date}\n\n"
+                    f"1) C1 (fact): Visits increased. {good_date} https://example.org/data\n{base_body}",
+                    encoding="utf-8",
+                )
+                res_good = council.validate_memo_file(
+                    memo_good,
+                    shared_questions=["Q1", "Q2", "Q3"],
+                    depth="standard",
+                    freshness="live",
+                )
+                self.assertTrue(res_good["has_dates"], msg=f"{good_date}: {res_good}")
+                self.assertTrue(res_good["has_source_locator"], msg=f"{good_date}: {res_good}")
+                self.assertEqual(res_good["grade"], "COMPLETE", msg=f"{good_date}: {res_good}")
+                self.assertEqual(res_good["issues"], [], msg=f"{good_date}: {res_good}")
+                strict_ok = council.cmd_validate_memo(parser.parse_args([
+                    "validate-memo", "--file", str(memo_good),
+                    "--questions", "Q1,Q2,Q3", "--depth", "standard",
+                    "--freshness", "live", "--strict",
+                ]))
+                self.assertEqual(strict_ok["grade"], "COMPLETE", msg=f"good_date={good_date}")
+
 
 if __name__ == "__main__":
     unittest.main()
