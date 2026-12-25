@@ -2486,6 +2486,103 @@ def _critique_is_validated(
     return _path_nonempty(critique.get("validated_path"), file_flags)
 
 
+DOWNSTREAM_REPLAN_STAGES = frozenset(
+    {
+        "stage2_prepared",
+        "stage2_running",
+        "stage2_done",
+        "synthesizing",
+        "stage4_running",
+        "audit_prepared",
+        "audit_running",
+        "audit_done",
+    }
+)
+PRE_DISPATCH_STATUSES = frozenset({None, "", "pending", "dispatch_unknown", "start_failed"})
+RETRYABLE_FAILURE_STATUSES = frozenset({"failed", "stopped", "quota_blocked", "stale"})
+
+
+def _active_audit(state: dict[str, Any]) -> dict[str, Any] | None:
+    au = state.get("audit")
+    if not isinstance(au, dict):
+        return None
+    if str(au.get("status") or "").lower() == "stale":
+        return None
+    curr_rev = int(state.get("plan_revision") or 1)
+    au_rev = au.get("plan_revision")
+    if au_rev is not None and int(au_rev) != curr_rev:
+        return None
+    return au
+
+
+def _active_chair_dispatch(state: dict[str, Any]) -> dict[str, Any] | None:
+    ch = state.get("chair_dispatch")
+    if not isinstance(ch, dict):
+        return None
+    if str(ch.get("status") or "").lower() == "stale":
+        return None
+    curr_rev = int(state.get("plan_revision") or 1)
+    ch_rev = ch.get("plan_revision")
+    if ch_rev is not None and int(ch_rev) != curr_rev:
+        return None
+    return ch
+
+
+def _audit_is_validated(
+    audit: dict[str, Any] | None,
+    curr_plan_rev: int,
+    file_flags: dict[str, bool] | None = None,
+) -> bool:
+    if not isinstance(audit, dict):
+        return False
+    if str(audit.get("status") or "").lower() != "validated":
+        return False
+    au_rev = audit.get("plan_revision")
+    if au_rev is not None and int(au_rev) != curr_plan_rev:
+        return False
+    v_rev = audit.get("validated_plan_revision")
+    if v_rev is not None and int(v_rev) != curr_plan_rev:
+        return False
+    vpath = audit.get("validated_path")
+    return bool(vpath) and _path_nonempty(vpath, file_flags)
+
+
+def _assert_can_start_chair(
+    state: dict[str, Any],
+    *,
+    new_dispatch_id: str | None = None,
+) -> None:
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    curr_rev = int(state.get("plan_revision") or 1)
+
+    active_chair = _active_chair_dispatch(state)
+    if (
+        active_chair is not None
+        and str(active_chair.get("status") or "").lower() == "dispatched"
+    ):
+        existing_did = str(active_chair.get("dispatch_id") or "").strip()
+        new_did = str(new_dispatch_id or "").strip()
+        if existing_did and new_did and new_did != existing_did:
+            raise CouncilError(
+                f"Duplicate Chair dispatch blocked: active Chair dispatch '{existing_did}' is already dispatched "
+                f"(attempted '{new_did}')."
+            )
+
+    if plan.get("critique_enabled"):
+        curr_critiques = _current_critiques(state)
+        if not curr_critiques:
+            raise CouncilError(
+                "Cannot enter synthesis while critique_enabled is true and no current-revision Stage 2 critiques are validated."
+            )
+        unvalidated = [
+            cid for cid, c in curr_critiques if not _critique_is_validated(c, curr_rev)
+        ]
+        if unvalidated:
+            raise CouncilError(
+                f"Cannot enter synthesis before Stage 2 critiques are validated: {', '.join(unvalidated)}."
+            )
+
+
 def _freeze_accepted_stage1(state: dict[str, Any]) -> dict[str, Any]:
     curr_rev = int(state.get("plan_revision") or 1)
     existing = state.get("frozen_stage1")
@@ -2552,41 +2649,29 @@ def record_run_update(
     if was_terminal and not allow_reopen:
         _assert_not_terminal(state, "run record")
 
-    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    curr_rev = int(state.get("plan_revision") or 1)
+    if audit_status is not None and audit_status.strip().lower() == "validated":
+        raise CouncilError(
+            "Cannot set audit status to 'validated' directly via `run record`. "
+            f"Validate the audit output with `council.py validate-review --schema audit --run-dir {run_dir} --file <output_path>`."
+        )
+    if critique_id and status is not None and status.strip().lower() == "validated":
+        raise CouncilError(
+            "Cannot set critique status to 'validated' directly via `run record`. "
+            f"Validate the critique output with `council.py validate-review --schema research --run-dir {run_dir} --critique-id {critique_id} --file <output_path>`."
+        )
+
+    chair_status_low = chair_status.strip().lower() if chair_status is not None else None
     entering_synthesis = (
         stage in ("synthesizing", "stage4_running")
-        or (chair_status is not None and chair_status.lower() == "dispatched")
+        or chair_status_low in ("dispatched", "succeeded", "completed")
+        or (chair_dispatch_id is not None and chair_status_low in (None, "dispatched"))
     )
-
-    existing_chair = state.get("chair_dispatch")
-    if (
-        chair_status is not None
-        and chair_status.lower() == "dispatched"
-        and isinstance(existing_chair, dict)
-        and str(existing_chair.get("status") or "").lower() == "dispatched"
-    ):
-        existing_did = str(existing_chair.get("dispatch_id") or "").strip()
-        new_did = str(chair_dispatch_id or "").strip()
-        if existing_did and new_did and new_did != existing_did:
-            raise CouncilError(
-                f"Duplicate Chair dispatch blocked: active Chair dispatch '{existing_did}' is already dispatched "
-                f"(attempted '{new_did}')."
-            )
-
-    if entering_synthesis and plan.get("critique_enabled"):
-        curr_rev = int(state.get("plan_revision") or 1)
-        curr_critiques = _current_critiques(state)
-        if not curr_critiques:
-            raise CouncilError(
-                "Cannot enter synthesis while critique_enabled is true and no current-revision Stage 2 critiques are validated."
-            )
-        unvalidated = [
-            cid for cid, c in curr_critiques if not _critique_is_validated(c, curr_rev)
-        ]
-        if unvalidated:
-            raise CouncilError(
-                f"Cannot enter synthesis before Stage 2 critiques are validated: {', '.join(unvalidated)}."
-            )
+    if entering_synthesis:
+        _assert_can_start_chair(
+            state,
+            new_dispatch_id=chair_dispatch_id if chair_status_low in (None, "dispatched") else None,
+        )
 
     if stage:
         state["stage"] = stage
@@ -2685,24 +2770,37 @@ def record_run_update(
         critiques[critique_id] = c_entry
 
     if any(x is not None for x in (chair_task_id, chair_dispatch_id, chair_status, chair_brief_path)):
-        ch = state.get("chair_dispatch") or {"status": "pending"}
+        ch = state.get("chair_dispatch")
+        if not isinstance(ch, dict) or str(ch.get("status") or "").lower() == "stale":
+            ch = {"status": "pending", "plan_revision": curr_rev}
+        else:
+            ch.setdefault("plan_revision", curr_rev)
+        prev_chair_did = str(ch.get("dispatch_id") or "").strip()
         if chair_task_id is not None:
             ch["task_id"] = chair_task_id
         if chair_dispatch_id is not None:
             ch["dispatch_id"] = chair_dispatch_id
         if chair_status is not None:
             ch["status"] = chair_status
+            if chair_status_low == "dispatched" and (
+                not ch.get("dispatched_at")
+                or (chair_dispatch_id is not None and str(chair_dispatch_id).strip() != prev_chair_did)
+            ):
+                ch["dispatched_at"] = now_iso()
         if chair_brief_path is not None:
             ch["brief_path"] = str(Path(chair_brief_path).expanduser().resolve())
         if receipt_path is not None and not slot_id and not critique_id:
             ch["receipt_path"] = str(Path(receipt_path).expanduser().resolve())
         if note is not None and not slot_id and not critique_id:
             ch["note"] = note
+        ch["plan_revision"] = curr_rev
+        ch.pop("stale_plan_revision", None)
         ch["updated_at"] = now_iso()
         state["chair_dispatch"] = ch
 
     if any(x is not None for x in (audit_task_id, audit_dispatch_id, audit_status, audit_path)):
-        au = state.get("audit") or {"status": "pending"}
+        au = state.get("audit") or {"status": "pending", "plan_revision": curr_rev}
+        au.setdefault("plan_revision", curr_rev)
         if audit_task_id is not None:
             au["task_id"] = audit_task_id
         if audit_dispatch_id is not None:
@@ -2721,16 +2819,27 @@ def record_run_update(
     if entering_synthesis:
         _freeze_accepted_stage1(state)
 
+    if stage == "completed":
+        ch_state = state.get("chair_dispatch")
+        if isinstance(ch_state, dict):
+            ch_rev = ch_state.get("plan_revision")
+            if str(ch_state.get("status") or "").lower() == "stale" or (
+                ch_rev is not None and int(ch_rev) != curr_rev
+            ):
+                raise CouncilError(
+                    f"Cannot mark run completed with stale Chair synthesis from plan_revision {ch_rev} "
+                    f"(current: {curr_rev}). Complete synthesis for the current plan revision first."
+                )
+
     if stage == "completed" and isinstance(state.get("audit"), dict):
         au_state = state["audit"]
         au_status = str(au_state.get("status") or "").lower()
-        au_vpath = au_state.get("validated_path")
-        audit_validated = au_status == "validated" and (not au_vpath or _path_nonempty(au_vpath))
-        if not audit_validated:
+        if not _audit_is_validated(au_state, curr_rev):
             waiver = (waive_audit_reason or "").strip()
             if not waiver:
                 raise CouncilError(
-                    f"Cannot mark run completed while audit status is '{au_status or 'pending'}'. "
+                    f"Cannot mark run completed while audit status is '{au_status or 'pending'}' "
+                    f"(plan_revision={au_state.get('plan_revision')}, current={curr_rev}). "
                     "Validate the audit with `validate-review --schema audit --run-dir <dir>` or pass --waive-audit-reason."
                 )
             au_state["waived_reason"] = waiver
@@ -2954,9 +3063,9 @@ def compute_next_action(
     state: dict[str, Any],
     status_snapshot: dict[str, Any],
 ) -> dict[str, Any]:
-    """Pure state-machine transition engine returning the canonical next action and metadata."""
     stage_now = str(state.get("stage") or "stage0_planned")
     plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    curr_plan_rev = int(state.get("plan_revision") or 1)
     file_flags = status_snapshot.get("_file_flags") if isinstance(status_snapshot.get("_file_flags"), dict) else None
 
     def make(
@@ -3017,9 +3126,9 @@ def compute_next_action(
             allowed_transitions=["stage1_running", "stage2_prepared", "synthesizing", "stopped", "aborted"],
         )
 
-    audit = state.get("audit")
-    if isinstance(audit, dict) or stage_now in ("audit_prepared", "audit_running", "audit_done"):
-        au = audit if isinstance(audit, dict) else {}
+    audit = _active_audit(state)
+    if audit is not None or stage_now in ("audit_prepared", "audit_running", "audit_done"):
+        au = audit or {}
         au_status = str(au.get("status") or "").lower()
         if au_status == "dispatch_unknown":
             return make(
@@ -3035,11 +3144,11 @@ def compute_next_action(
                 blockers=["audit:start_failed"],
                 allowed_transitions=["audit_running", "stopped", "aborted"],
             )
-        if au_status == "failed":
+        if au_status in ("failed", "stopped", "quota_blocked"):
             return make(
                 "recover_failed_audit_start",
-                reason="Audit worker failed; recover or waive audit before completing.",
-                blockers=["audit:failed"],
+                reason=f"Audit worker {au_status}; recover or waive audit before completing.",
+                blockers=[f"audit:{au_status}"],
                 allowed_transitions=["audit_running", "completed", "stopped", "aborted"],
             )
         if au_status == "pending" or (not au_status and stage_now == "audit_prepared"):
@@ -3049,11 +3158,7 @@ def compute_next_action(
                 blockers=["audit:pending"],
                 allowed_transitions=["audit_running", "stopped", "aborted"],
             )
-        au_vpath = au.get("validated_path")
-        if (
-            au_status == "validated"
-            and (not au_vpath or _path_nonempty(au_vpath, file_flags))
-        ) or (not au and stage_now == "audit_done"):
+        if _audit_is_validated(audit, curr_plan_rev, file_flags) or (audit is None and stage_now == "audit_done"):
             return make(
                 "ready_to_complete",
                 reason="Trail+Brief audit is validated; run is ready to complete.",
@@ -3073,13 +3178,13 @@ def compute_next_action(
             allowed_transitions=["audit_running", "audit_done", "stopped", "aborted"],
         )
 
-    chair_dispatch = state.get("chair_dispatch")
-    if isinstance(chair_dispatch, dict) or stage_now in ("synthesizing", "stage4_running"):
-        ch = chair_dispatch if isinstance(chair_dispatch, dict) else {}
+    chair_dispatch = _active_chair_dispatch(state)
+    if chair_dispatch is not None or stage_now in ("synthesizing", "stage4_running"):
+        ch = chair_dispatch or {}
         ch_status = str(ch.get("status") or "").lower()
         recommend_audit = bool(((plan.get("rigor") or {}).get("recommend_brief_audit")))
         plan_chair = plan.get("chair") if isinstance(plan.get("chair"), dict) else {}
-        is_host_chair = (not isinstance(chair_dispatch, dict)) and plan_chair.get("mode", "host") == "host"
+        is_host_chair = (chair_dispatch is None) and plan_chair.get("mode", "host") == "host"
         brief_ready = _path_nonempty(state.get("decision_brief_path"), file_flags)
 
         if ch_status == "dispatch_unknown":
@@ -3103,15 +3208,15 @@ def compute_next_action(
                 blockers=["chair:dispatched"],
                 allowed_transitions=["stage4_running", "audit_prepared", "completed", "stopped", "aborted"],
             )
-        if ch_status == "failed":
+        if ch_status in ("failed", "stopped", "quota_blocked"):
             return make(
                 "recover_failed_chair",
-                reason="Chair synthesis worker failed; recover or reassign Chair.",
-                blockers=["chair:failed"],
+                reason=f"Chair synthesis worker {ch_status}; recover or reassign Chair.",
+                blockers=[f"chair:{ch_status}"],
                 allowed_transitions=["synthesizing", "stage4_running", "stopped", "aborted"],
             )
         if ch_status in ("succeeded", "completed") or (is_host_chair and stage_now == "synthesizing" and brief_ready):
-            if recommend_audit and state.get("audit") is None:
+            if recommend_audit and _active_audit(state) is None:
                 return make(
                     "ready_for_audit_prepare",
                     reason="Decision Brief is ready and plan recommends Trail+Brief audit.",
@@ -3138,7 +3243,6 @@ def compute_next_action(
     quorum_met = bool(status_snapshot.get("quorum_met"))
 
     if plan.get("critique_enabled"):
-        curr_plan_rev = int(state.get("plan_revision") or 1)
         curr_critiques = _current_critiques(state)
         if curr_critiques or stage_now in ("stage2_prepared", "stage2_running", "stage2_done"):
             if not curr_critiques:
@@ -3168,6 +3272,18 @@ def compute_next_action(
                         reason=f"Stage 2 critique start failed: {', '.join(start_failed_crit)}.",
                         blockers=[f"critique:{cid}:start_failed" for cid in start_failed_crit],
                         allowed_transitions=["stage2_running", "stopped", "aborted"],
+                    )
+                failed_crit = [
+                    (cid, str(c.get("status") or "").lower())
+                    for cid, c in curr_critiques
+                    if str(c.get("status") or "").lower() in ("failed", "stopped", "quota_blocked")
+                ]
+                if failed_crit:
+                    return make(
+                        "recover_failed_critique",
+                        reason=f"Stage 2 critique(s) need recovery: {', '.join(cid for cid, _ in failed_crit)}.",
+                        blockers=[f"critique:{cid}:{st}" for cid, st in failed_crit],
+                        allowed_transitions=["stage2_running", "stage1_running", "stopped", "aborted"],
                     )
                 unvalidated = [
                     (cid, c)
@@ -3204,11 +3320,35 @@ def compute_next_action(
                         blockers=[f"critique:{cid}:unvalidated" for cid in ready_to_validate],
                         allowed_transitions=["stage2_done", "stopped", "aborted"],
                     )
+                dispatched_external = [
+                    (cid, c)
+                    for cid, c in unvalidated
+                    if (not c.get("reviewer_is_host")) and str(c.get("status") or "").lower() == "dispatched"
+                ]
+                if dispatched_external:
+                    return make(
+                        "wait_for_stage2_critiques",
+                        reason=f"Waiting for Stage 2 critique output(s): {', '.join(cid for cid, _ in dispatched_external)}.",
+                        blockers=[f"critique:{cid}:dispatched" for cid, _ in dispatched_external],
+                        allowed_transitions=["stage2_running", "stage2_done", "stopped", "aborted"],
+                    )
+                pending_host = [
+                    (cid, c)
+                    for cid, c in unvalidated
+                    if c.get("reviewer_is_host")
+                ]
+                if pending_host:
+                    return make(
+                        "author_host_stage2_critique",
+                        reason=f"Host Stage 2 critique(s) awaiting authoring: {', '.join(cid for cid, _ in pending_host)}.",
+                        blockers=[f"critique:{cid}:{c.get('status') or 'pending'}" for cid, c in pending_host],
+                        allowed_transitions=["stage2_running", "stage2_done", "stopped", "aborted"],
+                    )
                 return make(
-                    "wait_for_stage2_critiques",
-                    reason=f"Waiting for Stage 2 critique output(s): {', '.join(cid for cid, _ in unvalidated)}.",
-                    blockers=[f"critique:{cid}:{c.get('status') or 'pending'}" for cid, c in unvalidated],
-                    allowed_transitions=["stage2_running", "stage2_done", "stopped", "aborted"],
+                    "recover_failed_critique",
+                    reason=f"Stage 2 critique(s) have no active dispatch or output on disk: {', '.join(cid for cid, _ in unvalidated)}.",
+                    blockers=[f"critique:{cid}:{c.get('status') or 'unknown'}" for cid, c in unvalidated],
+                    allowed_transitions=["stage2_running", "stage1_running", "stopped", "aborted"],
                 )
         elif quorum_met:
             return make(
@@ -3662,14 +3802,35 @@ def replan_run(
     plan["overlaps"] = overlaps
     plan["warnings"] = warnings
 
-    new_plan_rev = int(state.get("plan_revision") or 1) + 1
+    prev_plan_rev = int(state.get("plan_revision") or 1)
+    new_plan_rev = prev_plan_rev + 1
     state["plan_revision"] = new_plan_rev
-    # Mark any prior Stage 2 critiques stale and unfreeze label_map since memo set changed
     for c_entry in (state.get("critiques") or {}).values():
         if isinstance(c_entry, dict) and c_entry.get("plan_revision") != new_plan_rev:
             c_entry["status"] = "stale"
-    if state.get("stage") in ("stage2_prepared", "stage2_running", "stage2_done"):
-        state["stage"] = "stage1_running"
+    ch = state.get("chair_dispatch")
+    if isinstance(ch, dict) and ch.get("plan_revision") != new_plan_rev:
+        if str(ch.get("status") or "").lower() != "stale":
+            ch_rev = int(ch.get("plan_revision") or prev_plan_rev)
+            ch["plan_revision"] = ch_rev
+            ch["stale_plan_revision"] = ch_rev
+            ch["status"] = "stale"
+            ch["updated_at"] = now_iso()
+    au = state.get("audit")
+    if isinstance(au, dict) and au.get("plan_revision") != new_plan_rev:
+        if str(au.get("status") or "").lower() != "stale":
+            au_rev = int(au.get("plan_revision") or prev_plan_rev)
+            au["plan_revision"] = au_rev
+            au["stale_plan_revision"] = au_rev
+            au["status"] = "stale"
+            au["updated_at"] = now_iso()
+    if state.get("stage") in DOWNSTREAM_REPLAN_STAGES:
+        has_stage1_progress = any(
+            str(entry.get("status") or "").lower() in ("dispatched", "succeeded", "completed")
+            for entry in slots_map.values()
+            if isinstance(entry, dict) and str(entry.get("status") or "").lower() != "dropped"
+        )
+        state["stage"] = "stage1_running" if has_stage1_progress else "stage0_planned"
     state["frozen_stage1"] = {}
     state["frozen_stage1_plan_revision"] = None
     state["label_map"] = {}
@@ -3920,6 +4081,7 @@ def ingest_receipts(
     allowed_slots = {s.strip() for s in (slots_filter or []) if s.strip()} or None
     targets: list[tuple[str, str]] = []  # (kind, id)
 
+    curr_rev = int(state.get("plan_revision") or 1)
     if stage == "stage1":
         for sid, entry in sorted((state.get("slots") or {}).items()):
             if entry.get("is_host") or str(entry.get("status") or "").lower() == "dropped":
@@ -3928,7 +4090,6 @@ def ingest_receipts(
                 continue
             targets.append(("slot", sid))
     elif stage == "stage2":
-        curr_rev = int(state.get("plan_revision") or 1)
         for cid, entry in sorted((state.get("critiques") or {}).items()):
             if entry.get("reviewer_is_host") or str(entry.get("status") or "").lower() == "stale":
                 continue
@@ -3937,12 +4098,20 @@ def ingest_receipts(
             targets.append(("critique", cid))
     elif stage == "audit":
         au = state.get("audit")
-        if isinstance(au, dict) and not au.get("auditor_is_host"):
+        if (
+            isinstance(au, dict)
+            and not au.get("auditor_is_host")
+            and str(au.get("status") or "").lower() != "stale"
+            and au.get("plan_revision") in (None, curr_rev)
+        ):
             targets.append(("audit", "audit"))
     else:
         chair = plan.get("chair") or {}
         if chair.get("mode") != "host":
             targets.append(("chair", "chair"))
+
+    if stage == "stage4" and targets:
+        _assert_can_start_chair(state, new_dispatch_id=None)
 
     def _entry_for(kind: str, tid: str) -> dict[str, Any]:
         if kind == "slot":
@@ -3951,10 +4120,10 @@ def ingest_receipts(
             return state["critiques"][tid]
         if kind == "audit":
             if not isinstance(state.get("audit"), dict):
-                state["audit"] = {"status": "pending"}
+                state["audit"] = {"status": "pending", "plan_revision": curr_rev}
             return state["audit"]
         if not isinstance(state.get("chair_dispatch"), dict):
-            state["chair_dispatch"] = {"status": "pending"}
+            state["chair_dispatch"] = {"status": "pending", "plan_revision": curr_rev}
         return state["chair_dispatch"]
 
     results: list[dict[str, Any]] = []
@@ -3962,6 +4131,59 @@ def ingest_receipts(
     observed_run_ids: set[str] = set()
     initial_run_id = state.get("orca_run_id")
     any_problem = False
+
+    def _quarantine_wrong_run(
+        entry: dict[str, Any],
+        *,
+        kind: str,
+        tid: str,
+        run_id_val: str,
+        task_id_val: Any,
+        dispatch_id_val: Any,
+        out_p: Path,
+        stderr_text: str,
+        extra_quarantine: dict[str, Any] | None = None,
+        extra_result: dict[str, Any] | None = None,
+    ) -> None:
+        expected_run_id = str(state["orca_run_id"])
+        warn_msg = (
+            f"Receipt for {kind} '{tid}' returned runId '{run_id_val}', which differs from recorded "
+            f"orca_run_id '{expected_run_id}'; quarantined receipt without binding IDs."
+        )
+        warnings.append(warn_msg)
+        q_record: dict[str, Any] = {
+            "run_id": run_id_val,
+            "task_id": task_id_val,
+            "dispatch_id": dispatch_id_val,
+            "receipt_path": str(out_p.resolve()),
+            "recorded_at": now_iso(),
+        }
+        if extra_quarantine:
+            q_record.update(extra_quarantine)
+        entry["quarantined_receipt"] = q_record
+        if str(entry.get("status") or "").lower() in PRE_DISPATCH_STATUSES:
+            entry["status"] = "dispatch_unknown"
+        entry["note"] = warn_msg
+        entry["updated_at"] = now_iso()
+        rec: dict[str, Any] = {
+            "kind": kind,
+            "id": tid,
+            "receipt_status": "run_id_mismatch",
+            "expected_orca_run_id": expected_run_id,
+            "orca_run_id": run_id_val,
+            "task_id": task_id_val,
+            "dispatch_id": dispatch_id_val,
+            "receipt_path": str(out_p.resolve()),
+            "stderr": stderr_text or None,
+            "action": (
+                f"Inspect wrong-run dispatch in Orca run '{run_id_val}' "
+                f"(`orca orchestration worker-list --environment local --run {run_id_val}`), "
+                f"release/stop if unintended, and relaunch under `--run {expected_run_id}`."
+            ),
+        }
+        if extra_result:
+            rec.update(extra_result)
+        results.append(rec)
 
     for kind, tid in targets:
         out_p = rec_dir / f"{tid}.out"
@@ -4030,6 +4252,26 @@ def ingest_receipts(
             )
             partial_tid = (payload.get("taskId") if isinstance(payload, dict) else None) or res_partial.get("taskId")
             partial_did = (payload.get("dispatchId") if isinstance(payload, dict) else None) or res_partial.get("dispatchId")
+            err_run_id = (
+                (payload.get("runId") if isinstance(payload, dict) else None)
+                or res_partial.get("runId")
+            )
+            if err_run_id:
+                observed_run_ids.add(str(err_run_id))
+                if state.get("orca_run_id") and str(state["orca_run_id"]) != str(err_run_id):
+                    _quarantine_wrong_run(
+                        target_entry,
+                        kind=kind,
+                        tid=tid,
+                        run_id_val=str(err_run_id),
+                        task_id_val=partial_tid,
+                        dispatch_id_val=partial_did,
+                        out_p=out_p,
+                        stderr_text=stderr_text,
+                        extra_quarantine={"ok": False, "failed_stage": failed_stage, "error": err_obj or None},
+                        extra_result={"error": err_obj, "failed_stage": failed_stage},
+                    )
+                    continue
 
             target_entry["status"] = "start_failed"
             target_entry["receipt_path"] = str(out_p.resolve())
@@ -4072,41 +4314,42 @@ def ingest_receipts(
                 state["orca_run_id"] = str(run_id_val)
             elif str(state["orca_run_id"]) != str(run_id_val):
                 any_problem = True
-                warn_msg = (
-                    f"Receipt for {kind} '{tid}' returned runId '{run_id_val}', which differs from recorded "
-                    f"orca_run_id '{state['orca_run_id']}'; quarantined receipt without binding IDs."
+                _quarantine_wrong_run(
+                    target_entry,
+                    kind=kind,
+                    tid=tid,
+                    run_id_val=str(run_id_val),
+                    task_id_val=task_id_val,
+                    dispatch_id_val=dispatch_id_val,
+                    out_p=out_p,
+                    stderr_text=stderr_text,
                 )
-                warnings.append(warn_msg)
-                target_entry["quarantined_receipt"] = {
-                    "run_id": str(run_id_val),
-                    "task_id": task_id_val,
-                    "dispatch_id": dispatch_id_val,
-                    "receipt_path": str(out_p.resolve()),
-                    "recorded_at": now_iso(),
-                }
-                if target_entry.get("status") in (None, "pending", "dispatch_unknown", "start_failed"):
-                    target_entry["status"] = "dispatch_unknown"
-                target_entry["note"] = warn_msg
-                target_entry["updated_at"] = now_iso()
-                results.append({
-                    "kind": kind,
-                    "id": tid,
-                    "receipt_status": "run_id_mismatch",
-                    "expected_orca_run_id": state["orca_run_id"],
-                    "orca_run_id": str(run_id_val),
-                    "task_id": task_id_val,
-                    "dispatch_id": dispatch_id_val,
-                    "receipt_path": str(out_p.resolve()),
-                    "stderr": stderr_text or None,
-                    "action": (
-                        f"Inspect wrong-run dispatch in Orca run '{run_id_val}' "
-                        f"(`orca orchestration worker-list --environment local --run {run_id_val}`), "
-                        f"release/stop if unintended, and relaunch under `--run {state['orca_run_id']}`."
-                    ),
-                })
                 continue
 
+        prev_status = str(target_entry.get("status") or "").lower() or None
+        prev_dispatch_id = str(target_entry.get("dispatch_id") or "").strip()
+        new_dispatch_id = str(dispatch_id_val or "").strip()
+        is_new_dispatch = bool(new_dispatch_id) and new_dispatch_id != prev_dispatch_id
+
+        if kind == "chair":
+            if prev_status == "stale" and prev_dispatch_id and not is_new_dispatch:
+                raise CouncilError(
+                    f"Stale Chair receipt '{dispatch_id_val}' belongs to superseded plan_revision "
+                    f"{target_entry.get('stale_plan_revision')}; launch a new Chair dispatch for plan_revision {curr_rev}."
+                )
+            _assert_can_start_chair(state, new_dispatch_id=dispatch_id_val)
+
+        had_quarantine = "quarantined_receipt" in target_entry
         target_entry.pop("quarantined_receipt", None)
+        if had_quarantine or (
+            isinstance(target_entry.get("note"), str)
+            and (
+                "quarantined receipt" in target_entry["note"].lower()
+                or prev_status in ("dispatch_unknown", "start_failed")
+            )
+        ):
+            target_entry["note"] = None
+
         target_entry["task_id"] = task_id_val
         target_entry["dispatch_id"] = dispatch_id_val
         target_entry["receipt_path"] = str(out_p.resolve())
@@ -4114,25 +4357,30 @@ def ingest_receipts(
         target_entry["failed_stage"] = None
         target_entry["retry_request"] = None
         target_entry["next_action"] = res.get("next")
-        if kind == "slot":
-            if target_entry.get("status") in (None, "pending", "dispatch_unknown", "start_failed"):
-                target_entry["status"] = "dispatched"
-            if not target_entry.get("dispatched_at"):
+
+        should_mark_dispatched = (
+            prev_status in PRE_DISPATCH_STATUSES
+            or (is_new_dispatch and prev_status in RETRYABLE_FAILURE_STATUSES)
+        )
+        if should_mark_dispatched:
+            target_entry["status"] = "dispatched"
+            if is_new_dispatch or not target_entry.get("dispatched_at"):
                 target_entry["dispatched_at"] = now_iso()
+            if prev_status == "stale":
+                target_entry.pop("stale_plan_revision", None)
+        elif not target_entry.get("dispatched_at"):
+            target_entry["dispatched_at"] = now_iso()
+
+        if kind == "slot":
             if not target_entry.get("stuck_after_sec"):
                 target_entry["stuck_after_sec"] = default_stuck
             if int(target_entry.get("attempt") or 0) == 0:
                 target_entry["attempt"] = 1
-        elif kind == "critique":
-            if target_entry.get("status") in (None, "pending", "dispatch_unknown", "start_failed"):
-                target_entry["status"] = "dispatched"
-            if not target_entry.get("dispatched_at"):
-                target_entry["dispatched_at"] = now_iso()
-        else:
-            if target_entry.get("status") in (None, "pending", "dispatch_unknown", "start_failed"):
-                target_entry["status"] = "dispatched"
-            if not target_entry.get("dispatched_at"):
-                target_entry["dispatched_at"] = now_iso()
+        elif kind == "chair":
+            target_entry["plan_revision"] = curr_rev
+            target_entry.pop("stale_plan_revision", None)
+            _freeze_accepted_stage1(state)
+
         target_entry["updated_at"] = now_iso()
 
         results.append({
@@ -4312,6 +4560,8 @@ def anonymize_memos(
 ) -> dict[str, Any]:
     """Shuffle memos with a frozen recorded seed, strip explicit model/agent labels safely, and fence as untrusted data."""
     items, inferred_terms, state = _collect_memo_items(run_dir, memo_specs, strip_terms)
+    if run_dir is not None and state is not None:
+        _assert_not_terminal(state, "anonymize")
     if not items:
         raise CouncilError("No eligible memo files found to anonymize.")
 
@@ -4851,6 +5101,7 @@ def prepare_brief_audit(
     state["decision_brief_path"] = str(brief_path)
     state["audit"] = {
         "status": "pending",
+        "plan_revision": int(state.get("plan_revision") or 1),
         "auditor_is_host": False,
         "auditor_seat": auditor_seat,
         "auditor_family": auditor_seat.get("family"),
@@ -5493,7 +5744,6 @@ def record_validated_review(
     critique_id: str | None = None,
     expected_revision: int | None = None,
 ) -> dict[str, Any]:
-    """Persist validated Stage 2 critique or audit status into state.json and advance stage."""
     state = load_run_state(run_dir)
     _assert_not_terminal(state, "validate-review")
     vpath_str = str(validated_path.resolve())
@@ -5537,13 +5787,25 @@ def record_validated_review(
         return state
 
     if schema == "audit":
+        curr_rev = int(state.get("plan_revision") or 1)
         au = state.get("audit")
-        if not isinstance(au, dict):
-            au = {"status": "pending"}
+        if isinstance(au, dict):
+            au_rev = au.get("plan_revision")
+            if str(au.get("status") or "").lower() == "stale" or (
+                au_rev is not None and int(au_rev) != curr_rev
+            ):
+                raise CouncilError(
+                    f"Audit belongs to stale plan_revision {au_rev} (current: {curr_rev}); "
+                    "prepare a new audit for the current plan revision first."
+                )
+        else:
+            au = {"status": "pending", "plan_revision": curr_rev}
             state["audit"] = au
         auditor_verdict = str(review.get("auditor_verdict") or "")
         attention = review.get("attention") if isinstance(review.get("attention"), list) else []
         au["status"] = "validated"
+        au["plan_revision"] = curr_rev
+        au["validated_plan_revision"] = curr_rev
         au["validated_path"] = vpath_str
         au["auditor_verdict"] = auditor_verdict
         au["validated_at"] = now_ts
@@ -5584,11 +5846,32 @@ def cmd_validate_review(args: argparse.Namespace) -> dict[str, Any]:
                 f"Critique '{args.critique_id}' belongs to stale plan_revision {c_rev} (current: {curr_rev})."
             )
         plan_revision = curr_rev
-        if expected is None and c_entry.get("expected_memos"):
-            expected = list(c_entry["expected_memos"])
+        bound_expected = c_entry.get("expected_memos")
+        if bound_expected:
+            bound_norm = sorted({str(m).strip() for m in bound_expected if str(m).strip()})
+            if expected is not None:
+                provided_norm = sorted({m.strip() for m in expected if m.strip()})
+                if provided_norm != bound_norm:
+                    raise CouncilError(
+                        f"--expected-memos ({', '.join(provided_norm)}) does not match bound packet coverage "
+                        f"for critique '{args.critique_id}' ({', '.join(bound_norm)})."
+                    )
+            expected = list(bound_norm)
     elif rdir is not None and args.schema == "audit":
         state = load_run_state(rdir)
         _assert_not_terminal(state, "validate-review")
+        curr_rev = int(state.get("plan_revision") or 1)
+        au_entry = state.get("audit")
+        if isinstance(au_entry, dict):
+            au_rev = au_entry.get("plan_revision")
+            if str(au_entry.get("status") or "").lower() == "stale" or (
+                au_rev is not None and int(au_rev) != curr_rev
+            ):
+                raise CouncilError(
+                    f"Audit belongs to stale plan_revision {au_rev} (current: {curr_rev}); "
+                    "prepare a new audit for the current plan revision first."
+                )
+        plan_revision = curr_rev
 
     if args.schema == "research":
         review = validate_research_review_obj(
