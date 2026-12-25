@@ -56,16 +56,17 @@ python3 HELPER roles --host-agent <agent> --host-model <model> [--host-effort <c
   [--default-guest <seat>] [--default-guest-effort <inherit|level>] \
   [--researcher <seat>] [--researcher-effort <inherit|level>] \
   [--critic <seat>] [--critic-effort <inherit|level>] \
-  [--chair <seat>] [--chair-effort <inherit|level>]
+  [--chair <seat>] [--chair-effort <inherit|level>] \
+  [--used-families <csv>] [--challenged-family <family>]
 ```
 
-Pass `--host-effort` whenever your current session's reasoning effort is known (for example `low`, `medium`, `high`, or `xhigh`) so any role set to `inherit` receives the matching effort (clamped to that model's highest supported level). Any seat override also accepts inline `agent/model:effort` (for example `codex/gpt-6.3-astra:xhigh` or `codex/gpt-6.3-astra:inherit`).
+Pass `--host-effort` whenever your current session's reasoning effort is known (for example `low`, `medium`, `high`, or `xhigh`) so any role set to `inherit` clamps downward to the highest supported level at or below the host effort (if a guest only supports higher levels, `--effort` is omitted with a warning rather than silently raising the budget). Any seat override also accepts inline `agent/model:effort` (for example `codex/gpt-6.3-astra:xhigh` or nested IDs like `pi/openai/gpt-6.3-astra:high`).
 
 Read the JSON output:
 
 - `default_guest`, `researcher`, `critic`, `chair`, `challenge`, and `panel` each carry ready-to-use `worker_flags` (`--agent <id> --model <id> --effort <level>`).
-- If a saved seat matches today's host family (for example because you switched from Antigravity to Codex), `HELPER roles` automatically substitutes an outside-family seat and reports the swap in `warnings`.
-- If `same_family` is non-empty (only one vendor family is signed in on Orca), state clearly that the guest is a fresh session of the same family and shares blind spots.
+- `HELPER roles` solves `(researcher, critic)` jointly to maximize distinct families (`host`, `researcher`, `critic`), keeps each role's own effort policy without borrowing across roles, and swaps any saved guest that matches today's host family (reporting swaps in `warnings`).
+- Check `same_family`, `overlaps`, and `warnings`: in 1- or 2-family setups (or when an external `chair` shares a family with a panel seat), disclose every overlap plainly rather than implying independent cross-family review.
 - Never silently switch models or providers after a worker failure, timeout, or quota error. Report the exact error and let the user choose.
 
 ## The three modes
@@ -78,7 +79,7 @@ Read the JSON output:
 
 ## Ask: blind second opinion (step by step)
 
-1. **Resolve the guest automatically** with `HELPER roles --host-agent <agent> --host-model <model>` (passing `--default-guest <override>` only if the user explicitly named a model, agent, or family). State in one line who is running, its model, and its reasoning effort.
+1. **Resolve the guest automatically** with `HELPER roles --host-agent <agent> --host-model <model> [--host-effort <current_effort>]` (passing `--default-guest <override>` only if the user explicitly named a model, agent, or family). State in one line who is running, its model, and its reasoning effort.
 2. **Optional Git read-only guard.** If working in a local workspace, run:
 
    ```text
@@ -121,7 +122,7 @@ When the user asks to watch live:
 
 When the user challenges a specific claim or unresolved deadlock:
 
-1. Use `challenge` from `HELPER roles` (an unused model family when available; otherwise a fresh session from a family other than the challenged speaker, disclosed plainly).
+1. Resolve `challenge` with participant awareness: pass `--used-families <csv>` and `--challenged-family <family>` to `HELPER roles` so `council.py` picks a genuinely unused family first (or discloses a fresh non-speaker session if no unused family exists).
 2. Write a blind read-only brief with anonymous labels (`Position A`, `Position B`, or `Claim under check`) and the supporting evidence. Never include model names.
 3. Dispatch one read-only worker and report its assessment beside the evidence.
 
@@ -133,7 +134,7 @@ When the user challenges a specific claim or unresolved deadlock:
 
 ## Files in this skill
 
-- `scripts/council.py`: live Orca discovery, per-role config management, automatic outside-family seat and panel resolution, structured critique validation, and Git-optional read-only snapshots.
+- `scripts/council.py`: live Orca discovery, per-role config management, joint cross-family seat resolution (`roles`), structurally independent Research planning (`plan`), persistent run state (`run init/record/status`), seeded anonymization & fencing (`anonymize`), canonical schemas (`schema`), Debate and Research critique validation (`validate-review`), and Git-optional read-only snapshots (`snapshot`).
 - `modes/debate.md`: multi-round adversarial debate and formal critique.
 - `modes/research.md`: dynamic host-designed multi-model research council pipeline.
 - [../setup-orca-council/SKILL.md](../setup-orca-council/SKILL.md): interactive per-role model and reasoning effort setup.

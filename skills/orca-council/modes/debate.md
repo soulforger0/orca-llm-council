@@ -43,7 +43,7 @@ Use for "tear this proposal apart", "red-team this investment memo", or "review 
 
 - **Seat:** `critic` from `HELPER roles` (distinct family from host).
 - **Cap:** 5 rounds unless the user sets `rounds=N`.
-- **Round 1 brief contract:** ask `critic` to stay read-only and return one JSON object inside a `json` fenced block matching:
+- **Round 1 brief contract:** ask `critic` to stay read-only and return **exactly one** JSON object inside a `json` fenced block matching (`python3 HELPER schema debate-critique`):
 
   ```json
   {
@@ -69,7 +69,7 @@ Use for "tear this proposal apart", "red-team this investment memo", or "review 
   python3 HELPER validate-review --file <run_dir>/critique-r<N>-out.md --agent <agent> --model <model> --effort <effort> --out <run_dir>/critique-r<N>-validated.json
   ```
 
-  `APPROVED` with any unresolved `high` or `medium` finding is rejected automatically. Never treat worker errors, malformed output, or `BLOCKED` as approval.
+  `APPROVED` with any unresolved `high` or `medium` finding is rejected automatically, and outputs containing multiple fenced JSON blocks are rejected so quoted examples cannot shadow the verdict. Never treat worker errors, malformed output, or `BLOCKED` as approval.
 - **Arbitrate:** accept findings that hold, reject weak findings with evidence, revise the artifact/position, and send the next round until `APPROVED` or `MAX_ROUNDS`.
 
 ## Two critics (`with both`, when asked)
@@ -81,4 +81,4 @@ Use for "tear this proposal apart", "red-team this investment memo", or "review 
 
 ## Blind tie-break at cap
 
-If a debate stalls at the round cap on an objective or technical point (never pure taste or risk appetite), offer one blind read-only call to `challenge` from `HELPER roles`. Present both positions anonymously as `Position A` and `Position B` with evidence, then report the tie-breaker beside both sides for the user's decision.
+If a debate stalls at the round cap on an objective or technical point (never pure taste or risk appetite), offer one blind read-only call to `challenge` resolved with actual participants via `HELPER roles --host-agent <agent> --host-model <model> --used-families <families> --challenged-family <speaker_family>`. Present both positions anonymously as `Position A` and `Position B` with evidence (fenced as untrusted data), then report the tie-breaker beside both sides for the user's decision.

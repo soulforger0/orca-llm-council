@@ -4,88 +4,143 @@ Dynamic, host-designed multi-model research and decision council. Read [../SKILL
 
 Use **Research** for complex, open-ended, or high-stakes questions where one model answering in one pass is too shallow or biased: investing and macro analysis, business strategy, market and vendor comparisons, policy or risk assessments, and major technical architecture decisions.
 
-Unlike a fixed template, **the host dynamically breaks down the question, designs only the stages this task earns, and automatically assigns available cross-family seats and roles.**
+**Core rule:** Every memo must be reviewed by a model family that did not author it whenever 2+ families are available, and every run persists its state and memos under `~/.agents/orca-council/runs/<run-id>/` so recovery, retries, and Stage 3 lookups survive context compaction or provider interruptions.
 
-## Stage 0: Frame and auto-generate the workflow
+## Stage 0: Classify, plan, and initialize the run
 
-1. **Resolve available cross-family seats** from live Orca models and saved per-role preferences:
+1. **Classify the question on five axes:**
+   - **Question type:** factual aggregation, evaluative decision, forecast, design trade-off, or diagnostic.
+   - **Stakes:** low, medium, or high.
+   - **Evidence breadth:** single domain vs several distinct domains.
+   - **Values dependence:** whether risk appetite, time horizon, or personal goals shift the answer.
+   - **Freshness:** whether live data (prices, rates, releases) is required.
+
+   Pick the lowest topology and workflow depth that fit (or honor explicit user overrides `style=tracks|panel|hybrid|thesis|hypotheses`, `depth=quick|standard|deep`, `critique=on|off`):
+
+   | Question profile | Topology | Depth preset | Stage 2 critique |
+   |---|---|---|---|
+   | Single domain, low stakes, narrow check | **Downgrade to Ask** (unless Research explicitly requested) | `quick` | off |
+   | Distinct evidence domains, medium stakes | `tracks` (disjoint scopes + 2-3 shared decision questions) | `standard` | on |
+   | Framing or strategic judgment dominates | blind `panel` (same brief to all seats) | `standard` | on |
+   | Binary choice or user already leaning | `thesis` (paired thesis / antithesis with concession triggers) | `standard` / `deep` | on |
+   | Root cause, diagnosis, or forecast | `hypotheses` (3-5 competing hypotheses scored across evidence) | `deep` | on |
+   | High stakes + multiple evidence domains | `hybrid` (disjoint tracks + shared decision questions + red-team) | `deep` | on |
+
+2. **Compute a structurally independent plan with `council.py plan`:**
 
    ```text
-   python3 HELPER roles --host-agent <agent> --host-model <model> [--host-effort <current_effort>]
+   python3 HELPER plan --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
+     --topology <tracks|panel|hybrid|thesis|hypotheses> --depth <quick|standard|deep> \
+     [--slots <1-4>] [--critique <auto|on|off>] [--reserved-critic] --out /tmp/council-plan.json
    ```
 
-   Inspect `researcher`, `critic`, `chair`, `challenge`, and `panel` (every seat already carries exact `worker_flags` and `family`).
+   `HELPER plan` solves `(researcher, critic)` jointly, enforces per-memo reviewer independence (`review_plan`: `memo_slot -> author_family -> reviewer_seat`), scales `quorum` to available families, and surfaces any `overlaps` or `warnings`:
+   - **1 family:** host-only or disclosed same-family fresh sessions (no independent-review credit).
+   - **2 families (`H, B`):** both `H` and `B` author blindly and cross-review *only* each other's memo (zero self-review), disclosing chair overlap (`host` or `B`).
+   - **3 families (`H, B, C`):** `H` chairs (non-author when `chair=host`); `B` and `C` author blindly and cross-review only the other family (or pass `--reserved-critic` to hold `C` as a whole-report outsider). If 3 slots are requested, `H` takes `slot-3`, reviewers rotate with zero self-review, and chair overlap is disclosed.
+   - **4+ families (`H, B, C, D...`):** `H` chairs, `B` and `C` investigate, `D` reviews all memos independently.
 
-2. **Check whether missing user constraints change the answer.**
-   - If critical personal context is missing (for example, on `"should we buy gold?"`: time horizon, inflation hedge vs return goal, currency or portfolio share), ask **one compact batch** of at most 2 to 3 high-impact questions with sensible defaults so the user can reply "use defaults" or adjust in seconds.
-   - If the question is already self-contained (or the user asked to run autonomously with defaults), state your assumptions in 2 lines and proceed without blocking.
+3. **Single merged pre-flight checkpoint (only when needed):**
+   - If values dependence is high with missing constraints, routing is ambiguous, or the plan is `deep` with 3+ workers, ask **one compact batch** combining at most 2-3 constraint questions (with sensible defaults) alongside the Workflow Plan table so the user can reply "use defaults" or adjust in seconds.
+   - Otherwise state your assumptions in 2 lines, print the concise **Workflow Plan** table (`stage`, `slot/track`, `role -> agent / model / effort / family`, `reviewer`, and any disclosed `overlaps`), and proceed immediately.
 
-3. **Decompose the question and pick the fan-out shape.** Choose whichever decomposition fits the problem best (or honor user override `style=panel|tracks|hybrid`):
-   - **Specialized research tracks (`tracks`):** best when the question spans distinct evidence domains that benefit from focused deep dives (for example, macro/real yields vs central-bank/geopolitical demand vs bear case/opportunity cost). Split into 2 to 4 disjoint, non-overlapping tracks so workers do not duplicate the same shallow overview.
-   - **Parallel blind panel (`panel`):** best when judgment, framing, or competing strategic recommendations matter more than broad evidence coverage. Every panelist receives the exact same blind brief and researches the full question independently without anchoring.
-   - **Hybrid (`hybrid`):** disjoint evidence tracks in Stage 1, followed by a full-picture adversarial red-team across all memos in Stage 2.
+4. **Initialize persistent run state (`council.py run init`):**
 
-4. **Auto-generate the stages needed.** Include only the stages that earn their tokens for this question:
-   - **Stage 1: Parallel Investigation (always runs).** Fan out workers across distinct model families in one shell command using Orca's parallel-start pattern (`ORCA skills get orchestration --reference parallel-start`).
-   - **Stage 2: Anonymous Cross-Critique / Red-Team (auto-on for contentious, high-stakes, prediction, or investment questions; skip for straightforward factual aggregation, or override with `critique=on|off`).** Anonymize Stage 1 outputs as `Memo A`, `Memo B`, `Memo C` (strip all model and agent names) and dispatch `critic` (or cross-critique across distinct families) to attack stale figures, hidden assumptions, missing counter-evidence, and logical leaps.
-   - **Stage 3: Targeted Follow-up (conditional, max 1 round).** Spawn only if Stage 2 uncovers a load-bearing factual contradiction or missing data point that one focused lookup can settle.
-   - **Stage 4: Verified Chair Synthesis (always runs).** `chair` (`host` by default, or the configured `chair` seat) verifies load-bearing numbers and dates, refuses to wash out real disagreements, and produces the final **Decision Brief**.
+   ```text
+   python3 HELPER run init --topic "<short-slug>" --question "<user question>" --plan-file /tmp/council-plan.json
+   ```
 
-5. **Auto-assign roles and print the generated plan.** Match each track or stage to the strongest available seat while maximizing model-family diversity:
-   - Assign lead evidence tracks across `panel` seats (starting with `researcher` and distinct-family panel seats, plus `host` doing its own track or parallel take if desired).
-   - Assign Stage 2 red-teaming to `critic` from a family that did not author the primary memo it critiques (when 2+ outside families exist).
-   - Assign Stage 4 synthesis to `chair`.
-   - Print a concise 5 to 8 line **Workflow Plan** table showing the generated tracks, stages, and `(role -> agent / model / effort / family)` before dispatching Stage 1.
+   This creates `<run_dir>` under `~/.agents/orca-council/runs/<YYYYMMDD-HHMM>-<slug>-<4hex>/` with atomic `state.json`, `stage1/receipts/`, and `stage2/`. Capture an optional Git snapshot (`HELPER snapshot --repo <cwd> --base HEAD --out <run_dir>/pre-snapshot.json`) when inside a Git repo.
 
-## Executing the generated stages
+## Stage 1: File-first parallel blind fan-out
 
-### Stage 1: Parallel blind fan-out
+- Write one self-contained brief per worker (`<run_dir>/stage1/brief-<slot>.md`) containing:
+  1. **Question and constraints** close to the user's own words.
+  2. **Your scope and what is NOT your scope** (for `tracks`/`hybrid`), plus **2-3 shared decision questions** every track answers from its lens so memos stay joinable.
+  3. **File-first transport contract:** write the complete memo (about 800-1500 words, numbered claims `C1, C2, ...` with dates and sources, labeled fact / estimate / assumption / judgment, explicit gaps including lack of web access, and falsifiers; for `deep` runs optionally end with the fenced JSON ledger from `HELPER schema memo-ledger`) to the exact absolute path `<run_dir>/stage1/<slot>.md` **before** calling `orca orchestration send --type worker_done --report-path <run_dir>/stage1/<slot>.md` (passing `--task-id`, `--dispatch-id`, and `--outcome succeeded`).
+  4. **Read-only project boundary:** explicitly state *"Writing your memo inside `<run_dir>` is allowed and expected. Do NOT create, edit, or delete any project files, and do not commit, push, or spawn workers."*
+- Launch all Stage 1 workers in parallel in one shell command per `ORCA skills get orchestration --reference parallel-start`, saving receipts to `<run_dir>/stage1/receipts/` (never `mktemp`).
+- Immediately persist each `task_id`, `dispatch_id`, `receipt_path`, and `orca_run_id` into `state.json`:
 
-- Capture an optional pre-round snapshot (`HELPER snapshot`) if working inside a Git repo.
-- Write one self-contained brief file per worker under `~/.agents/orca-council/runs/<run-id>/` (`track-1.md`, `track-2.md`, ...). Every brief specifies:
-  - the overall question and user constraints;
-  - that worker's specific track or full-panel scope (and what other tracks cover, so tracks stay disjoint without sharing conclusions);
-  - requirement to cite concrete dates, figures, and sources, and label verified facts vs estimates vs assumptions;
-  - requirement to name **what evidence would falsify its conclusion**;
-  - read-only advisory boundary ("Do not create, edit, or delete project files").
-- Start up to 4 independent workers in parallel in one shell command per `ORCA skills get orchestration --reference parallel-start`, using each seat's `worker_flags` (add `--keep-open` when `/orca-council live` is active).
-- If the host owns a track or parallel take, finish it before reading the workers' replies. End your turn so Orca wakes you as workers finish.
+  ```text
+  python3 HELPER run record --run-dir <run_dir> --stage stage1_running --orca-run-id <run_id> \
+    --slot <slot_id> --task-id <task_id> --dispatch-id <dispatch_id> --status dispatched --receipt-path <receipt>
+  ```
 
-### Stage 2: Anonymous cross-critique (when included)
+- If the host owns a slot in `plan.slots`, write `<run_dir>/stage1/<host_slot>.md` completely blind before reading any worker reply. End your turn so Orca wakes you as workers report back.
 
-- Save each Stage 1 output cleanly and strip all model, agent, and provider names, labeling them `Memo A`, `Memo B`, `Memo C`.
-- Write `<run_dir>/critique-brief.md` giving `critic` all anonymized memos and asking for structured JSON findings (`verdict`, `summary`, `findings` with `id`, `severity`, `target`, `evidence`, `suggestion`, `coverage`, `limitations`) targeting:
-  - factual errors, outdated dates, or cherry-picked baselines;
-  - unstated assumptions or regime shifts;
-  - missing risks, opportunity costs, or counter-evidence;
-  - the single strongest insight from each memo worth preserving.
-- Launch `critic` read-only and validate its output with `HELPER validate-review`.
-- For very high-stakes questions (or when the user asks for `full-peer-review`), you may also send each panelist the *other* anonymized memos in parallel via `orca orchestration send` for a 1-round peer critique.
+## Quorum, timeouts, and recovery
 
-### Stage 3: Targeted follow-up (conditional, cap 1 round)
+- Check on-disk artifacts and quorum anytime (including after compaction or a partial failure) with:
 
-Run only when Stage 2 identifies a specific, checkable contradiction or missing fact that materially shifts the conclusion (for example, conflicting numbers for current 10-year TIPS real yields or central bank gold tonnage). Check it directly via search/tools yourself, or send one narrow verification question to the relevant worker via `orca orchestration send`. Never open an unbounded loop.
+  ```text
+  python3 HELPER run status --run-dir <run_dir>
+  ```
 
-### Stage 4: Chair synthesis and Decision Brief
+- **File-first recovery:** If a worker hits a quota limit, times out, or drops its `worker_done` notification, inspect `<run_dir>/stage1/<slot>.md`, `ORCA orchestration worker-show --dispatch <id>`, and `ORCA orchestration worker-read --dispatch <id> --source transcript` *before* taking action. Silence never proves exit. A valid on-disk memo can inform synthesis (noting unconfirmed completion).
+- **Retrying a confirmed failure:** After confirming failure, allow at most 1 retry on the **same seat** using the persisted `task_id` from `state.json`:
 
-If `chair` is `host`, synthesize directly; if `chair` is a dedicated configured model, dispatch one final read-only synthesis worker with all anonymized Stage 1 memos, Stage 2 critique findings, and verified facts, then verify its citations yourself before presenting.
+  ```text
+  ORCA orchestration worker-start --environment local --task <failed_task_id> --retry-of <dispatch_id> --json
+  ```
 
-Deliver one structured **Decision Brief**:
+  Never silently switch models or providers after a quota or runtime error; report the exact error and let the user choose.
+- **Quorum check:** If `quorum_met` is false (`< min_memos` or `< min_families`), stop, report the exact failure per slot, and ask the user whether to retry, switch seat, or continue degraded. If `quorum_met` is true with a missing non-essential slot, proceed and name the missing coverage in the Decision Brief.
 
-1. **Recommendation / Verdict:** direct, conditional answer tied to the user's constraints (never vague hedging).
-2. **Workflow run:** one-line ledger of tracks, stages executed, and `(agent / model / effort)` per seat.
-3. **Where the council agrees:** high-confidence points supported across multiple model families.
-4. **Where the council disagrees:** each genuine analytical fault line with the strongest case for each side (never averaged into mush).
-5. **Evidence audit:** concise table of load-bearing claims and numbers, marked `Verified`, `Disputed`, or `Unverified` with dates/sources.
+## Stage 2: Structurally independent anonymous critique (when enabled)
+
+1. **Shuffle, strip attribution, and fence as untrusted data:**
+
+   ```text
+   python3 HELPER anonymize --run-dir <run_dir>
+   ```
+
+   This writes `<run_dir>/stage2/anonymized-memos.md` (with `<<<BEGIN UNTRUSTED MEMO A ...>>>` fences and a seeded shuffle) and records the host-only `label_map` and `shuffle_seed` in `state.json`. Structural family separation from `review_plan` is the primary defense against self-preference; anonymization is secondary hygiene and never guarantees style anonymity.
+2. **Dispatch each reviewer only the memos it is eligible to review** per `plan.review_plan`:
+   - In `reserved_critic` mode: dispatch a fresh blind critic worker with all anonymized memos.
+   - In `peer_rotation` mode: send each reviewer *only* the anonymized memo(s) authored by other families (fresh worker for blind critique, or `orca orchestration send --to dispatch:<id>` continuation when appropriate; if a continuation returns `started_fresh` or `consumer_fenced`, resend with the memo inline).
+   - Never include model or agent names in the critique brief. Include the untrusted-data warning and the exact JSON schema from `python3 HELPER schema research-critique`. Instruct the reviewer to write its full critique to `<run_dir>/stage2/critique-<id>.md` before `worker_done --report-path`.
+3. **Validate deterministically with the Research schema** (no `APPROVED/REVISE/BLOCKED` gate; rejects multi-JSON-block outputs):
+
+   ```text
+   python3 HELPER validate-review --schema research --expected-memos A,B \
+     --file <run_dir>/stage2/critique-<id>.md --agent <agent> --model <model> --effort <effort> \
+     --out <run_dir>/stage2/critique-<id>-validated.json
+   ```
+
+## Stage 3: Targeted verification (conditional, cap 1 round)
+
+Run only when Stage 2 flags a **load-bearing** claim as `Disputed` (or missing a decisive fact) AND that claim is checkable. Verify directly via search/files/commands yourself, or send one narrow verification question via `orca orchestration send --to dispatch:<id>`. Never open an unbounded loop.
+
+Apply strict non-vote-counting Evidence Audit tiers:
+- **`Verified`:** host checked the primary source/file/command in this run with an explicit date.
+- **`Corroborated`:** two or more independently host-checked primary sources agree (repeated model citations of one source never count as corroboration).
+- **`Disputed`:** conflicting primary sources or an unresolved `high` finding stands.
+- **`Unverified`:** could not be checked (including when host or workers lack web access).
+
+## Stage 4: Chair synthesis and Decision Brief
+
+If `chair` is `host`, synthesize directly; if `chair` is a dedicated configured model, dispatch one final read-only synthesis worker (writing to `<run_dir>/chair-brief.md` before `worker_done --report-path`) with the fenced anonymized memos, validated Stage 2 findings, and Stage 3 host-verified facts, then verify every citation yourself before presenting.
+
+Enforce the **anti-majority judicial rule:** an unrefuted, evidence-backed minority finding overrides repeated unsupported consensus. Compare the Git snapshot (`HELPER snapshot --compare`) if in a Git repo, de-anonymize the workflow ledger, and deliver one structured **Decision Brief**:
+
+1. **Recommendation / Verdict:** direct, conditional answer tied to user constraints (never averaged into mush).
+2. **Workflow ledger & disclosures:** stages executed, `(agent / model / effort / family)` per seat, and any disclosed overlaps (`host_chair_author_overlap`, `chair_author_overlap`, `single_family_review`) or partial failures.
+3. **Where the council agrees:** high-confidence points supported by evidence across families.
+4. **Where the council disagrees (Cruxes & Conditional Rules):** each real fault line, strongest case per side, and what evidence or preference flips the choice (preserve surviving minority dissents).
+5. **Evidence audit:** concise table of load-bearing claims marked `Verified`, `Corroborated`, `Disputed`, or `Unverified` with dates and sources.
 6. **Key risks and falsification triggers:** concrete observable conditions that would flip the recommendation.
-7. **Suggested next steps:** bounded, practical actions (and any remaining user-only decision).
+7. **Suggested next steps:** bounded actions and any remaining user-only decisions.
 
-## Worked example: `"should we buy gold under current economic climate"`
+## Worked example: `"should we buy gold under current economic climate"` (3 families)
 
-1. **Frame (Stage 0):** Host asks one quick batch (or applies stated defaults: 3 to 5 year horizon, USD investor, portfolio hedge vs pure return). Host chooses **Hybrid** (`tracks` + anonymous red-team) and generates 3 stages:
-   - **Stage 1 (Parallel tracks, blind):**
-     - Track 1 (`researcher`, e.g. `codex / gpt-6.3-astra / xhigh`, `openai`): Macro regime, real yields (10Y TIPS), Fed policy trajectory, inflation expectations, and USD trend.
-     - Track 2 (`host`, e.g. `antigravity / gemini-4-neon`, `google`): Central bank reserve buying, geopolitical risk premia, ETF flows, and physical supply/demand.
-     - Track 3 (`critic`, e.g. `antigravity / claude-opus-5-5 / high`, `anthropic`): Bear case, historical valuation multiples, drawdown risk, and opportunity cost vs T-bills, TIPS, and equities.
-   - **Stage 2 (Anonymous red-team):** Strip model names (`Memo A`, `Memo B`, `Memo C`). `critic` (or cross-family peer review) challenges each memo for stale dates, base-rate neglect, and hidden macro assumptions.
-   - **Stage 3 (Chair synthesis):** Verify load-bearing yields, gold price/date, and central bank figures; deliver the Decision Brief with conditional allocation guidance and concrete falsification triggers (for example, what happens if real yields rise above X% or central bank purchases slow).
+1. **Stage 0 (Classify & plan):** Host merges 3 quick constraint defaults (3-5 year horizon, USD investor, hedge vs return goal) with the Workflow Plan from `council.py plan --topology hybrid --depth deep`:
+   - `chair`: `host` (`antigravity / gemini-4-neon`, `google`, non-author).
+   - `slot-1` (`researcher`, `codex / gpt-6.3-astra / high`, `openai`): Macro regime, 10Y TIPS real yields, Fed path, USD, plus shared decision questions.
+   - `slot-2` (`investigator`, `antigravity / claude-opus-5-5 / high`, `anthropic`): Central bank demand, geopolitical risk premia, bear case, drawdown/opportunity cost vs TIPS/T-bills/equities, plus shared decision questions.
+   - `review_mode`: `peer_rotation` (`slot-1` reviewed by `anthropic`; `slot-2` reviewed by `openai` -- zero self-review).
+   Host runs `council.py run init` to create `<run_dir>/state.json`.
+2. **Stage 1 (Parallel blind fan-out):** Both workers write complete memos to `<run_dir>/stage1/slot-1.md` and `slot-2.md` before `worker_done --report-path`. Host records `task_id` and `dispatch_id` per slot in `state.json`.
+3. **Stage 2 (Structurally independent anonymous critique):** Host runs `council.py anonymize --run-dir <run_dir>`, sends each reviewer only the other family's fenced anonymized memo, and validates each critique with `council.py validate-review --schema research`.
+4. **Stage 3 (Targeted verification, max 1 round):** Host directly checks any disputed load-bearing 10Y TIPS yield or central bank tonnage figure.
+5. **Stage 4 (Chair synthesis):** Non-author host Chair delivers the Decision Brief with crux-based conditional allocation rules, verified Evidence Audit, and falsification triggers.

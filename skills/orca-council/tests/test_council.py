@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -176,15 +177,20 @@ class TestCouncil(unittest.TestCase):
         self.assertEqual(roles_gem["same_family"], [])
         self.assertEqual(roles_gem["warnings"], [])
 
-        # When host switches to Codex (openai), default_guest and researcher auto-switch OUTSIDE openai!
+        # When host switches to Codex (openai), researcher and critic stay distinct AND each role keeps its own effort!
         roles_codex = council.resolve_roles(
             self.catalog, cfg, host_agent="codex", host_model="gpt-6.3-astra"
         )
         self.assertNotEqual(roles_codex["default_guest"]["family"], "openai")
         self.assertNotEqual(roles_codex["researcher"]["family"], "openai")
         self.assertNotEqual(roles_codex["critic"]["family"], "openai")
+        self.assertNotEqual(roles_codex["researcher"]["family"], roles_codex["critic"]["family"])
+        self.assertEqual(roles_codex["default_guest"]["effort"], "low")
+        self.assertEqual(roles_codex["researcher"]["effort"], "xhigh")
+        self.assertEqual(roles_codex["critic"]["effort"], "high")
         self.assertEqual(sorted(p["family"] for p in roles_codex["panel"]), ["anthropic", "google"])
         self.assertEqual(roles_codex["same_family"], [])
+        self.assertEqual(roles_codex["overlaps"], [])
         self.assertTrue(len(roles_codex["warnings"]) >= 1)
 
     def test_inherit_effort_default_and_clamping(self) -> None:
@@ -329,6 +335,359 @@ class TestCouncil(unittest.TestCase):
             self.assertNotEqual(snap1["fingerprint"], snap2["fingerprint"])
             self.assertEqual([x["path"] for x in snap2["tracked"]], ["a.txt"])
             self.assertEqual([x["path"] for x in snap2["untracked"]], ["new.txt"])
+
+    def test_exhaustive_192_three_family_matrix_zero_researcher_critic_collisions(self) -> None:
+        hosts = [
+            ("antigravity", "gemini-4-neon"),
+            ("codex", "gpt-6.3-astra"),
+            ("antigravity", "claude-opus-5-5"),
+        ]
+        reps = [
+            None,
+            council.choose_best_model_for_family(self.catalog, "openai", "researcher"),
+            council.choose_best_model_for_family(self.catalog, "anthropic", "researcher"),
+            council.choose_best_model_for_family(self.catalog, "google", "researcher"),
+        ]
+        checked = 0
+        for h_agent, h_model in hosts:
+            h_fam = council.infer_family(h_model, h_agent)
+            for dg in reps:
+                for res in reps:
+                    for crit in reps:
+                        checked += 1
+                        roles_dict = {}
+                        if dg:
+                            roles_dict["default_guest"] = dict(dg)
+                        if res:
+                            roles_dict["researcher"] = dict(res)
+                        if crit:
+                            roles_dict["critic"] = dict(crit)
+                        cfg = {"version": 3, "same_family_ok": False, "roles": roles_dict}
+                        resolved = council.resolve_roles(
+                            self.catalog, cfg, host_agent=h_agent, host_model=h_model
+                        )
+                        self.assertNotEqual(resolved["researcher"]["family"], h_fam)
+                        self.assertNotEqual(resolved["critic"]["family"], h_fam)
+                        self.assertNotEqual(
+                            resolved["researcher"]["family"],
+                            resolved["critic"]["family"],
+                            msg=f"Collision on host={h_fam}, cfg={roles_dict}",
+                        )
+        self.assertEqual(checked, 192)
+
+    def test_two_family_discloses_overlap_and_plans_cross_review(self) -> None:
+        two_fam_models = {
+            "ok": True,
+            "result": [
+                SAMPLE_MODELS["result"][1],  # codex (openai)
+                {
+                    "agent": "antigravity",
+                    "models": [SAMPLE_MODELS["result"][2]["models"][0]],  # gemini only (google)
+                },
+            ],
+        }
+        cat2 = council.normalize_catalog(SAMPLE_INSTALLED, two_fam_models)
+        roles = council.resolve_roles(
+            cat2, {"version": 3, "same_family_ok": False, "roles": {}}, host_agent="codex", host_model="gpt-6.3-astra"
+        )
+        self.assertIn("researcher_critic_same_family", roles["overlaps"])
+        self.assertTrue(any("share family" in w for w in roles["warnings"]))
+
+        # In 2-family deep Research, both host and outside family author blindly and cross-review ONLY each other
+        plan = council.build_research_plan(
+            cat2,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="codex",
+            host_model="gpt-6.3-astra",
+            topology="hybrid",
+            depth="deep",
+        )
+        self.assertEqual(plan["review_mode"], "peer_rotation")
+        self.assertEqual(len(plan["slots"]), 2)
+        self.assertEqual({s["author_family"] for s in plan["slots"]}, {"openai", "google"})
+        for r in plan["review_plan"]:
+            self.assertTrue(r["independent"])
+            self.assertNotEqual(r["author_family"], r["reviewer_family"])
+        self.assertIn("host_chair_author_overlap", plan["overlaps"])
+
+    def test_three_and_four_family_research_plans_and_chair_overlap_disclosure(self) -> None:
+        # 3-family default (chair=host): non-author host chair, B and C peer-rotate with zero self-review
+        plan3 = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            topology="hybrid",
+            depth="deep",
+        )
+        self.assertEqual(plan3["chair"]["mode"], "host")
+        self.assertEqual(len(plan3["slots"]), 2)
+        self.assertNotIn("google", {s["author_family"] for s in plan3["slots"]})
+        self.assertEqual(plan3["review_mode"], "peer_rotation")
+        for r in plan3["review_plan"]:
+            self.assertTrue(r["independent"])
+            self.assertNotEqual(r["author_family"], r["reviewer_family"])
+
+        # 3-family with external chair=codex/gpt-6.3-astra discloses chair_author_overlap cleanly
+        cfg_ext_chair = {
+            "version": 3,
+            "same_family_ok": False,
+            "roles": {"chair": {"agent": "codex", "model": "gpt-6.3-astra", "effort": "inherit", "family": "openai"}},
+        }
+        plan3_ext = council.build_research_plan(
+            self.catalog,
+            cfg_ext_chair,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            topology="hybrid",
+            depth="deep",
+        )
+        self.assertEqual(plan3_ext["chair"]["model"], "gpt-6.3-astra")
+        self.assertIn("chair_author_overlap", plan3_ext["overlaps"])
+
+        # 4-family catalog reserves 4th family as dedicated whole-report critic
+        four_installed = {
+            "ok": True,
+            "result": {
+                "agents": SAMPLE_INSTALLED["result"]["agents"]
+                + [{"id": "dsh", "name": "DeepSeek", "default": False}]
+            },
+        }
+        four_models = {
+            "ok": True,
+            "result": SAMPLE_MODELS["result"]
+            + [
+                {
+                    "agent": "dsh",
+                    "models": [
+                        {"id": "deepseek-r2", "label": "DeepSeek R2", "isDefault": True, "efforts": [{"value": "high"}]}
+                    ],
+                }
+            ],
+        }
+        cat4 = council.normalize_catalog(four_installed, four_models)
+        plan4 = council.build_research_plan(
+            cat4,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="deep",
+        )
+        self.assertEqual(plan4["review_mode"], "reserved_critic")
+        author_fams = {s["author_family"] for s in plan4["slots"]}
+        for r in plan4["review_plan"]:
+            self.assertTrue(r["independent"])
+            self.assertNotIn(r["reviewer_family"], author_fams)
+
+    def test_override_parsing_host_errors_claude_fallback_and_nested_ids(self) -> None:
+        # 'host' is rejected cleanly for non-chair roles (no KeyError)
+        for bad_kw in ({"default_guest": "host"}, {"researcher": "host"}, {"critic": "host"}):
+            with self.assertRaises(council.CouncilError):
+                council.resolve_roles(
+                    self.catalog,
+                    {"version": 3, "roles": {}},
+                    host_agent="antigravity",
+                    host_model="gemini-4-neon",
+                    **bad_kw,
+                )
+
+        # Signed-out agent 'claude' resolves to anthropic via Antigravity with a warning
+        roles_claude = council.resolve_roles(
+            self.catalog,
+            {"version": 3, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            critic="claude",
+        )
+        self.assertEqual(roles_claude["critic"]["agent"], "antigravity")
+        self.assertEqual(roles_claude["critic"]["family"], "anthropic")
+        self.assertTrue(any("unavailable" in w for w in roles_claude["warnings"]))
+
+        # Nested provider/model IDs parse without breaking on '/'
+        nested_installed = {"ok": True, "result": {"agents": [{"id": "pi", "name": "Pi", "default": False}]}}
+        nested_models = {
+            "ok": True,
+            "result": [
+                {
+                    "agent": "pi",
+                    "models": [
+                        {
+                            "id": "openai/gpt-6.3-astra",
+                            "label": "OpenAI Astra",
+                            "isDefault": True,
+                            "efforts": [{"value": "low"}, {"value": "high"}],
+                        }
+                    ],
+                }
+            ],
+        }
+        cat_nested = council.normalize_catalog(nested_installed, nested_models)
+        seat = council.parse_seat_override("pi/openai/gpt-6.3-astra:high", cat_nested, "researcher")
+        self.assertEqual(seat["agent"], "pi")
+        self.assertEqual(seat["model"], "openai/gpt-6.3-astra")
+        self.assertEqual(seat["effort"], "high")
+        self.assertEqual(seat["family"], "openai")
+
+    def test_participant_aware_challenge_and_external_chair_same_family(self) -> None:
+        # Formal debate used host=google and critic=anthropic -> challenge picks unused openai!
+        roles = council.resolve_roles(
+            self.catalog,
+            {"version": 3, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            used_families=["anthropic"],
+            challenged_family="anthropic",
+        )
+        self.assertEqual(roles["challenge"]["family"], "openai")
+        self.assertNotIn("challenge_used_family", roles["overlaps"])
+
+        # External chair matching host family is surfaced in same_family + overlaps + warnings
+        roles_chair = council.resolve_roles(
+            self.catalog,
+            {"version": 3, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            chair="antigravity/gemini-4-neon",
+        )
+        self.assertIn("chair", roles_chair["same_family"])
+        self.assertIn("chair_host_same_family", roles_chair["overlaps"])
+
+    def test_family_normalization_downward_effort_clamp_and_strict_config(self) -> None:
+        self.assertEqual(council.infer_family("qwen2.5-72b", "opencode"), "qwen")
+        self.assertEqual(council.infer_family("qwen3-32b", "opencode"), "qwen")
+        self.assertEqual(council.infer_family("llama3.3-70b", "opencode"), "llama")
+        self.assertEqual(council.infer_family("mystery-model-x", "antigravity"), "unknown")
+
+        # Installed agent absent from models response is NOT available
+        missing_cat = council.normalize_catalog(
+            {"ok": True, "result": {"agents": [{"id": "ghost", "name": "Ghost", "default": False}]}},
+            {"ok": True, "result": []},
+        )
+        self.assertFalse(missing_cat["agents"][0]["available"])
+
+        # Downward-only clamping: low is NEVER raised up to medium
+        self.assertIsNone(council.pick_effort(["medium", "high"], "low"))
+        self.assertEqual(council.pick_effort(["low", "medium", "high"], "xhigh"), "high")
+
+        # Strict config rejects malformed JSON, string bools, and future versions
+        with tempfile.TemporaryDirectory() as tmp:
+            old_env = os.environ.get("ORCA_COUNCIL_HOME")
+            os.environ["ORCA_COUNCIL_HOME"] = tmp
+            try:
+                cfg_file = Path(tmp) / "orca-council.json"
+                cfg_file.write_text("{bad json", encoding="utf-8")
+                with self.assertRaises(council.CouncilError):
+                    council.load_config(strict=True)
+
+                cfg_file.write_text(json.dumps({"version": 3, "same_family_ok": "false", "roles": {}}), encoding="utf-8")
+                with self.assertRaises(council.CouncilError):
+                    council.load_config(strict=True)
+
+                cfg_file.write_text(json.dumps({"version": 99, "same_family_ok": False, "roles": {}}), encoding="utf-8")
+                with self.assertRaises(council.CouncilError):
+                    council.load_config(strict=True)
+            finally:
+                if old_env is None:
+                    os.environ.pop("ORCA_COUNCIL_HOME", None)
+                else:
+                    os.environ["ORCA_COUNCIL_HOME"] = old_env
+
+    def test_run_state_recovery_anonymize_and_research_critique_validation(self) -> None:
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            depth="deep",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="gold-decision",
+                question="Should we buy gold?",
+                plan=plan,
+                orca_run_id="run_test123",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            self.assertTrue((rdir / "state.json").is_file())
+
+            # Record task_id and dispatch_id, write memos on disk (simulating file-first recovery)
+            council.record_run_update(
+                rdir,
+                stage="stage1_running",
+                slot_id="slot-1",
+                task_id="task_111",
+                dispatch_id="ctx_111",
+                status="dispatched",
+            )
+            council.record_run_update(
+                rdir,
+                slot_id="slot-2",
+                task_id="task_222",
+                dispatch_id="ctx_222",
+                status="completed",
+            )
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(
+                "Claim C1 from codex gpt-6.3-astra: real yields matter.\n", encoding="utf-8"
+            )
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(
+                "Claim C1 from antigravity claude-opus-5-5: central bank demand matters.\n", encoding="utf-8"
+            )
+
+            status = council.inspect_run_status(rdir)
+            self.assertEqual(status["ready_memos"], 2)
+            self.assertTrue(status["quorum_met"])
+            self.assertEqual(status["slots"][0]["task_id"], "task_111")
+
+            anon = council.anonymize_memos(run_dir=rdir, seed=42)
+            self.assertEqual(anon["memos"], ["A", "B"])
+            rendered = Path(anon["output_path"]).read_text(encoding="utf-8")
+            self.assertIn("<<<BEGIN UNTRUSTED MEMO A", rendered)
+            self.assertNotIn("gpt-6.3-astra", rendered)
+            self.assertNotIn("claude-opus-5-5", rendered)
+            self.assertTrue(Path(anon["label_map_path"]).is_file())
+
+        # Multi-fence JSON extraction MUST fail (prevents quoted examples shadowing real payload)
+        multi = '```json\n{"verdict":"APPROVED"}\n```\n```json\n{"verdict":"REVISE"}\n```'
+        with self.assertRaises(council.CouncilError):
+            council.extract_json_payload(multi)
+
+        # Research critique schema accepts valid payload without APPROVED gate and checks expected memos
+        res_crit = {
+            "summary": "Memo A omits real-yield sensitivity; Memo B overstates tonnage.",
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "high",
+                    "memo": "A",
+                    "target_claim": "A-C1",
+                    "type": "missing_counterevidence",
+                    "evidence": "Omitted 2022 positive real-yield drawdown.",
+                    "suggestion": "Compare returns across positive vs negative 10Y TIPS regimes.",
+                }
+            ],
+            "strongest_insights": {
+                "A": "Clear framing of real-yield regime shifts.",
+                "B": "Strong central-bank demand breakdown.",
+            },
+            "cruxes": [
+                {
+                    "question": "Do real yields or sovereign buying dominate over 3-5 years?",
+                    "positions": {"A": "Real yields", "B": "Sovereign demand"},
+                    "would_resolve": "2026 central-bank net tonnage vs 10Y TIPS > 2.5%.",
+                }
+            ],
+            "coverage": ["Memo A", "Memo B"],
+            "limitations": ["No live ETF flow feed checked."],
+        }
+        validated = council.validate_research_review_obj(res_crit, expected_memos=["A", "B"])
+        self.assertEqual(len(validated["findings"]), 1)
+
+        with self.assertRaises(council.CouncilError):
+            council.validate_research_review_obj(res_crit, expected_memos=["A", "B", "C"])
 
 
 if __name__ == "__main__":

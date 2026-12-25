@@ -64,7 +64,7 @@ Ask the user (using `ask_question`, `AskUserQuestion`, `AskQuestion`, or numbere
 For each role being configured, collect **two independent choices**:
 
 1. **Model:** offer only live validated `agent / model` entries from step 1 (plus `host (current Orca session)` for `chair`), putting the recommended cross-family choice first.
-2. **Reasoning budget (effort) for that role:** put `inherit (Recommended): match the current session's reasoning effort (clamped to this model's highest supported level)` first, followed by every exact level in the chosen model's `efforts` list (`low`, `medium`, `high`, `xhigh`, `max`, etc.). Skip this step only when `chair` is set to `host`, or when the chosen model has an empty `efforts` list.
+2. **Reasoning budget (effort) for that role:** put `inherit (Recommended): match the current session's reasoning effort (clamped downward to this model's highest supported level at or below the host effort; omitted with a warning if only higher levels exist)` first, followed by every exact level in the chosen model's `efforts` list (`low`, `medium`, `high`, `xhigh`, `max`, etc.). Skip this step only when `chair` is set to `host`, or when the chosen model has an empty `efforts` list.
 
 Batch model questions cleanly, then batch the matching per-role effort questions so every effort option shown is guaranteed valid for the exact model chosen for that role.
 
@@ -90,4 +90,4 @@ If `same_family_ok` changed, save `--same-family-ok on|off`. Never pass `--no-va
 
 ### 5. Confirm saved state
 
-Run `python3 HELPER config show` and display the saved path (`~/.agents/orca-council.json`) alongside the verified 4-role table showing each role's agent, model, reasoning effort, and family. Remind the user they can run `/orca-council` right away or re-run `/setup-orca-council` anytime to adjust any role's model or effort.
+Run both `python3 HELPER config show` and `python3 HELPER roles --host-agent <current_agent> --host-model <current_model> [--host-effort <current_effort>]` and display the saved path (`~/.agents/orca-council.json`) alongside the verified 4-role table showing both saved and effective seats (agent, model, reasoning effort, family) plus any active `overlaps` or `warnings`. Remind the user they can run `/orca-council` right away or re-run `/setup-orca-council` anytime to adjust any role's model or effort.
