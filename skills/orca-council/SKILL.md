@@ -75,7 +75,7 @@ Read the JSON output:
 |---|---|---|---|
 | **Ask** | Quick blind second opinion on a question, claim, draft, or bug | Host + 1 auto-selected outside-family guest answer blindly in parallel; host verifies claims and compares. | Below |
 | **Debate** | Stress-testing a thesis, plan, strategy memo, or design | Multi-round back-and-forth continuing the same Orca worker via `orca orchestration send`, capped at 3 to 5 rounds. | [modes/debate.md](modes/debate.md) |
-| **Research** | Complex open-ended questions, investment or strategy decisions, deep multi-angle investigation | Host dynamically decomposes the question into N distinct angles/areas (`slots=1..8`, reusing models round-robin when `N > families`), fans out blind parallel investigators, and synthesizes a structured Decision Brief directly (opt-in `critique=on` available when desired). | [modes/research.md](modes/research.md) |
+| **Research** | Complex open-ended questions, investment or strategy decisions, deep multi-angle investigation | Host isolates an Orca Run, decomposes N distinct angles (`slots=1..8`, optional per-lens effort, round-robin model reuse), generates deterministic Stage 1 briefs (`stage1 prepare`), validates memo artifacts on disk, and writes a durable operator-first Decision Brief + `decisions.tsv` trail (proportional Trail+Brief Audit or opt-in `critique=on`). | [modes/research.md](modes/research.md) |
 
 ## Ask: blind second opinion (step by step)
 
@@ -136,7 +136,7 @@ When the user challenges a specific claim or unresolved deadlock:
 
 ## Files in this skill
 
-- `scripts/council.py`: live Orca discovery, per-role config management, joint cross-family seat resolution (`roles`), feasible Research planning with optional lens validation (`plan`), persistent run state (`run init/record/status/replan/ingest-receipts`), per-reviewer Stage 2 packet isolation (`stage2 prepare`), seeded anonymization & fencing (`anonymize`), tailored canonical schemas (`schema`), strict Debate and Research critique validation (`validate-review`), and Git-optional read-only snapshots (`snapshot`).
+- `scripts/council.py`: live Orca discovery, per-role config management, joint cross-family seat resolution (`roles`), dynamic Research planning with rigor scaling and per-lens effort (`plan`), persistent run state & append-only decision trail (`run init/record/status/log/replan/ingest-receipts`), deterministic Stage 1 brief generation (`stage1 prepare`), memo-contract artifact validation (`validate-memo`), lightweight outside-family Trail+Brief audit (`audit prepare`), per-reviewer Stage 2 packet isolation (`stage2 prepare`), seeded anonymization & fencing (`anonymize`), tailored canonical schemas (`schema`), strict Debate / Research / Audit JSON validation (`validate-review`), and Git-optional read-only snapshots (`snapshot`).
 - `modes/debate.md`: multi-round adversarial debate and formal critique.
 - `modes/research.md`: dynamic host-designed multi-model research council pipeline.
 - [../setup-orca-council/SKILL.md](../setup-orca-council/SKILL.md): interactive per-role model and reasoning effort setup with cross-host plan previews.

@@ -5,21 +5,22 @@ Dynamic, host-designed multi-model research and decision council. Read [../SKILL
 Use **Research** for complex, open-ended, or multi-faceted questions where breaking the problem into parallel angles produces far stronger coverage than one pass: investing and macro analysis, business strategy, market and vendor comparisons, policy or risk assessments, and major technical architecture decisions.
 
 **Core rules:**
-1. **Assign evidence angles first, then map models.** Stage 0 dynamically picks the number of slots (`1` to `8`, typically `2` to `5`) based on how many genuinely distinct areas, subtopics, or viewpoints the question requires. Static config roles (`default_guest`, `researcher`, `critic`, `chair`) supply eligible seats and effort budgets -- never topic personas.
-2. **Aim for model diversity first, allow clean reuse when needed.** `council.py plan` distributes slots round-robin across available vendor families first so every active family participates before any repeats. When the task needs more slots than available families (for example 4 angles across 2 families), reusing the same model on distinct angles is expected and valid.
-3. **Fast, direct pipeline by default.** Default Research runs **Stage 0 (Decompose & Plan) -> Stage 1 (Parallel Blind Fan-Out) -> Stage 2 (Direct Chair Synthesis & Decision Brief)**. Cross-family critique (`critique=on`) is **off by default** and there is no separate verification stage, keeping token usage and latency lean.
-4. **Zero-input default & persistent state.** Never pause to ask the user to approve the plan; state concise assumptions and launch Stage 1 immediately. Persist state and attempt-scoped memos under `~/.agents/orca-council/runs/<run-id>/` so recovery survives compaction or worker failures.
+1. **Assign evidence angles first, then map models.** Stage 0 dynamically picks the number of slots (`1` to `8`, typically `2` to `5`) based on how many genuinely distinct areas, subtopics, or viewpoints the question requires. Static config roles (`default_guest`, `researcher`, `critic`, `chair`) supply eligible seats and effort budgets -- never topic personas. Lenses may override reasoning `effort` per angle (clamped downward to model limits) to match effort to difficulty.
+2. **Aim for model diversity first, allow clean reuse when needed.** `council.py` distributes slots round-robin across available vendor families first so every active family participates before any repeats. When the task needs more slots than available families (for example 4 angles across 2 families), reusing the same model on distinct angles is expected and valid.
+3. **Proportional rigor: gates and artifacts, not "try harder".** Default Research stays fast (**Stage 0 -> Stage 1 Parallel Blind Fan-Out -> Stage 2 Direct Chair Synthesis**, `critique=off`). Higher stakes, live-freshness requirements, or contradictions scale cleanly via structural memo validation, targeted single-claim spot-checks, or a lightweight outside-family **Trail + Brief Audit** (`audit prepare`), reserving full N-memo critique (`critique=on`) for explicit opt-in.
+4. **Zero-input default, durable artifacts, and Orca lifecycle safety.** Never pause for plan approval before launching Stage 1; state concise defaults and run. Persist every artifact inside `~/.agents/orca-council/runs/<run-id>/` (`state.json`, `plan.json`, `decisions.tsv`, `stage1/`, `decision-brief.md` -- never `/tmp`), isolate every council run in its own Orca Run (`run-create` + `--run`), and never act on silence or `unverifiable` liveness without checking `worker-show`.
 
-## Stage 0: Classify, decompose dynamic slots, plan, and initialize
+## Stage 0: Frame, isolate Orca Run, decompose dynamic slots, and initialize
 
-1. **Classify the question on five axes:**
+1. **Classify the question on five axes and write a falsifiable Decision Predicate:**
    - **Question type:** factual aggregation, evaluative decision, forecast, design trade-off, or diagnostic.
-   - **Stakes:** low, medium, or high.
+   - **Stakes (`low|medium|high`):** one-way doors and high blast radius earn higher rigor gates (dated citations, falsifiers, optional Trail+Brief Audit).
    - **Evidence breadth:** how many distinct areas, subtopics, or viewpoints actually matter.
    - **Values dependence:** whether risk appetite, time horizon, or personal goals shift the answer.
-   - **Freshness:** whether live data (prices, rates, releases) is required.
+   - **Freshness (`static|recent|live`):** whether live data (prices, rates, releases) is required; if `live` evidence is inaccessible, do not fake a `GROUNDED` verdict.
+   - **Decision Predicate:** one line naming what exact question must be settled, what evidence flips it, and what renders the verdict `INCONCLUSIVE`.
 
-   Pick the topology, depth, and dynamic slot count that fit the task (or honor explicit user overrides `style=tracks|panel|hybrid|thesis|hypotheses`, `depth=quick|standard|deep`, `slots=N`, `critique=on|off`):
+   Pick the topology, depth, and dynamic slot count that fit the task (honoring explicit user overrides `style=tracks|panel|hybrid|thesis|hypotheses`, `depth=quick|standard|deep`, `slots=N`, `critique=on|off`, `audit=on|off`):
 
    | Question profile | Topology | Typical dynamic slots | Word ceiling / memo |
    |---|---|---|---|
@@ -32,74 +33,91 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
 
 2. **Choose dynamic slot count (`N`) with the Deletion Test:**
    - Break the task into genuinely distinct angles, areas, or viewpoints.
-   - Apply the **Deletion Test** to every planned slot: *"What decision-changing insight or area would disappear if we dropped this slot?"* Keep every slot that covers a distinct area; merge redundant ones (or use `panel` when you want identical blind replication).
-   - Do **not** cap `N` to the number of signed-in model families. If a question genuinely spans 4 areas and you have 2 families, use `--slots 4`: `council.py plan` assigns families round-robin (`A, B, A, B`) so diversity is maximized while every angle gets a dedicated, clean-context investigator.
+   - Apply the **Deletion Test** to every planned slot: *"What decision-changing insight or area would disappear if we dropped this slot?"* Keep every slot that covers a distinct area; merge redundant ones (or use `panel` for identical blind replication).
+   - Do **not** cap `N` to the number of signed-in model families. If a question spans 4 areas and you have 2 families, use `--slots 4`: `council.py` assigns families round-robin (`A, B, A, B`).
    - Match the brief contract to the topology:
-     - `tracks` / `hybrid`: disjoint `(angle/area, source class, method, exclusions)` per slot + 2-3 shared decision questions (`Q1..Q3`) every slot answers so memos stay joinable.
+     - `tracks` / `hybrid`: disjoint `(angle/area, sources, method, exclusions)` per slot + 2-3 shared decision questions (`Q1..Q3`) so memos stay joinable.
      - `panel`: identical neutral question, constraints, and shared questions.
      - `thesis`: opposing propositions with symmetric evidence standards and explicit concession triggers.
      - `hypotheses`: shared list of 3-5 competing hypotheses (including "other") tested against distinct evidence streams.
-   - Optionally save the Stage 0 decomposition as JSON (`constraints`, `shared_questions`, `lenses`) and pass `--brief-file <path>` to `council.py plan` (which automatically sets slot count to `len(lenses)` when `--slots` is omitted and saves lenses into `state.json`).
+   - Save the Stage 0 brief spec as JSON (`stakes`, `freshness`, `decision_predicate`, `constraints`, `assumptions`, `shared_questions`, and `lenses` with optional per-lens `effort`) to pass via `--brief-file` (automatically setting slot count to `len(lenses)` when `--slots` is omitted).
 
-3. **Compute the plan with `council.py plan`:**
+3. **Create a dedicated Orca Run and initialize persistent state in one step (no `/tmp`):**
+
+   First isolate this council invocation in its own Orca Run so parallel starts never race on auto-created Runs or collide with earlier sessions:
 
    ```text
-   python3 HELPER plan --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
-     --topology <tracks|panel|hybrid|thesis|hypotheses> --depth <quick|standard|deep> \
-     --slots <1-8> [--critique off|on] [--brief-file <stage0-brief.json>] --out /tmp/council-plan.json
+   ORCA orchestration run-create --environment local --objective "Council Research: <short topic>" --json
    ```
 
-   `HELPER plan` distributes the `N` slots round-robin across available families (outside-host families first, then at most 1 host-authored slot, with any extra slots on the host family dispatched as fresh parallel workers with full `worker_flags`), scales a guaranteed-feasible `quorum` (`feasible: true`, tolerating 1 dropped track when `N >= 3`), and defaults `critique_enabled` to `false`.
+   Record the returned `runId` as `<orca_run_id>` and run inline plan + init directly into `<run_dir>` (`~/.agents/orca-council/runs/<YYYYMMDD-HHMM>-<slug>-<4hex>/`):
+
+   ```text
+   python3 HELPER run init --topic "<short-slug>" --question "<user question>" \
+     --orca-run-id <orca_run_id> --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
+     --topology <tracks|panel|hybrid|thesis|hypotheses> --depth <quick|standard|deep> \
+     [--stakes <low|medium|high>] [--freshness <static|recent|live>] \
+     [--slots <1-8>] [--critique off|on] [--brief-file <stage0-brief.json>]
+   ```
+
+   This atomically writes `state.json`, `plan.json`, `stage0-brief.json`, and the initial row of append-only `decisions.tsv`, scaling `quorum`, word budgets, and `stuck_after_sec` (`quick` 180s, `standard` 360s, `deep` 720s) to the task. Capture an optional Git snapshot (`HELPER snapshot --repo <cwd> --base HEAD --out <run_dir>/pre-snapshot.json`) when inside a Git repo.
 
 4. **Proceed immediately without plan approval (zero-input default):**
-   - **Aim for zero user input during a council run.** Never pause to ask the user to approve the Research plan or answer clarifying questions before launching Stage 1.
-   - If constraints or preferences (such as horizon, risk tolerance, or currency) are unspecified, pick sensible defaults, state them in 1-2 lines alongside the concise **Workflow Plan** table (`slot/track`, `angle`, `agent / model / effort / family`), and **proceed immediately to Stage 1**. Express value-dependent forks as conditional rules in the final Decision Brief rather than interrupting mid-run.
-   - If user input is ever genuinely unavoidable (for example a quorum breach or provider quota failure), always present a structured **multiple-choice selection with a free-text option** (`ask_question` / `AskUserQuestion` / `AskQuestion`, which adds free-text `Other` automatically; or numbered options with `(Recommended)` first plus a final free-text option when no picker tool exists).
+   - Never pause to ask the user to approve the Research plan or answer clarifying questions before launching Stage 1.
+   - Pick sensible default assumptions for unspecified constraints (horizon, risk tolerance, currency), record them in `assumptions` / `decisions.tsv`, show the concise **Workflow Plan** table (`slot/track`, `angle`, `agent / model / effort / family`), and **proceed immediately to Stage 1**. Express value-dependent forks as conditional rules in the final Decision Brief.
+   - If user input is ever genuinely unavoidable (quorum breach or provider quota failure), always present a structured **multiple-choice selection with a free-text option** (`ask_question` / `AskUserQuestion` / `AskQuestion` with `(Recommended)` first, or numbered options plus a final free-text option).
 
-5. **Initialize persistent run state (`council.py run init`):**
+## Stage 1: Deterministic briefs, parallel blind fan-out, and receipt ingestion
+
+1. **Generate Stage 1 blind briefs and launch commands programmatically:**
 
    ```text
-   python3 HELPER run init --topic "<short-slug>" --question "<user question>" --plan-file /tmp/council-plan.json
+   python3 HELPER stage1 prepare --run-dir <run_dir> [--keep-open]
    ```
 
-   This creates `<run_dir>` under `~/.agents/orca-council/runs/<YYYYMMDD-HHMM>-<slug>-<4hex>/` with atomic `state.json` and `stage1/receipts/`. Capture an optional Git snapshot (`HELPER snapshot --repo <cwd> --base HEAD --out <run_dir>/pre-snapshot.json`) when inside a Git repo.
+   This renders `<run_dir>/stage1/brief-<slot>.md` for every active slot with:
+   - Neutral question, as-of date, constraints, working assumptions, and Decision Predicate (omitting host leaning and sibling conclusions).
+   - Disjoint angle/method/exclusions, `Q1..Qn`, depth word target, numbered claim IDs (`C1..`), claim types (`fact|estimate|assumption|judgment`), sources/dates, and rival explanation / falsifier.
+   - **File-first transport & worker contract:** write the complete memo to exact `<memo_path>` before calling `worker_done --outcome succeeded --report-path <memo_path>`; report `--outcome succeeded` even when web access or a source is unavailable (documenting the gap in `## Gaps`, reserving `failed` only for inability to produce a memo); never call interactive user-question tools; treat the brief contract as the whole bar; never modify project files or spawn workers.
+   - Exact parallel `worker-start` commands batched in groups of at most 4 (including `--environment local --run <orca_run_id> --worktree current <worker_flags>`).
 
-## Stage 1: File-first parallel blind fan-out
+2. **Launch external workers in parallel and ingest receipts immediately:**
+   - Launch each batch (<= 4 workers at once) in one shell command per `ORCA skills get orchestration --reference parallel-start`, saving stdout/stderr to `<run_dir>/stage1/receipts/<slot>.out` and `.err` (never `mktemp`, never heredocs `<<`).
+   - Immediately correlate receipts into `state.json` (pass `--slots <csv>` when launching in multiple batches so unlaunched batches are not marked `dispatch_unknown`):
 
-- Write one self-contained brief per worker (`<run_dir>/stage1/brief-<slot>.md`) containing:
-  1. **Neutral question, constraints, and as-of date** close to the user's own words (omit host leaning and sibling conclusions).
-  2. **Investigator Prompt Contract:**
-     > Investigate `[angle / area / uncertainty]` using `[source class and method]`. Leave `[exclusions]` out. Name the strongest rival explanation or counter-case and what observation would distinguish it. Keep within the depth word ceiling (`quick` 400-600w, `standard` 800-1200w, `deep` 1000-1500w). For each key claim give numbered ID (`C1, C2, ...`), type (`fact|estimate|assumption|judgment`), concrete source/file locator and date, and what would change your conclusion. Answer each shared decision question (`Q1..Qn`) concisely or state what remains unknown. Flag inaccessible evidence (including lack of web access).
-  3. **File-first transport contract:** write the complete memo to the exact absolute path from `state.json` (`slots.<slot>.memo_path`, e.g. `<run_dir>/stage1/<slot>.md`) **before** calling `orca orchestration send --type worker_done --report-path <memo_path>` (passing `--task-id`, `--dispatch-id`, and `--outcome succeeded`).
-  4. **Read-only project boundary:** explicitly state *"Writing your memo inside `<run_dir>` is allowed and expected. Do NOT create, edit, or delete any project files, and do not commit, push, or spawn workers."*
-- Launch Stage 1 workers in parallel in one shell command per `ORCA skills get orchestration --reference parallel-start` (batching up to 4 workers at once if `N > 4` external workers, launching the next batch as workers return), saving each worker's stdout/stderr to `<run_dir>/stage1/receipts/<slot>.out` and `<slot>.err` (never `mktemp`).
-- Immediately correlate receipts and persist `orca_run_id`, `task_id`, and `dispatch_id` atomically into `state.json`:
+     ```text
+     python3 HELPER run ingest-receipts --run-dir <run_dir> --stage stage1 [--slots slot-1,slot-2,slot-3,slot-4]
+     ```
 
-  ```text
-  python3 HELPER run ingest-receipts --run-dir <run_dir> --stage stage1
-  ```
+   - Check `all_ok` and `warnings`. Any `missing` / `cutoff` receipt marks the slot `dispatch_unknown`, and any error receipt records `start_failed`, `failed_stage`, `retry_request`, and `next`. Inspect `ORCA orchestration worker-list --environment local --run <orca_run_id>` before acting; never start a duplicate worker blindly.
+   - If a worker sends a mid-run `question` (`ask`), answer scope or formatting clarifications neutrally via `ORCA orchestration reply --id <message_id> --body '<clarification>'` without leaking host leaning or sibling conclusions.
+   - If the host owns a slot (`is_host: true`), write its memo to `slots.<host_slot>.memo_path` **completely blind** before reading any worker reply. End your turn so Orca wakes you as workers report back.
 
-  If any expected slot has `missing`, `cutoff_or_empty`, `cutoff_or_invalid_json`, or `error`, check `ORCA orchestration worker-list --environment local` before retrying; never start a duplicate worker blindly.
-- If the host owns a slot (`is_host: true`), write its memo to `slots.<host_slot>.memo_path` **completely blind** before reading any worker reply. End your turn so Orca wakes you as workers report back.
+## Side-effect monitoring, Orca safety, retries, replanning, and stand-down
 
-## Quorum, quota failures, retries, and mid-run replanning
-
-- Check on-disk artifacts and quorum anytime (including after compaction or partial failure) with:
+- **Verify artifacts on disk, never self-reports:** Run anytime (and after compaction or wakes):
 
   ```text
   python3 HELPER run status --run-dir <run_dir>
   ```
 
-  Only non-empty memos on eligible slots (`dispatched` / `completed`) count toward `quorum_met`; files on `failed`, `stopped`, `quota_blocked`, or `dropped` slots are surfaced separately under `unconfirmed_artifacts`.
-- **File-first inspection before acting:** If a worker escalates, times out, or drops `worker_done`, inspect `<memo_path>`, `ORCA orchestration worker-show --dispatch <id>`, and `ORCA orchestration worker-read --dispatch <id> --source transcript` first.
-- **Transient failure vs. provider quota limit (`usageLimitReached`):**
-  - **Transient runtime error (after confirmed exit):** allow at most 1 retry on the **same seat** using the persisted `task_id`:
+  `run status` grades every memo (`COMPLETE`, `PARTIAL`, `STUB`, `MISSING`), excludes `STUB` files (empty, < 3 words, or error-only text) and ineligible statuses (`failed`, `stopped`, `quota_blocked`, `dropped`, `start_failed`, `dispatch_unknown`) from `quorum_met`, surfaces `contract_gaps`, flags `overdue_slots` past `stuck_after_sec`, and prints `next_recommended_action`. Run `python3 HELPER validate-memo --run-dir <run_dir> [--strict]` for a full contract breakdown.
+- **Judge laggards by side effects (never poll):** Never run watch scripts or poll `orchestration check` (Orca wakes you). On any wake -- especially once `quorum_met` is true and a slot appears in `overdue_slots` -- check `<memo_path>`, `ORCA orchestration worker-list --environment local --run <orca_run_id>`, `worker-show --dispatch <id>`, and `worker-read --dispatch <id>`:
+  - Waiting on a `question` in your inbox is **not stuck** -- reply to it.
+  - A valid memo already written on disk without `worker_done` is recovered file-first.
+  - A `live` worker stalled past `stuck_after_sec` with no new progress gets at most one steer via `ORCA orchestration send --to dispatch:<id> --interrupt --subject 'Wrap up memo' --body '<concise wrap-up>'`.
+- **Strict Orca lifecycle safety (`settled` vs `ended` vs `destroyed`):**
+  - `stopReason: lost` or `liveness: unverifiable` **never proves exit** and **never authorizes** autonomous stop, abandon, retry, or duplicate start. Inspect `worker-show` and report the uncertainty if liveness remains `unverifiable`.
+  - If `worker-start` failed with `failedStage`, do not rerun blindly; check `ORCA skills get orchestration --reference recovery-and-cleanup` and reclaim any live failed-start terminal with `ORCA orchestration worker-release --dispatch <id>` (neither `worker-stop` nor `worker-abandon` closes failed-start terminals). For transient `runtime_unavailable` without `failedStage`, follow the CLI's `next` and reuse `--retry-request <id>` if printed.
+  - **Transient runtime error (after confirmed `exited`):** allow at most 1 retry on the **same seat**, passing placement and worker flags explicitly (placement is not inherited):
 
     ```text
-    ORCA orchestration worker-start --environment local --task <failed_task_id> --retry-of <dispatch_id> --json
+    ORCA orchestration worker-start --environment local --run <orca_run_id> \
+      --task <failed_task_id> --retry-of <dispatch_id> --worktree current <worker_flags> [--keep-open] --json
     ```
 
-  - **Provider quota limit (`usageLimitReached`):** do NOT retry the same quota-exhausted seat and NEVER silently switch providers or models. Record `--status quota_blocked`. If `quorum_met` is already true with the remaining tracks, you may proceed directly and note the skipped angle in the Decision Brief. Otherwise, report the exact error and reset time (`resetsAt`) and present a **multiple-choice selection (with a free-text `Other` option)** so the user can choose: reassign to another seat (or host), drop that track and synthesize now, or wait. Confirm `ORCA orchestration worker-stop --dispatch <id>` only after user choice.
+  - **Targeted contract repair via `send`:** If a finished worker produced a `PARTIAL` memo missing a required shared question (`Q2`) or falsifier, continue that exact worker once via `ORCA orchestration send --to dispatch:<id> --subject 'Complete missing Q2' --body-file <path> --json` rather than spawning cold (or accept the memo and disclose the gap).
+  - **Provider quota limit (`usageLimitReached`):** do NOT retry the same quota-exhausted seat and NEVER silently switch providers or models. Record `--status quota_blocked`. If `quorum_met` is already true with the remaining tracks, you may proceed and explicitly disclose the missing angle as a coverage gap in the Decision Brief and `decisions.tsv`. Otherwise, report the exact error and reset time (`resetsAt`) and present a **multiple-choice selection (with a free-text `Other` option)**: reassign to another seat (or host), drop that track and synthesize now, or wait. Confirm `ORCA orchestration worker-stop --dispatch <id>` only after user choice.
 - **Atomic mid-run replanning (`council.py run replan`):** After user approval to reassign or drop a slot, run:
 
   ```text
@@ -107,43 +125,74 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
     [--blind true|false] --reason "<user-approved reason>"
   ```
 
-  This allocates a fresh attempt-specific memo path (`stage1/<slot>-a<attempt>.md`) and recomputes `quorum` and `overlaps` atomically.
+  This allocates a fresh attempt-scoped memo path (`stage1/<slot>-a<attempt>.md`), recomputes `quorum` and `overlaps`, and appends a row to `decisions.tsv`.
+- **Mid-run stand-down (operator stop):** If the user asks to stop mid-run, issue `ORCA orchestration worker-stop --dispatch <id>` for every unsettled active dispatch in `<orca_run_id>`, report any `stop_unknown` honestly without claiming cancellation, record `--stage stopped` in `state.json`, and list any completed memos already on disk so partial findings are preserved.
 
-## Stage 2 (Default Final Stage): Chair synthesis and Decision Brief
+## Stage 2 (Default Final Stage): Synthesis, durable Decision Brief, and graduated audit
 
-Once Stage 1 meets quorum (and opt-in critique is off), proceed **directly to synthesis** -- no separate cross-family critique round and no separate verification loop.
+Once Stage 1 meets quorum (and opt-in `critique=on` is off), proceed **directly to synthesis**.
 
-If `chair` is `host`, synthesize directly; if `chair` is a dedicated configured model, dispatch one final read-only synthesis worker (writing to `<run_dir>/chair-brief.md` before `worker_done --report-path` and tracking via `HELPER run record --chair-task-id ... --chair-dispatch-id ... --chair-status ...`) with all Stage 1 memos.
+If `chair` is `host`, synthesize directly and **always write the full brief to `<run_dir>/decision-brief.md`**; if `chair` is a dedicated configured model, dispatch one final read-only synthesis worker (writing `<run_dir>/decision-brief.md` before `worker_done --report-path` and tracking via `HELPER run record --chair-task-id ... --chair-dispatch-id ... --chair-status ...`) with all accepted Stage 1 memos.
 
 Apply the **Chair Synthesis Rules**:
-- **Anti-majority rule:** never average opposing views or count votes; an evidence-backed point from one track overrides repeated unsupported claims.
-- **Cross-track join & contradiction check:** compare all `N` memos across the shared decision questions (`Q1..Qn`), call out direct contradictions or shared unverified assumptions, and collapse duplicate citations of one primary source.
-- **Light spot-check only when trivial:** if a single local file/line claim is obviously load-bearing and contradicts another track, spot-check it directly without opening a multi-round verification loop; otherwise mark claims clearly as grounded vs assumption/unverified.
+- **Anti-majority & graft discipline:** never average opposing views or count votes; an evidence-backed point from one track overrides repeated unsupported claims. Build one coherent base mental model and graft proven insights rather than stitching fragments mechanically. If all tracks converge suspiciously easily, suspect shared framing or a shared blind spot; if they wildly diverge on fundamentals, diagnose the framing gap instead of averaging.
+- **Cross-track join & honest coverage accounting:** compare all accepted memos across `Q1..Qn`, call out direct contradictions or shared unverified assumptions, collapse duplicate citations of one primary source, and prominently disclose any dropped, failed, `PARTIAL`, or web-blocked angle (never hide a dropped slot even when `quorum_met` is true).
+- **Three-valued Epistemic Verdict:** label every brief `GROUNDED`, `CONDITIONAL` (depends on user risk appetite/goals), or `INCONCLUSIVE` (load-bearing or required `live` evidence unavailable or unresolvable). Inconclusive is an honest output, never a failure to hide.
+- **Graduated verification (match rigor to stakes):**
+  - **Tier 0 (`quick` / low stakes):** direct synthesis, no extra round.
+  - **Tier 1 (`standard` / single load-bearing contradiction):** run a single targeted local/web spot-check or one blind `/orca-council challenge` on just the disputed crux (log the check with `HELPER run log`). For `deep`, `stakes=high`, explicit `audit=on`, or when `host_chair_author_overlap` is flagged on non-trivial stakes, optionally run the lightweight outside-family **Trail + Brief Audit** (below).
+  - **Tier 2 (explicit `critique=on`):** full cross-family Stage 2 critique (below).
 
-Compare the Git snapshot (`HELPER snapshot --compare`) if in a Git repo, mark `--stage completed` in `state.json`, and deliver one crisp **Decision Brief**:
+Log any key synthesis choices or spot-checks with:
 
-1. **Recommendation / Verdict:** direct, conditional answer tied to user constraints.
-2. **Workflow ledger:** tracks/angles covered, `(agent / model / effort / family)` per slot, family distribution (noting any reused models across angles), and any missing tracks or overlaps.
-3. **Key findings by angle & where tracks agree:** concise synthesis of what each distinct angle uncovered.
-4. **Key tensions, trade-offs & cruxes:** real disagreements across tracks, strongest case per side, and what evidence or user preference flips the choice.
-5. **Key risks, gaps & falsification triggers:** concrete observable conditions that would flip the recommendation plus major unverified assumptions or coverage gaps.
-6. **Suggested next steps:** bounded actions and any remaining user-only decisions.
+```text
+python3 HELPER run log --run-dir <run_dir> --phase synthesis \
+  --decision "<what you chose>" --why "<reason>" --evidence "<memo or check pointer>" --result "<outcome>"
+```
 
-## Optional Opt-In: Cross-family critique (`critique=on`)
+Compare the Git snapshot (`HELPER snapshot --compare`) if in a Git repo, record completion with `HELPER run record --run-dir <run_dir> --stage completed --epistemic-verdict <GROUNDED|CONDITIONAL|INCONCLUSIVE>`, and deliver an **operator-first Decision Brief** (persisted at `<run_dir>/decision-brief.md`):
+
+1. **Verdict & Epistemic Status (`GROUNDED | CONDITIONAL | INCONCLUSIVE`):** direct answer tied to the Decision Predicate and working assumptions, in plain words.
+2. **Key Findings by Angle & Where Tracks Agree:** concise synthesis of what each distinct angle uncovered.
+3. **Cruxes, Trade-offs & User-Owned Calls:** real disagreements with the strongest evidence per side. For every decision between options the user owns, state what each option gets them, what it costs/risks, the evidence behind your pick, and `unknown` for any needed fact that was not established. Use a small diagram only when structure (decision tree or causal map) beats prose.
+4. **Risks, Coverage Gaps & Falsification Triggers:** dropped/partial/no-web angles, major unverified assumptions, and concrete observable conditions that flip the verdict.
+5. **Attention (when Trail+Brief Audit ran):** auditor model on its own line (`audited by <agent/model>`) followed by each flagged item (or `No flags`).
+6. **Next Steps & Post-Brief Drill-Downs:** bounded actions; note that any single finished investigator can be continued via `ORCA orchestration send --to dispatch:<id>` for a targeted deep follow-up without re-running the full council.
+7. **Workflow Ledger & Artifacts (compact footer):** tracks/angles covered, `(agent / model / effort / family)`, family reuse/overlaps, `<run_dir>/decision-brief.md`, and `<run_dir>/decisions.tsv`.
+
+## Optional Lightweight Audit: Trail + Brief Audit (`audit=on` or high stakes)
+
+Cheaper than full Stage 2 peer critique: one outside-family model scans `<run_dir>/decision-brief.md` + `<run_dir>/decisions.tsv` (with Stage 1 memo paths for targeted spot-checks) to catch weak evidence, glossed contradictions, understated gaps, or host-chair self-favoring:
+
+1. Prepare the packet after writing `<run_dir>/decision-brief.md`:
+
+   ```text
+   python3 HELPER audit prepare --run-dir <run_dir> [--keep-open]
+   ```
+
+2. Launch the returned `command`, ingest its receipt (`HELPER run ingest-receipts --run-dir <run_dir> --stage audit`), wait for `worker_done`, and validate strictly:
+
+   ```text
+   python3 HELPER validate-review --schema audit --file <run_dir>/audit/audit-result.md --out <run_dir>/audit/audit-validated.json
+   ```
+
+3. Surface the validated `attention` items under **Attention** in the final brief (or `No flags` when `CLEAN`).
+
+## Optional Opt-In: Full Cross-Family Critique (`critique=on`)
 
 Run Stage 2 cross-family anonymous critique **only** when the user explicitly requests it (for example `/orca-council research critique=on ...` or `--reserved-critic`):
 
-1. Pass `--critique on` (and optionally `--reserved-critic`) to `council.py plan`.
+1. Pass `--critique on` (and optionally `--reserved-critic`) to `council.py run init` (or `council.py plan`).
 2. After Stage 1 quorum, run `python3 HELPER stage2 prepare --run-dir <run_dir>` to freeze `label_map`, build isolated per-reviewer packets strictly from `plan.review_plan`, and emit tailored `research-critique` JSON schemas.
-3. Dispatch fresh blind external reviewers (and write any `reviewer_is_host: true` critique), then validate each output with `python3 HELPER validate-review --schema research --run-dir <run_dir> --critique-id <id> --file <output_path> --out <run_dir>/stage2/<id>-validated.json`.
+3. Dispatch fresh blind external reviewers (and write any `reviewer_is_host: true` critique), ingest receipts (`--stage stage2`), and validate each output with `python3 HELPER validate-review --schema research --run-dir <run_dir> --critique-id <id> --file <output_path> --out <run_dir>/stage2/<id>-validated.json`.
 4. Feed the validated findings (`<critique_id>:<finding_id>`) directly into Chair synthesis.
 
 ## Worked example: `"should we buy gold under current economic climate"` (4 dynamic slots, 2 families)
 
-1. **Stage 0 (Decompose, plan & init -- zero-approval default):** Host breaks the question into 4 distinct angles via the Deletion Test, states 3 concise default assumptions (3-5 year horizon, USD investor, hedge vs return goal), runs `council.py plan --topology hybrid --depth standard --slots 4` (`critique_enabled: false`, 2 available families `openai` + `google`), and proceeds immediately:
+1. **Stage 0 (Frame, isolate Run, plan & init -- zero-approval default):** Host defines the Decision Predicate (*"Is a 3-10% gold allocation positive-EV on a 3-5y horizon given current real yields and USD regime?"*), states 3 concise default assumptions (3-5y horizon, USD investor, hedge vs return goal), creates an isolated Orca Run (`orca orchestration run-create`), and runs `council.py run init --topic gold-allocation --orca-run-id <id> --topology hybrid --depth standard --stakes high --freshness live --slots 4 --brief-file <stage0-brief.json>` (`critique_enabled: false`, 2 available families `openai` + `google`):
    - `slot-1` (`codex / gpt-6.3-astra / high`, `openai`): Real yields (10Y TIPS), Fed policy trajectory, inflation expectations, and USD regime.
    - `slot-2` (`antigravity / gemini-4-neon / high`, `google`, host blind): Central bank sovereign buying, structural demand, and geopolitical risk premia.
-   - `slot-3` (`codex / gpt-6.3-astra / high`, `openai`): Bear case, historical drawdowns in rising-real-yield regimes, and valuation/crowding risk.
-   - `slot-4` (`antigravity / gemini-4-neon / high`, `google`, fresh worker): Opportunity cost & portfolio sizing vs T-bills, TIPS, equities, and ETF/physical implementation costs.
-2. **Stage 1 (Parallel blind fan-out):** Host launches `slot-1`, `slot-3`, and `slot-4` in parallel, ingests receipts (`council.py run ingest-receipts --stage stage1`), and writes `slot-2` blind while workers run.
-3. **Stage 2 (Direct Chair synthesis):** Host joins all 4 angles directly into a structured Decision Brief with conditional allocation rules, key cruxes, risks, and falsification triggers -- zero extra critique or verification rounds.
+   - `slot-3` (`codex / gpt-6.3-astra / xhigh` via per-lens effort, `openai`): Bear case, historical drawdowns in rising-real-yield regimes, and valuation/crowding risk.
+   - `slot-4` (`antigravity / gemini-4-neon / medium` via per-lens effort, `google`, fresh worker): Opportunity cost & portfolio sizing vs T-bills, TIPS, equities, and ETF/physical implementation costs.
+2. **Stage 1 (Programmatic briefs & parallel blind fan-out):** Host runs `council.py stage1 prepare`, launches `slot-1`, `slot-3`, and `slot-4` in parallel under `--run <orca_run_id>`, ingests receipts (`council.py run ingest-receipts --stage stage1`), and writes `slot-2` blind while workers run.
+3. **Stage 2 (Contract check, durable synthesis & optional Trail+Brief Audit):** Host checks `council.py run status` (confirming all 4 memos grade `COMPLETE` with dated sources), writes `<run_dir>/decision-brief.md` with epistemic verdict `CONDITIONAL`, optionally runs 1 outside-family `audit prepare` pass (`stakes=high` + `host_chair_author_overlap`), marks `--stage completed`, and delivers the operator-first Decision Brief with `<run_dir>/decisions.tsv` linked in the footer.

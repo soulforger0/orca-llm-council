@@ -1219,6 +1219,334 @@ class TestCouncil(unittest.TestCase):
                 slots=9,
             )
 
+    def test_p0_ingest_receipts_errors_run_id_consistency_and_batch_filter(self) -> None:
+        cfg_2fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}}, None, disable_models=["antigravity/claude-*"]
+        )
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg_2fam,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            slots=4,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="p0-receipts",
+                question="Test receipt correlation",
+                plan=plan,
+                orca_run_id="run_expected",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            rec_dir = rdir / "stage1" / "receipts"
+
+            # Batch 1 launches slot-1 (ok, mismatched runId) and slot-3 (failedStage error with partial dispatchId)
+            # slot-4 belongs to Batch 2 (not launched yet) and must remain 'pending' when filtered
+            (rec_dir / "slot-1.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_other", "taskId": "t1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+            (rec_dir / "slot-3.out").write_text(
+                json.dumps({
+                    "ok": False,
+                    "failedStage": "agent_readiness",
+                    "retryRequest": "req_abc",
+                    "dispatchId": "d3_partial",
+                    "taskId": "t3",
+                    "next": "Run worker-release --dispatch d3_partial",
+                    "error": {"code": "agent_readiness", "message": "CLI timed out"},
+                }),
+                encoding="utf-8",
+            )
+            ing = council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1", "slot-3"])
+            self.assertFalse(ing["all_ok"])
+            # Pre-bound orca_run_id is NOT silently overwritten, and mismatch warning is emitted
+            self.assertEqual(ing["orca_run_id"], "run_expected")
+            self.assertTrue(any("differs from recorded" in w for w in ing["warnings"]))
+
+            st_after = council.load_run_state(rdir)
+            self.assertEqual(st_after["slots"]["slot-1"]["status"], "dispatched")
+            self.assertIsNotNone(st_after["slots"]["slot-1"]["dispatched_at"])
+            self.assertEqual(st_after["slots"]["slot-3"]["status"], "start_failed")
+            self.assertEqual(st_after["slots"]["slot-3"]["failed_stage"], "agent_readiness")
+            self.assertEqual(st_after["slots"]["slot-3"]["retry_request"], "req_abc")
+            self.assertEqual(st_after["slots"]["slot-3"]["dispatch_id"], "d3_partial")
+            # Unlaunched batch-2 slot-4 stayed pending!
+            self.assertEqual(st_after["slots"]["slot-4"]["status"], "pending")
+
+            # Missing receipt without slots_filter marks slot-4 dispatch_unknown (excluded from quorum)
+            ing_all = council.ingest_receipts(rdir, stage="stage1")
+            self.assertFalse(ing_all["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["slots"]["slot-4"]["status"], "dispatch_unknown")
+
+            # Idempotency: completed slot-1 stays completed if ingest_receipts runs again
+            council.record_run_update(rdir, slot_id="slot-1", status="completed")
+            council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1"])
+            self.assertEqual(council.load_run_state(rdir)["slots"]["slot-1"]["status"], "completed")
+
+    def test_p1_memo_contract_validation_overdue_and_decision_log(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        brief = {
+            "stakes": "high",
+            "freshness": "live",
+            "decision_predicate": "Does expected real return exceed T-bills over 3-5 years?",
+            "assumptions": ["USD investor", "3-5 year horizon"],
+            "shared_questions": ["Q1: Net expected return?", "Q2: Biggest downside catalyst?"],
+            "lenses": [
+                {"id": "macro", "question": "Analyze real yields and Fed policy", "effort": "xhigh"},
+                {"id": "bear", "question": "Analyze historical drawdowns", "effort": "medium"},
+            ],
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            topology="hybrid",
+            depth="quick",
+            brief_spec=brief,
+        )
+        # Rigor scaling + per-lens effort override verified
+        self.assertEqual(plan["stakes"], "high")
+        self.assertEqual(plan["freshness"], "live")
+        self.assertEqual(plan["rigor"]["stuck_after_sec"], 180)
+        self.assertTrue(plan["rigor"]["recommend_brief_audit"])
+        self.assertTrue(plan["rigor"]["require_live_citation_check"])
+        self.assertEqual(plan["slots"][0]["seat"]["effort"], "xhigh")
+        self.assertIn("xhigh", plan["slots"][0]["seat"]["worker_flags"])
+        self.assertEqual(plan["slots"][1]["seat"]["effort"], "medium")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="gold-rigor",
+                question="Should we buy gold now?",
+                plan=plan,
+                orca_run_id="run_gold",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            # Durable Stage 0 artifacts created without /tmp
+            self.assertTrue((rdir / "plan.json").is_file())
+            self.assertTrue((rdir / "stage0-brief.json").is_file())
+            self.assertTrue((rdir / "decisions.tsv").is_file())
+
+            # Formula injection sanitization & single-line enforcement in decisions.tsv
+            council.append_decision_log(
+                rdir,
+                phase="stage0",
+                decision="=SUM(A1:A2)\nline2",
+                why="+risk\tcheck",
+                evidence="@state.json",
+                result="-ok",
+            )
+            log_lines = (rdir / "decisions.tsv").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(log_lines[0], "ts\tphase\tdecision\twhy\tevidence\tresult")
+            last_cols = log_lines[-1].split("\t")
+            self.assertEqual(len(last_cols), 6)
+            self.assertEqual(last_cols[2], "'=SUM(A1:A2) line2")
+            self.assertEqual(last_cols[3], "'+risk check")
+            self.assertEqual(last_cols[4], "'@state.json")
+            self.assertEqual(last_cols[5], "'-ok")
+
+            # Overdue side-effect detection
+            t0 = datetime(2026, 12, 26, 0, 0, 0, tzinfo=timezone.utc)
+            council.record_run_update(
+                rdir,
+                slot_id="slot-1",
+                status="dispatched",
+                dispatched_at=t0.isoformat().replace("+00:00", "Z"),
+            )
+            council.record_run_update(
+                rdir,
+                slot_id="slot-2",
+                status="dispatched",
+                dispatched_at=t0.isoformat().replace("+00:00", "Z"),
+            )
+            st_late = council.inspect_run_status(rdir, now_utc=t0 + timedelta(seconds=240))
+            self.assertEqual(st_late["overdue_slots"], ["slot-1", "slot-2"])
+            self.assertEqual(st_late["next_recommended_action"], "inspect_overdue_slots_side_effects")
+
+            # Error-stub memo on a 'completed' slot is STILL excluded from quorum!
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text("usageLimitReached: 5h cap exceeded", encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="completed")
+            st_stub = council.inspect_run_status(rdir, now_utc=t0 + timedelta(seconds=30))
+            self.assertEqual(st_stub["ready_memos"], 0)
+            self.assertFalse(st_stub["quorum_met"])
+            self.assertEqual(st_stub["unconfirmed_artifacts"][0]["memo_grade"], "STUB")
+
+            # Complete memo on slot-1 and PARTIAL memo (missing Q2 and falsifier) on slot-2
+            complete_text = (
+                "## Macro Real-Yield Analysis\n\n"
+                "C1 (fact, as of 2026-12-26, https://fred.stlouisfed.org/series/DFII10): 10Y TIPS real yields sit near 1.9%, "
+                "creating a meaningful opportunity cost for non-yielding bullion over a 3-5 year horizon while central bank "
+                "reserve diversification offsets part of the traditional rate beta across major emerging market treasuries.\n\n"
+                "C2 (estimate, 2026-12-26): Under a moderate easing path where real yields fall 50-75 bps, gold delivers "
+                "positive real returns and portfolio drawdown cushioning during equity stagflation episodes.\n\n"
+                "Rival explanation & falsification trigger: If US fiscal deficits compress and real yields break sustainably "
+                "above 2.75% with broad disinflation, that would flip my conclusion to underweight.\n\n"
+                "Q1: Expected net real return is roughly 2-4% annualized, competitive only as a portfolio hedge.\n"
+                "Q2: Biggest downside catalyst is a sharp rise in 10Y real yields paired with USD strength.\n"
+            )
+            partial_text = (
+                "Gold drawdowns historically reached 30-45% in rising real-yield cycles such as 1980-1982 and 2013-2015, "
+                "with extended multi-year recovery windows whenever central banks stayed hawkish and real cash rates stayed positive. "
+                "Q1: Expected return lags T-bills during hawkish disinflation. No web access was available for live spot data.\n"
+            )
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(complete_text, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(partial_text, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-2", status="completed")
+
+            st_ok = council.inspect_run_status(rdir, now_utc=t0 + timedelta(seconds=60))
+            self.assertTrue(st_ok["quorum_met"])
+            self.assertFalse(st_ok["strict_quorum_met"])
+            self.assertEqual(st_ok["next_recommended_action"], "ready_for_synthesis")
+            by_slot = {s["slot_id"]: s for s in st_ok["slots"]}
+            self.assertEqual(by_slot["slot-1"]["memo_grade"], "COMPLETE")
+            self.assertEqual(by_slot["slot-2"]["memo_grade"], "PARTIAL")
+            self.assertTrue(by_slot["slot-2"]["access_gaps_noted"])
+            self.assertEqual(len(st_ok["contract_gaps"]), 1)
+            self.assertEqual(st_ok["contract_gaps"][0]["slot_id"], "slot-2")
+
+            # CLI validate-memo honors plan depth ('quick') and enforces --strict
+            parser = council.build_parser()
+            vm_res = council.cmd_validate_memo(parser.parse_args(["validate-memo", "--run-dir", str(rdir)]))
+            self.assertFalse(vm_res["all_complete"])
+            self.assertFalse(vm_res["any_stub_or_missing"])
+            with self.assertRaises(council.CouncilError):
+                council.cmd_validate_memo(parser.parse_args(["validate-memo", "--run-dir", str(rdir), "--strict"]))
+
+            # Epistemic verdict validation + completion logging
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(rdir, stage="completed", epistemic_verdict="MAYBE")
+            done = council.record_run_update(rdir, stage="completed", epistemic_verdict="CONDITIONAL")
+            self.assertEqual(done["epistemic_verdict"], "CONDITIONAL")
+            self.assertEqual(council.inspect_run_status(rdir)["next_recommended_action"], "completed")
+
+    def test_p1_p2_stage1_prepare_and_brief_audit_lifecycle(self) -> None:
+        brief = {
+            "stakes": "high",
+            "freshness": "recent",
+            "decision_predicate": "Pick Postgres or ClickHouse for 20M events/day analytics.",
+            "constraints": ["2-engineer team"],
+            "assumptions": ["18-month retention"],
+            "shared_questions": ["Q1: Ops burden?", "Q2: P99 query latency?"],
+            "lenses": [
+                {"id": f"angle-{i}", "question": f"Investigate dimension {i}", "sources": f"docs-{i}", "method": f"bench-{i}"}
+                for i in range(1, 6)
+            ],
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            topology="tracks",
+            depth="standard",
+            brief_spec=brief,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="analytics-store",
+                question="Postgres vs ClickHouse at 20M events/day?",
+                plan=plan,
+                orca_run_id="run_analytics",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+
+            # Stage 1 deterministic brief generation + batching (4 external workers -> 1 batch of 4; slot-3 is host)
+            prep1 = council.prepare_stage1_briefs(rdir, as_of="2026-12-26", keep_open=True, orca_cli="orca")
+            self.assertEqual(len(prep1["briefs"]), 5)
+            self.assertEqual(len(prep1["worker_batches"]), 1)
+            self.assertEqual(len(prep1["worker_batches"][0]), 4)
+            b1 = Path(prep1["briefs"][0]["brief_path"]).read_text(encoding="utf-8")
+            self.assertIn("2026-12-26", b1)
+            self.assertIn("Pick Postgres or ClickHouse", b1)
+            self.assertIn("Q1: Ops burden?", b1)
+            self.assertIn("--outcome succeeded", b1)
+            self.assertIn("do not call interactive user-question tools", b1.lower())
+            self.assertIn("--run run_analytics", prep1["briefs"][0]["command"])
+            self.assertIn("--keep-open", prep1["briefs"][0]["command"])
+
+            # Audit prepare requires existing non-empty decision-brief.md
+            with self.assertRaises(council.CouncilError):
+                council.prepare_brief_audit(rdir, catalog=self.catalog)
+
+            # Write durable Decision Brief and prepare outside-family Trail + Brief Audit
+            Path(state["decision_brief_path"]).write_text(
+                "# Decision Brief\n\nVerdict: CONDITIONAL -- stay on Postgres unless P99 exceeds 2s.\n",
+                encoding="utf-8",
+            )
+            au = council.prepare_brief_audit(
+                rdir,
+                catalog=self.catalog,
+                config={"version": 3, "same_family_ok": False, "roles": {}},
+                orca_cli="orca",
+            )
+            self.assertTrue(au["independent"])
+            self.assertNotEqual(au["auditor_seat"]["family"], "google")
+            pkt = Path(au["packet_path"]).read_text(encoding="utf-8")
+            self.assertIn("BEGIN UNTRUSTED BRIEF", pkt)
+            self.assertIn("BEGIN UNTRUSTED TRAIL", pkt)
+            self.assertIn("auditor_verdict", pkt)
+            self.assertIn("--run run_analytics", au["command"])
+
+            # Ingest audit receipt
+            (rdir / "audit" / "receipts" / "audit.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_analytics", "taskId": "ta1", "dispatchId": "da1"}}),
+                encoding="utf-8",
+            )
+            ing_au = council.ingest_receipts(rdir, stage="audit")
+            self.assertTrue(ing_au["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["stage"], "audit_running")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["dispatch_id"], "da1")
+
+            # Strict brief-audit JSON validation (schema=audit)
+            tpl = council.schema_template("brief-audit")
+            self.assertIn("auditor_verdict", tpl)
+            valid_clean = {
+                "auditor_verdict": "CLEAN",
+                "attention": [],
+                "checked": ["Decision Brief", "decisions.tsv"],
+                "limitations": [],
+            }
+            self.assertEqual(council.validate_brief_audit_obj(valid_clean)["auditor_verdict"], "CLEAN")
+
+            # CLEAN with a high attention flag is rejected
+            bad_clean = {
+                "auditor_verdict": "CLEAN",
+                "attention": [
+                    {
+                        "id": "A1",
+                        "severity": "high",
+                        "category": "glossed_contradiction",
+                        "target": "Cruxes",
+                        "evidence": "Slot-1 and Slot-2 disagree on P99 latency.",
+                        "suggestion": "Surface both benchmarks.",
+                    }
+                ],
+                "checked": ["Decision Brief"],
+                "limitations": [],
+            }
+            with self.assertRaises(council.CouncilError):
+                council.validate_brief_audit_obj(bad_clean)
+
+            # FLAGS with the same item passes through validate-review --schema audit
+            good_flags = dict(bad_clean, auditor_verdict="FLAGS")
+            au_out = Path(au["output_path"])
+            au_out.write_text("```json\n" + json.dumps(good_flags) + "\n```\n", encoding="utf-8")
+            parser = council.build_parser()
+            vr = council.cmd_validate_review(
+                parser.parse_args(["validate-review", "--schema", "audit", "--file", str(au_out)])
+            )
+            self.assertTrue(vr["valid"])
+            self.assertEqual(vr["review"]["auditor_verdict"], "FLAGS")
+
 
 if __name__ == "__main__":
     unittest.main()
