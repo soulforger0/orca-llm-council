@@ -75,7 +75,7 @@ Read the JSON output:
 |---|---|---|---|
 | **Ask** | Quick blind second opinion on a question, claim, draft, or bug | Host + 1 auto-selected outside-family guest answer blindly in parallel; host verifies claims and compares. | Below |
 | **Debate** | Stress-testing a thesis, plan, strategy memo, or design | Multi-round back-and-forth continuing the same Orca worker via `orca orchestration send`, capped at 3 to 5 rounds. | [modes/debate.md](modes/debate.md) |
-| **Research** | Complex open-ended questions, investment or strategy decisions, deep multi-angle investigation | Host dynamically breaks down the question, selects the stages needed, auto-assigns cross-family guests and roles, runs parallel research plus optional anonymous cross-critique, and delivers a verified decision brief. | [modes/research.md](modes/research.md) |
+| **Research** | Complex open-ended questions, investment or strategy decisions, deep multi-angle investigation | Host dynamically decomposes the question into N distinct angles/areas (`slots=1..8`, reusing models round-robin when `N > families`), fans out blind parallel investigators, and synthesizes a structured Decision Brief directly (opt-in `critique=on` available when desired). | [modes/research.md](modes/research.md) |
 
 ## Ask: blind second opinion (step by step)
 

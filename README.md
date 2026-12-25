@@ -77,7 +77,7 @@ python3 skills/orca-council/scripts/council.py config set --disable-model "antig
 | `/orca-council <question>` | Auto-pick the lowest mode that fits (**Ask**, **Debate**, or **Research**) and auto-select outside-family seats. No `<seat>` required. |
 | `/orca-council ask <question>` | Run a blind one-round second opinion on an auto-selected outside-family guest (optional `with <agent\|model\|family>` override). |
 | `/orca-council debate <topic>` | Multi-round adversarial debate or structured critique continuing the same Orca worker. |
-| `/orca-council research <question>` | Dynamic host-designed multi-model research pipeline with automatic decomposition, parallel fan-out, anonymous cross-critique, and verified synthesis. |
+| `/orca-council research <question>` | Dynamic task-driven multi-angle research pipeline (`N` parallel blind tracks distributed round-robin across models, direct Chair synthesis; opt-in `critique=on`). |
 | `/orca-council live ...` | Keep every council worker tab open in Orca (`--keep-open`). |
 | `/orca-council challenge <claim>` | Run one blind read-only tie-break or claim check on an unused family. |
 | `/orca-council route` | Return a concise routing brief without launching any worker. |
@@ -87,7 +87,7 @@ The three modes live in:
 
 1. **Ask** ([skills/orca-council/SKILL.md](skills/orca-council/SKILL.md)): automatic outside-family blind second opinion.
 2. **Debate** ([skills/orca-council/modes/debate.md](skills/orca-council/modes/debate.md)): multi-round open debate (cap 3) or structured critique (cap 5) reusing the same Orca worker via `orca orchestration send`.
-3. **Research** ([skills/orca-council/modes/research.md](skills/orca-council/modes/research.md)): dynamic task breakdown, automatic stage and seat selection, parallel cross-family investigation, optional anonymous red-team critique, and a verified Decision Brief.
+3. **Research** ([skills/orca-council/modes/research.md](skills/orca-council/modes/research.md)): dynamic task breakdown into `N` distinct angles (reusing models round-robin when `N > families`), parallel blind investigation, and direct Chair synthesis into a Decision Brief (with opt-in `critique=on` when adversarial cross-critique is wanted).
 
 ## How it works
 
@@ -95,24 +95,24 @@ Every council run coordinates three pieces: your host session, `council.py`, and
 
 ```mermaid
 flowchart LR
-  User["You in Orca chat"] --> Host["Host (classify, plan, verify)"]
-  Host --> Helper["council.py (roles, plan, run, anonymize, validate-review, snapshot)"]
-  Helper -->|"--agent --model --effort"| Orca["orca orchestration worker-start / send"]
-  Orca -->|"parallel-start (blind, file-first)"| W1["Slot 1 (e.g. OpenAI)"]
-  Orca -->|"parallel-start (blind, file-first)"| W2["Slot 2 (e.g. Anthropic)"]
-  W1 --> Critique["Stage 2: Independent Cross-Critique (fenced Memo A / B)"]
-  W2 --> Critique
-  Critique --> Verify["Stage 3: Targeted Grounding (cap 1)"]
-  Verify --> Synth["Stage 4: Chair Synthesis & Decision Brief"]
+  User["You in Orca chat"] --> Host["Host (decompose N angles, plan)"]
+  Host --> Helper["council.py (roles, plan, run, snapshot)"]
+  Helper -->|"--agent --model --effort"| Orca["orca orchestration worker-start"]
+  Orca -->|"parallel-start (blind, file-first)"| W1["Slot 1 (Angle A)"]
+  Orca -->|"parallel-start (blind, file-first)"| W2["Slot 2 (Angle B)"]
+  Orca -->|"round-robin across families"| W3["Slot N (Angle N)"]
+  W1 --> Synth["Chair Synthesis & Decision Brief (opt-in critique=on)"]
+  W2 --> Synth
+  W3 --> Synth
   Synth --> User
 ```
 
-1. **Resolve live cross-family seats and structural independence.** The host runs `council.py roles` (or `council.py plan` in Research). The script queries `orca agent installed --json` and `orca agent models --json`, loads `~/.agents/orca-council.json` strictly, solves `(researcher, critic)` jointly to maximize distinct families while keeping each role's own effort policy, validates optional Stage 0 lenses (`--brief-file`), computes a guaranteed-feasible per-memo `review_plan` preventing self-review, and returns exact `--agent`, `--model`, and `--effort` flags plus exact executed `overlaps` (`chair_author_overlap`, `chair_reviewer_overlap`) and `warnings`.
+1. **Resolve live cross-family seats and dynamic slots.** The host runs `council.py roles` (or `council.py plan --slots N` in Research). The script queries `orca agent installed --json` and `orca agent models --json`, loads `~/.agents/orca-council.json` strictly (honoring `disabled_models` and `disabled_families`), distributes `N` task-driven slots round-robin across available families (cleanly reusing models when `N > available_families`), validates optional Stage 0 lenses (`--brief-file`), and returns exact `--agent`, `--model`, and `--effort` flags plus a guaranteed-feasible quorum.
 2. **Persist run state and execute dynamically.**
    - In **Ask**, the host launches one auto-selected outside-family guest with a blind brief, finishes its own analysis while the guest runs, verifies checkable claims, and compares both positions.
    - In **Debate**, follow-up rounds go to the exact same worker through `orca orchestration send --to dispatch:<id>`, citing concrete evidence for every accepted or rejected point.
-   - In **Research**, the host decomposes the question into per-run evidence lenses (using the Deletion Test across `tracks`, `panel`, `thesis`, `hypotheses`, and `hybrid` topologies), runs `council.py run init` to persist `<run_dir>/state.json`, dispatches file-first Stage 1 workers (`--report-path`) and ingests receipts atomically (`council.py run ingest-receipts`), builds isolated per-reviewer Stage 2 packets (`council.py stage2 prepare`) with frozen labels and tailored schemas, validates critiques strictly (`council.py validate-review --schema research --run-dir ... --critique-id ...`), verifies disputed load-bearing claims, and synthesizes an anti-majority Decision Brief with a cross-memo contradiction audit.
-3. **Keep every turn advisory, recoverable, and verified.** When inside a Git repo, `council.py snapshot` records pre- and post-round fingerprints to verify zero project files changed; outside a Git repo it returns a clean no-op. Attempt-scoped memo paths, quorum filtering (excluding failed/quota-blocked stubs), `council.py run replan` for user-approved mid-run seat changes, and persisted `task_id` / `dispatch_id` records enable clean compaction recovery and safe degradation without silent provider switching.
+   - In **Research**, the host dynamically breaks the question into `N` distinct angles (using the Deletion Test across `tracks`, `panel`, `thesis`, `hypotheses`, or `hybrid` topologies), runs `council.py run init`, dispatches file-first Stage 1 workers (`--report-path`) and ingests receipts atomically (`council.py run ingest-receipts`), and synthesizes all angles directly into a Decision Brief without costly extra critique or verification rounds by default (cross-family critique remains opt-in via `critique=on` using `council.py stage2 prepare` + `validate-review --schema research`).
+3. **Keep every turn advisory, recoverable, and verified.** When inside a Git repo, `council.py snapshot` records pre- and post-round fingerprints to verify zero project files changed; outside a Git repo it returns a clean no-op. Attempt-scoped memo paths, quorum filtering (excluding failed/quota-blocked stubs), `council.py run replan` for user-approved mid-run seat changes, and persisted `task_id` / `dispatch_id` records enable clean compaction recovery without silent provider switching.
 
 ## Examples
 
@@ -157,14 +157,13 @@ Ask an open-ended research or investment question:
 
 What happens dynamically:
 
-1. **Stage 0 (Classify, lenses, plan, and initialize -- zero-approval default):** the host states sensible default assumptions in 1-2 lines alongside the Workflow Plan from `council.py plan --topology hybrid --depth deep`, runs `council.py run init` to create `<run_dir>/state.json`, and launches Stage 1 immediately without pausing for plan approval:
-   - **Stage 1 (Parallel tracks, blind, file-first):**
-     - Slot 1 (`researcher`, e.g. `codex / gpt-6.3-astra / high`, `openai`): real yields (10Y TIPS), Fed policy trajectory, inflation expectations, and USD trend + shared decision questions.
-     - Slot 2 (`investigator`, e.g. `antigravity / claude-opus-5-5 / high`, `anthropic`): central bank reserve buying, geopolitical risk premia, bear case, drawdown risk, and opportunity cost vs T-bills, TIPS, and equities + shared decision questions.
-     - Non-author `chair` (`host`, e.g. `antigravity / gemini-4-neon`, `google`) orchestrates, verifies, and synthesizes.
-   - **Stage 2 (Structurally independent anonymous critique):** `council.py anonymize` shuffles and fences the memos (`Memo A`, `Memo B`). Each reviewer critiques only the other family's memo (zero self-review) and passes `council.py validate-review --schema research`.
-   - **Stage 3 (Targeted verification, only if needed):** verifies any disputed load-bearing figure against primary sources (max 1 round).
-   - **Stage 4 (Chair synthesis):** delivers a structured Decision Brief with crux-based disagreements, verified vs corroborated vs disputed evidence, conditional allocation rules, and falsification triggers.
+1. **Stage 0 (Decompose dynamic angles, plan, and initialize -- zero-approval default):** the host breaks the task into the number of distinct angles it needs (e.g. 4 angles), states sensible default assumptions in 1-2 lines alongside the Workflow Plan from `council.py plan --topology hybrid --depth standard --slots 4`, initializes `<run_dir>/state.json`, and launches Stage 1 immediately without pausing for approval:
+   - **Stage 1 (Parallel tracks, blind, file-first, round-robin across available models):**
+     - Slot 1 (`openai`, e.g. `codex / gpt-6.3-astra`): real yields (10Y TIPS), Fed policy trajectory, inflation expectations, and USD trend.
+     - Slot 2 (`google`, e.g. `antigravity / gemini-4-neon`, host blind): central bank reserve buying and geopolitical risk premia.
+     - Slot 3 (`openai`, e.g. `codex / gpt-6.3-astra`): bear case, historical drawdowns in rising-real-yield regimes, and crowding risk.
+     - Slot 4 (`google`, e.g. `antigravity / gemini-4-neon`, fresh worker): opportunity cost and sizing vs T-bills, TIPS, and equities.
+   - **Stage 2 (Direct Chair synthesis):** joins all tracks directly into a structured Decision Brief with crux-based disagreements, conditional allocation rules, risks, and falsification triggers (no separate critique or verification stage unless you explicitly pass `critique=on`).
 
 ### 4. Multi-round Debate or formal critique
 

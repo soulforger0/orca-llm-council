@@ -45,6 +45,7 @@ RESEARCH_FINDING_TYPES = (
 )
 TOPOLOGIES = ("tracks", "panel", "hybrid", "thesis", "hypotheses")
 DEPTHS = ("quick", "standard", "deep")
+MAX_RESEARCH_SLOTS = 8
 FAMILY_ALIASES = {
     "claude": "anthropic",
     "anthropic": "anthropic",
@@ -1619,27 +1620,35 @@ def _compute_plan_quorum(
     planned_families = len(known_fams) if known_fams else 1
 
     if total_families <= 1:
-        quorum = {"min_memos": 1, "min_families": 1, "note": "Single-family disclosed fallback."}
+        min_memos = 1 if planned_memos <= 2 else max(2, planned_memos - 1)
+        quorum = {
+            "min_memos": min_memos,
+            "min_families": 1,
+            "note": "Single-family multi-angle run.",
+        }
     elif planned_memos == 1:
         quorum = {
             "min_memos": 1,
             "min_families": 1,
-            "note": "1-author plan: single Stage 1 memo (paired with independent review when critique is enabled).",
+            "note": "1-slot plan: single Stage 1 memo.",
         }
         warnings.append(
             "Plan has 1 Stage 1 author slot (narrow author coverage); quorum scaled to 1 memo / 1 author family."
         )
-    elif depth == "quick" or total_families == 2:
+    elif planned_memos == 2:
         quorum = {
-            "min_memos": min(planned_memos, 2),
+            "min_memos": 2,
             "min_families": min(planned_families, 2),
-            "note": "Requires host plus outside-family guest coverage." if total_families == 2 else "Requires planned cross-family coverage.",
+            "note": "Requires both Stage 1 memos across planned families.",
         }
     else:
         quorum = {
-            "min_memos": min(planned_memos, 2),
+            "min_memos": max(2, planned_memos - 1),
             "min_families": min(planned_families, 2),
-            "note": "Requires at least 2 memos across at least 2 distinct families (and independent review when critique is enabled).",
+            "note": (
+                f"Requires at least {max(2, planned_memos - 1)}/{planned_memos} memos "
+                f"across at least {min(planned_families, 2)} distinct family(ies) (tolerates 1 dropped track)."
+            ),
         }
 
     if planned_memos < quorum["min_memos"] or planned_families < quorum["min_families"]:
@@ -1705,6 +1714,41 @@ def _compute_executed_overlaps(
     return sorted(set(overlaps)), warnings
 
 
+def _build_host_worker_seat(
+    catalog: dict[str, Any],
+    host_seat: dict[str, Any],
+    host_effort: str | None,
+) -> dict[str, Any]:
+    """Build a dispatchable Orca worker seat in the host's family for extra round-robin slots."""
+    aid = host_seat.get("agent")
+    mid = host_seat.get("model")
+    fam = host_seat.get("family") or infer_family(mid, aid)
+    if aid:
+        ag, mod = find_model_in_catalog(catalog, aid, mid)
+        if ag and ag.get("available") and (mid is None or mod is not None):
+            eff_model = mod["id"] if mod else mid
+            raw = {
+                "agent": aid,
+                "model": eff_model,
+                "effort": INHERIT_EFFORT,
+                "family": mod["family"] if mod else fam,
+            }
+            return resolve_seat_effort(catalog, raw, host_effort)
+    fallback = choose_best_model_for_family(catalog, fam, "researcher", preferred_agent=aid)
+    if fallback:
+        return resolve_seat_effort(catalog, fallback, host_effort)
+    raw = {
+        "agent": aid or "unknown",
+        "model": mid,
+        "effort": normalize_effort(host_effort),
+        "family": fam,
+        "configured_effort": INHERIT_EFFORT,
+        "effort_source": "host fallback",
+    }
+    raw["worker_flags"] = format_worker_flags(raw)
+    return raw
+
+
 def build_research_plan(
     catalog: dict[str, Any],
     config: dict[str, Any],
@@ -1715,7 +1759,7 @@ def build_research_plan(
     topology: str = "hybrid",
     depth: str = "standard",
     slots: int | None = None,
-    critique: str = "auto",
+    critique: str | None = None,
     reserved_critic: bool = False,
     researcher: str | None = None,
     researcher_effort: str | None = None,
@@ -1725,14 +1769,21 @@ def build_research_plan(
     chair_effort: str | None = None,
     brief_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute a structurally independent, guaranteed-feasible Stage 1 + Stage 2 Research plan."""
+    """Compute a dynamic, task-driven Research plan.
+
+    Stage 1 slots scale dynamically to the task (1..MAX_RESEARCH_SLOTS), maximizing model
+    and vendor-family diversity first and cleanly reusing available seats round-robin when
+    the task calls for more angles than available families. Stage 2 cross-family critique is
+    off by default (opt-in via `critique="on"` or `reserved_critic=True`).
+    """
     if topology not in TOPOLOGIES:
         raise CouncilError(f"Unknown topology '{topology}'. Expected one of: {', '.join(TOPOLOGIES)}.")
     if depth not in DEPTHS:
         raise CouncilError(f"Unknown depth '{depth}'. Expected one of: {', '.join(DEPTHS)}.")
-    if critique not in ("auto", "on", "off"):
-        raise CouncilError(f"Unknown critique mode '{critique}'. Expected auto, on, or off.")
+    if critique is not None and critique not in ("off", "on", "auto"):
+        raise CouncilError(f"Unknown critique mode '{critique}'. Expected off, on, or auto.")
 
+    filtered_catalog, _ = filter_catalog_by_config(catalog, config)
     roles_res = resolve_roles(
         catalog,
         config,
@@ -1751,17 +1802,48 @@ def build_research_plan(
     chair_seat = roles_res["chair"]
     panel = roles_res["panel"]
     avail_families = roles_res["available_families"]
-    outside_families = [p["family"] for p in panel if p["family"] != host_seat["family"]]
+    outside_panel = [p for p in panel if p["family"] != host_seat["family"]]
+    outside_families = [p["family"] for p in outside_panel]
     total_families = len(set(avail_families))
 
-    critique_enabled = (depth != "quick") if critique == "auto" else (critique == "on")
+    # Default critique is OFF to avoid unnecessary token/latency overhead unless explicitly opted in
+    if critique is None:
+        critique_enabled = bool(reserved_critic)
+    elif critique == "on":
+        critique_enabled = True
+    elif critique == "off":
+        critique_enabled = False
+    else:
+        # 'auto' keeps lightweight default (off) unless reserved_critic was explicitly requested
+        critique_enabled = bool(reserved_critic)
+
+    # Dynamic slot count: explicit --slots > len(brief_spec.lenses) > default
+    lens_count = (
+        len(brief_spec["lenses"])
+        if isinstance(brief_spec, dict) and isinstance(brief_spec.get("lenses"), list) and brief_spec["lenses"]
+        else None
+    )
+    if slots is not None:
+        if slots < 1 or slots > MAX_RESEARCH_SLOTS:
+            raise CouncilError(f"--slots must be between 1 and {MAX_RESEARCH_SLOTS} (got {slots}).")
+        desired_slots = slots
+    elif lens_count is not None:
+        if lens_count > MAX_RESEARCH_SLOTS:
+            raise CouncilError(f"Brief spec defines {lens_count} lenses (max {MAX_RESEARCH_SLOTS}).")
+        desired_slots = lens_count
+    elif reserved_critic and critique_enabled and total_families == 3 and chair_seat.get("mode") == "host":
+        desired_slots = 1
+    else:
+        desired_slots = 2
+
     plan_warnings = list(roles_res["warnings"])
     plan_overlaps = list(roles_res["overlaps"])
+    if not critique_enabled:
+        # Remove critique-only overlap noise when Stage 2 critique is off
+        plan_overlaps = [o for o in plan_overlaps if o != "researcher_critic_same_family"]
+        plan_warnings = [w for w in plan_warnings if "Researcher and critic share family" not in w]
 
-    # Determine slot assignments and per-memo reviewer independence across 1, 2, 3, and 4+ families
-    slot_entries: list[dict[str, Any]] = []
-    review_plan: list[dict[str, Any]] = []
-    review_mode = "off"
+    host_worker_seat = _build_host_worker_seat(filtered_catalog, host_seat, host_effort)
 
     def make_slot(idx: int, role_label: str, seat: dict[str, Any], is_host: bool) -> dict[str, Any]:
         sid = f"slot-{idx}"
@@ -1775,13 +1857,59 @@ def build_research_plan(
             "blind": True,
         }
 
+    # Determine reserved critic (when opt-in critique uses reserved_critic mode) and build author pool
+    reserved_seat: dict[str, Any] | None = None
+    if critique_enabled and total_families >= 4:
+        critic_seat = roles_res["critic"]
+        if (
+            critic_seat
+            and critic_seat.get("mode") != "host"
+            and critic_seat["family"] != host_seat["family"]
+            and any(p["family"] != critic_seat["family"] for p in outside_panel)
+        ):
+            reserved_seat = critic_seat
+        elif len(outside_panel) >= 2:
+            reserved_seat = outside_panel[-1]
+    elif critique_enabled and reserved_critic and total_families == 3 and len(outside_panel) >= 2:
+        reserved_seat = outside_panel[1]
+
+    # Build diversity-first author pool: outside-host families first, then host family.
+    # On the first cycle hitting host family, the host can author 1 slot directly (is_host=True);
+    # subsequent cycles hitting host family spawn a fresh worker (host_worker_seat, is_host=False).
+    author_pool: list[tuple[dict[str, Any], bool]] = []
     if total_families <= 1:
-        # 1-family environment: host + optional fresh same-family guest (disclosed)
-        desired_slots = max(1, min(2, slots if slots is not None else 2))
-        slot_entries.append(make_slot(1, "researcher", roles_res["researcher"], False))
-        if desired_slots >= 2:
-            slot_entries.append(make_slot(2, "host", host_seat, True))
-        if critique_enabled:
+        author_pool.append((roles_res["researcher"], False))
+        author_pool.append((host_seat, True))
+    elif reserved_seat is not None:
+        non_reserved_outside = [p for p in outside_panel if p["family"] != reserved_seat["family"]]
+        for s in non_reserved_outside:
+            author_pool.append((s, False))
+        # Allow host co-authoring when external chair OR task calls for more slots than non-reserved outside families
+        if chair_seat.get("mode") != "host" or desired_slots > len(non_reserved_outside):
+            author_pool.append((host_seat, True))
+    else:
+        for s in outside_panel:
+            author_pool.append((s, False))
+        author_pool.append((host_seat, True))
+
+    slot_entries: list[dict[str, Any]] = []
+    host_authored_once = False
+    for idx in range(1, desired_slots + 1):
+        pool_seat, prefer_host = author_pool[(idx - 1) % len(author_pool)]
+        if prefer_host and not host_authored_once:
+            slot_entries.append(make_slot(idx, "host", host_seat, True))
+            host_authored_once = True
+        elif prefer_host:
+            slot_entries.append(make_slot(idx, "investigator", host_worker_seat, False))
+        else:
+            role_label = "researcher" if idx == 1 else "investigator"
+            slot_entries.append(make_slot(idx, role_label, pool_seat, False))
+
+    # Build opt-in Stage 2 review_plan only when critique_enabled is True
+    review_plan: list[dict[str, Any]] = []
+    review_mode = "off"
+    if critique_enabled:
+        if total_families <= 1:
             review_mode = "same_family_disclosed"
             for sl in slot_entries:
                 review_plan.append({
@@ -1795,187 +1923,67 @@ def build_research_plan(
                 })
             if "single_family_review" not in plan_overlaps:
                 plan_overlaps.append("single_family_review")
-    elif total_families == 2:
-        # 2-family environment (host H + 1 outside family B):
-        # Both H and B author blindly, then cross-review ONLY each other's memo (zero self-review!),
-        # with explicit overlap disclosure for chair.
-        outside_seat = roles_res["researcher"]
-        desired_slots = max(1, min(2, slots if slots is not None else 2))
-        slot_entries.append(make_slot(1, "researcher", outside_seat, False))
-        if desired_slots >= 2:
-            slot_entries.append(make_slot(2, "host", host_seat, True))
-        if critique_enabled:
-            if desired_slots == 1:
-                review_mode = "reserved_critic"
-                review_plan.append({
-                    "memo_slot": "slot-1",
-                    "author_family": outside_seat["family"],
-                    "reviewer_seat": host_seat,
-                    "reviewer_family": host_seat["family"],
-                    "reviewer_is_host": True,
-                    "independent": outside_seat["family"] != host_seat["family"],
-                    "note": "Cross-family review: host critiques outside family memo.",
-                })
-            else:
-                review_mode = "peer_rotation"
-                review_plan.append({
-                    "memo_slot": "slot-1",
-                    "author_family": outside_seat["family"],
-                    "reviewer_seat": host_seat,
-                    "reviewer_family": host_seat["family"],
-                    "reviewer_is_host": True,
-                    "independent": True,
-                    "note": "Cross-family peer review: host critiques outside family memo.",
-                })
-                review_plan.append({
-                    "memo_slot": "slot-2",
-                    "author_family": host_seat["family"],
-                    "reviewer_seat": outside_seat,
-                    "reviewer_family": outside_seat["family"],
-                    "reviewer_is_host": False,
-                    "independent": True,
-                    "note": "Cross-family peer review: outside family critiques host memo.",
-                })
-        if chair_seat.get("mode") == "host" and desired_slots >= 2:
-            plan_warnings.append(
-                "2-family run: both host and outside family author and cross-review each other; "
-                "host-as-chair overlap must be disclosed in the Decision Brief."
-            )
-    elif total_families == 3:
-        # 3-family environment (host H + outside B, C)
-        seat_b = panel[0]
-        seat_c = panel[1] if len(panel) > 1 else roles_res["critic"]
-        if reserved_critic and critique_enabled:
-            # B authors slot-1, C reserved as independent whole-report critic.
-            # If chair is external (non-host) OR user explicitly asked for >=2 slots, host co-authors slot-2.
-            slot_entries.append(make_slot(1, "researcher", seat_b, False))
-            if (chair_seat.get("mode") != "host" and (slots is None or slots >= 2)) or (
-                chair_seat.get("mode") == "host" and slots is not None and slots >= 2
-            ):
-                slot_entries.append(make_slot(2, "host", host_seat, True))
-                if chair_seat.get("mode") == "host":
-                    plan_warnings.append(
-                        "3-family --reserved-critic with 2 slots: host co-authors slot-2 and chairs Stage 4; "
-                        "disclose host_chair_author_overlap in the Decision Brief."
-                    )
+        elif reserved_seat is not None:
             review_mode = "reserved_critic"
             for sl in slot_entries:
                 review_plan.append({
                     "memo_slot": sl["slot_id"],
                     "author_family": sl["author_family"],
-                    "reviewer_seat": seat_c,
-                    "reviewer_family": seat_c["family"],
+                    "reviewer_seat": reserved_seat,
+                    "reviewer_family": reserved_seat["family"],
                     "reviewer_is_host": False,
-                    "independent": sl["author_family"] != seat_c["family"],
+                    "independent": sl["author_family"] != reserved_seat["family"],
                     "note": "Reserved outside-family critic reviews non-authored memo.",
                 })
-        else:
-            desired_slots = max(1, min(4, slots if slots is not None else 2))
-            if desired_slots == 1:
-                slot_entries.append(make_slot(1, "researcher", seat_b, False))
-                if critique_enabled:
-                    review_mode = "reserved_critic"
-                    review_plan.append({
-                        "memo_slot": "slot-1",
-                        "author_family": seat_b["family"],
-                        "reviewer_seat": seat_c,
-                        "reviewer_family": seat_c["family"],
-                        "reviewer_is_host": False,
-                        "independent": seat_b["family"] != seat_c["family"],
-                        "note": "Reserved outside-family critic.",
-                    })
-            elif desired_slots == 2:
-                # H chairs (non-author when chair=host); B and C investigate and cross-review ONLY each other!
-                slot_entries.append(make_slot(1, "researcher", seat_b, False))
-                slot_entries.append(make_slot(2, "investigator", seat_c, False))
-                if critique_enabled:
-                    review_mode = "peer_rotation"
-                    review_plan.append({
-                        "memo_slot": "slot-1",
-                        "author_family": seat_b["family"],
-                        "reviewer_seat": seat_c,
-                        "reviewer_family": seat_c["family"],
-                        "reviewer_is_host": False,
-                        "independent": seat_b["family"] != seat_c["family"],
-                        "note": "Peer rotation: reviews only outside-family memo.",
-                    })
-                    review_plan.append({
-                        "memo_slot": "slot-2",
-                        "author_family": seat_c["family"],
-                        "reviewer_seat": seat_b,
-                        "reviewer_family": seat_b["family"],
-                        "reviewer_is_host": False,
-                        "independent": seat_b["family"] != seat_c["family"],
-                        "note": "Peer rotation: reviews only outside-family memo.",
-                    })
-            else:
-                # 3 slots across 3 families (B, C, H): rotate reviewers so NO reviewer reviews its own family!
-                slot_entries.append(make_slot(1, "researcher", seat_b, False))
-                slot_entries.append(make_slot(2, "investigator", seat_c, False))
-                slot_entries.append(make_slot(3, "host", host_seat, True))
-                if critique_enabled:
-                    review_mode = "peer_rotation"
-                    review_plan.append({
-                        "memo_slot": "slot-1",
-                        "author_family": seat_b["family"],
-                        "reviewer_seat": seat_c,
-                        "reviewer_family": seat_c["family"],
-                        "reviewer_is_host": False,
-                        "independent": True,
-                        "note": "Peer rotation: C reviews B.",
-                    })
-                    review_plan.append({
-                        "memo_slot": "slot-2",
-                        "author_family": seat_c["family"],
-                        "reviewer_seat": seat_b,
-                        "reviewer_family": seat_b["family"],
-                        "reviewer_is_host": False,
-                        "independent": True,
-                        "note": "Peer rotation: B reviews C.",
-                    })
-                    review_plan.append({
-                        "memo_slot": "slot-3",
-                        "author_family": host_seat["family"],
-                        "reviewer_seat": seat_c,
-                        "reviewer_family": seat_c["family"],
-                        "reviewer_is_host": False,
-                        "independent": True,
-                        "note": "Peer rotation: C reviews host memo.",
-                    })
-                if chair_seat.get("mode") == "host":
-                    plan_warnings.append(
-                        "Host authors slot-3 and chairs Stage 4; disclose self-review overlap or reduce to 2 outside tracks."
-                    )
-    else:
-        # 4+ families: honor configured/overridden critic first as reserved whole-report critic when eligible,
-        # otherwise reserve the last outside family; remaining outside families investigate Stage 1.
-        critic_seat = roles_res["critic"]
-        if (
-            critic_seat
-            and critic_seat.get("mode") != "host"
-            and critic_seat["family"] != host_seat["family"]
-            and any(p["family"] != critic_seat["family"] for p in panel)
-        ):
-            reserved = critic_seat
-            investigators = [p for p in panel if p["family"] != reserved["family"]]
-        else:
-            reserved = panel[-1]
-            investigators = panel[:-1]
-        max_inv = min(len(investigators), max(1, min(4, slots or len(investigators))))
-        for idx, seat in enumerate(investigators[:max_inv], start=1):
-            slot_entries.append(make_slot(idx, "researcher" if idx == 1 else "investigator", seat, False))
-        if critique_enabled:
+        elif len(slot_entries) == 1 and total_families >= 2:
             review_mode = "reserved_critic"
-            for sl in slot_entries:
+            sl = slot_entries[0]
+            if total_families >= 3 and len(outside_panel) >= 2 and outside_panel[1]["family"] != sl["author_family"]:
+                rseat, r_is_host = outside_panel[1], False
+            else:
+                rseat, r_is_host = host_seat, True
+            review_plan.append({
+                "memo_slot": sl["slot_id"],
+                "author_family": sl["author_family"],
+                "reviewer_seat": rseat,
+                "reviewer_family": rseat["family"],
+                "reviewer_is_host": r_is_host,
+                "independent": sl["author_family"] != rseat["family"],
+                "note": "Cross-family critic reviews single Stage 1 memo.",
+            })
+        else:
+            review_mode = "peer_rotation"
+            # Candidate reviewers: outside families first, then host (for 2-family cross-review)
+            reviewer_candidates: list[tuple[dict[str, Any], bool]] = [
+                (p, False) for p in outside_panel
+            ] + [(host_seat, True)]
+            for idx, sl in enumerate(slot_entries):
+                afam = sl["author_family"]
+                eligible = [
+                    (seat, is_h)
+                    for seat, is_h in reviewer_candidates
+                    if is_known_family(seat["family"]) and seat["family"] != afam
+                ]
+                # Prefer outside-family reviewer over host when available (keeps host non-reviewing in 3-family)
+                outside_eligible = [(seat, is_h) for seat, is_h in eligible if not is_h]
+                pool_r = outside_eligible if outside_eligible else eligible
+                if not pool_r:
+                    raise CouncilError(f"No cross-family reviewer available for slot '{sl['slot_id']}'.")
+                rseat, r_is_host = pool_r[idx % len(pool_r)]
                 review_plan.append({
                     "memo_slot": sl["slot_id"],
-                    "author_family": sl["author_family"],
-                    "reviewer_seat": reserved,
-                    "reviewer_family": reserved["family"],
-                    "reviewer_is_host": False,
-                    "independent": sl["author_family"] != reserved["family"],
-                    "note": "Reserved outside-family critic reviews all memos independently.",
+                    "author_family": afam,
+                    "reviewer_seat": rseat,
+                    "reviewer_family": rseat["family"],
+                    "reviewer_is_host": r_is_host,
+                    "independent": True,
+                    "note": "Peer rotation: reviews only outside-family memo.",
                 })
+
+    if host_authored_once and chair_seat.get("mode") == "host" and total_families >= 2:
+        plan_warnings.append(
+            "Host authors one Stage 1 slot and chairs final synthesis; disclose host_chair_author_overlap in the Decision Brief."
+        )
 
     norm_brief_spec: dict[str, Any] | None = None
     if brief_spec is not None:
@@ -1993,6 +2001,12 @@ def build_research_plan(
         slot_entries, review_plan, chair_seat, plan_overlaps, plan_warnings
     )
 
+    family_counts: dict[str, int] = {}
+    for sl in slot_entries:
+        fam = sl["author_family"]
+        family_counts[fam] = family_counts.get(fam, 0) + 1
+    reused_families = sorted(fam for fam, cnt in family_counts.items() if cnt > 1)
+
     out: dict[str, Any] = {
         "topology": topology,
         "depth": depth,
@@ -2000,6 +2014,8 @@ def build_research_plan(
         "review_mode": review_mode,
         "total_families": total_families,
         "outside_families": outside_families,
+        "family_distribution": family_counts,
+        "reused_families": reused_families,
         "host": host_seat,
         "chair": chair_seat,
         "slots": slot_entries,
@@ -2515,7 +2531,7 @@ def replan_run(
     if not active_slots:
         raise CouncilError("Replan left zero active Stage 1 slots.")
 
-    critique_enabled = bool(plan.get("critique_enabled", True))
+    critique_enabled = bool(plan.get("critique_enabled", False))
     review_mode, review_plan, extra_overlaps = _build_review_plan_for_active_slots(
         active_slots, plan=plan, critique_enabled=critique_enabled, excluded_families=replaced_families
     )
@@ -3689,15 +3705,15 @@ def build_parser() -> argparse.ArgumentParser:
     roles_p.add_argument("--used-families", default=None, help="Comma-separated families already used in this exchange (for participant-aware challenge)")
     roles_p.add_argument("--challenged-family", default=None, help="Family of the challenged speaker (for challenge)")
 
-    plan_p = sub.add_parser("plan", help="Generate a structurally independent Research workflow plan (slots, per-memo reviewers, quorum)")
+    plan_p = sub.add_parser("plan", help="Generate a dynamic, task-driven Research workflow plan (N slots, quorum, optional critique)")
     plan_p.add_argument("--host-agent", required=True)
     plan_p.add_argument("--host-model", default=None)
     plan_p.add_argument("--host-effort", default=None)
     plan_p.add_argument("--topology", choices=TOPOLOGIES, default="hybrid")
     plan_p.add_argument("--depth", choices=DEPTHS, default="standard")
-    plan_p.add_argument("--slots", type=int, default=None, help="Requested number of Stage 1 slots (1-4)")
-    plan_p.add_argument("--critique", choices=("auto", "on", "off"), default="auto")
-    plan_p.add_argument("--reserved-critic", action="store_true", help="Reserve an outside family as dedicated whole-report critic when feasible")
+    plan_p.add_argument("--slots", type=int, default=None, help=f"Dynamic number of Stage 1 slots (1-{MAX_RESEARCH_SLOTS}; defaults to brief lenses count or 2)")
+    plan_p.add_argument("--critique", choices=("off", "on", "auto"), default=None, help="Stage 2 cross-family critique (default: off; pass 'on' to opt in)")
+    plan_p.add_argument("--reserved-critic", action="store_true", help="Reserve an outside family as dedicated whole-report critic (implies critique=on unless --critique off)")
     plan_p.add_argument("--researcher", default=None)
     plan_p.add_argument("--researcher-effort", default=None)
     plan_p.add_argument("--critic", default=None)

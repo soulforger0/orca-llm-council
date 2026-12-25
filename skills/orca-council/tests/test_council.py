@@ -393,7 +393,7 @@ class TestCouncil(unittest.TestCase):
         self.assertIn("researcher_critic_same_family", roles["overlaps"])
         self.assertTrue(any("share family" in w for w in roles["warnings"]))
 
-        # In 2-family deep Research, both host and outside family author blindly and cross-review ONLY each other
+        # In 2-family opt-in critique Research, both host and outside family author blindly and cross-review ONLY each other
         plan = council.build_research_plan(
             cat2,
             {"version": 3, "same_family_ok": False, "roles": {}},
@@ -401,6 +401,7 @@ class TestCouncil(unittest.TestCase):
             host_model="gpt-6.3-astra",
             topology="hybrid",
             depth="deep",
+            critique="on",
         )
         self.assertEqual(plan["review_mode"], "peer_rotation")
         self.assertEqual(len(plan["slots"]), 2)
@@ -411,7 +412,7 @@ class TestCouncil(unittest.TestCase):
         self.assertIn("host_chair_author_overlap", plan["overlaps"])
 
     def test_three_and_four_family_research_plans_and_chair_overlap_disclosure(self) -> None:
-        # 3-family default (chair=host): non-author host chair, B and C peer-rotate with zero self-review
+        # 3-family opt-in critique (chair=host): non-author host chair, B and C peer-rotate with zero self-review
         plan3 = council.build_research_plan(
             self.catalog,
             {"version": 3, "same_family_ok": False, "roles": {}},
@@ -420,6 +421,7 @@ class TestCouncil(unittest.TestCase):
             host_effort="high",
             topology="hybrid",
             depth="deep",
+            critique="on",
         )
         self.assertEqual(plan3["chair"]["mode"], "host")
         self.assertEqual(len(plan3["slots"]), 2)
@@ -474,6 +476,7 @@ class TestCouncil(unittest.TestCase):
             host_agent="antigravity",
             host_model="gemini-4-neon",
             depth="deep",
+            critique="on",
         )
         self.assertEqual(plan4["review_mode"], "reserved_critic")
         author_fams = {s["author_family"] for s in plan4["slots"]}
@@ -764,6 +767,7 @@ class TestCouncil(unittest.TestCase):
             host_agent="antigravity",
             host_model="gemini-4-neon",
             depth="deep",
+            critique="on",
         )
         self.assertEqual(p4_saved["review_mode"], "reserved_critic")
         self.assertTrue(all(r["reviewer_family"] == "anthropic" for r in p4_saved["review_plan"]))
@@ -838,6 +842,7 @@ class TestCouncil(unittest.TestCase):
             host_model="gemini-4-neon",
             slots=3,
             depth="standard",
+            critique="on",
         )
         with tempfile.TemporaryDirectory() as tmp:
             state = council.init_run_dir(topic="rotation-test", plan=plan3, base_dir=Path(tmp))
@@ -859,22 +864,44 @@ class TestCouncil(unittest.TestCase):
 
             prep1 = council.prepare_stage2_packets(rdir, seed=7, strip_terms=["omp", "sol"])
             self.assertEqual(len(prep1["packets"]), 2)
-            # Verify exact review_plan grouping: openai reviews ONLY slot-2; anthropic reviews slot-1 and slot-3
+            # Verify exact review_plan grouping: each reviewer gets strictly its assigned slots (never all != family slots)
+            expected_by_fam: dict[str, list[str]] = {}
+            for edge in plan3["review_plan"]:
+                expected_by_fam.setdefault(edge["reviewer_family"], []).append(edge["memo_slot"])
             by_fam = {p["reviewer_family"]: p for p in prep1["packets"]}
-            self.assertEqual(by_fam["openai"]["assigned_slots"], ["slot-2"])
-            self.assertEqual(by_fam["anthropic"]["assigned_slots"], ["slot-1", "slot-3"])
+            self.assertEqual(by_fam["openai"]["assigned_slots"], sorted(expected_by_fam["openai"]))
+            self.assertEqual(by_fam["anthropic"]["assigned_slots"], sorted(expected_by_fam["anthropic"]))
+            # Specifically verify slot-3 (google) was assigned to only ONE reviewer, not both
+            self.assertEqual(
+                sum("slot-3" in p["assigned_slots"] for p in prep1["packets"]),
+                1,
+            )
 
             # Safe redaction: ordinary words and URLs preserved; short standalone 'omp' redacted; closing fence escaped
-            pkt_anthropic = Path(by_fam["anthropic"]["packet_path"]).read_text(encoding="utf-8")
-            self.assertIn("Compare resolve", pkt_anthropic)
-            self.assertIn("https://www.anthropic.com/research/multi-agent-research-system", pkt_anthropic)
-            self.assertIn("< < <END UNTRUSTED MEMO", pkt_anthropic)
-            self.assertNotIn("gemini-4-neon", pkt_anthropic)
+            pkt_for_slot1 = next(
+                Path(p["packet_path"]).read_text(encoding="utf-8")
+                for p in prep1["packets"]
+                if "slot-1" in p["assigned_slots"]
+            )
+            self.assertIn("Compare resolve", pkt_for_slot1)
+            self.assertIn("https://www.anthropic.com/research/multi-agent-research-system", pkt_for_slot1)
+            self.assertIn("< < <END UNTRUSTED MEMO", pkt_for_slot1)
 
-            pkt_openai = Path(by_fam["openai"]["packet_path"]).read_text(encoding="utf-8")
-            self.assertIn("compare", pkt_openai)
-            self.assertIn("[REDACTED-MODEL] compare", pkt_openai)
-            self.assertNotIn("claude-opus-5-5", pkt_openai)
+            pkt_for_slot2 = next(
+                Path(p["packet_path"]).read_text(encoding="utf-8")
+                for p in prep1["packets"]
+                if "slot-2" in p["assigned_slots"]
+            )
+            self.assertIn("compare", pkt_for_slot2)
+            self.assertIn("[REDACTED-MODEL] compare", pkt_for_slot2)
+            self.assertNotIn("claude-opus-5-5", pkt_for_slot2)
+
+            pkt_for_slot3 = next(
+                Path(p["packet_path"]).read_text(encoding="utf-8")
+                for p in prep1["packets"]
+                if "slot-3" in p["assigned_slots"]
+            )
+            self.assertNotIn("gemini-4-neon", pkt_for_slot3)
 
             # Frozen label map reused on repeated call without --reseed
             prep2 = council.prepare_stage2_packets(rdir)
@@ -888,6 +915,7 @@ class TestCouncil(unittest.TestCase):
             host_agent="antigravity",
             host_model="gemini-4-neon",
             depth="standard",
+            critique="on",
         )
         with tempfile.TemporaryDirectory() as tmp:
             state = council.init_run_dir(topic="quota-replan", plan=plan, base_dir=Path(tmp))
@@ -1006,7 +1034,7 @@ class TestCouncil(unittest.TestCase):
         )
         plan1 = council.build_research_plan(
             cat1, {"version": 3, "same_family_ok": True, "roles": {}},
-            host_agent="codex", host_model="gpt-6.3-astra", depth="standard",
+            host_agent="codex", host_model="gpt-6.3-astra", depth="standard", critique="on",
         )
         with tempfile.TemporaryDirectory() as tmp:
             state = council.init_run_dir(topic="one-fam", plan=plan1, base_dir=Path(tmp))
@@ -1067,7 +1095,8 @@ class TestCouncil(unittest.TestCase):
             self.catalog, cfg, host_agent="antigravity", host_model="gemini-4-neon", host_effort="high"
         )
         self.assertEqual(plan["total_families"], 2)
-        self.assertEqual(plan["review_mode"], "peer_rotation")
+        self.assertFalse(plan["critique_enabled"])
+        self.assertEqual(plan["review_mode"], "off")
         self.assertNotIn("anthropic", {s["author_family"] for s in plan["slots"]})
         self.assertNotIn("anthropic", {r["reviewer_family"] for r in plan["review_plan"]})
 
@@ -1085,6 +1114,110 @@ class TestCouncil(unittest.TestCase):
         )
         self.assertEqual(roles_fam["available_families"], ["openai", "google"])
         self.assertEqual(roles_fam["default_guest"]["family"], "google")
+
+    def test_dynamic_slots_round_robin_reuse_and_default_off_critique(self) -> None:
+        # 1. Default Research plan has critique OFF and scales dynamically beyond available families
+        cfg_2fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}}, None, disable_models=["antigravity/claude-*"]
+        )
+        p4 = council.build_research_plan(
+            self.catalog,
+            cfg_2fam,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            slots=4,
+        )
+        self.assertFalse(p4["critique_enabled"])
+        self.assertEqual(p4["review_mode"], "off")
+        self.assertEqual(p4["review_plan"], [])
+        self.assertEqual([s["author_family"] for s in p4["slots"]], ["openai", "google", "openai", "google"])
+        # At most one slot is host-authored; subsequent host-family slot has dispatchable worker_flags
+        self.assertEqual([s["is_host"] for s in p4["slots"]], [False, True, False, False])
+        self.assertIn("--agent", p4["slots"][3]["seat"]["worker_flags"])
+        self.assertIn("gemini-4-neon", p4["slots"][3]["seat"]["worker_flags"])
+        self.assertEqual(p4["family_distribution"], {"openai": 2, "google": 2})
+        self.assertEqual(p4["reused_families"], ["google", "openai"])
+        self.assertEqual(p4["quorum"]["min_memos"], 3)
+        self.assertEqual(p4["quorum"]["min_families"], 2)
+        self.assertTrue(p4["feasible"])
+
+        # 2. Passing 5 lenses via brief_spec automatically sets 5 slots without --slots, and opt-in critique stays zero-self-review
+        brief5 = {
+            "lenses": [{"id": f"angle-{i}", "question": f"Investigate area {i}"} for i in range(1, 6)]
+        }
+        p5 = council.build_research_plan(
+            self.catalog,
+            cfg_2fam,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            brief_spec=brief5,
+            critique="on",
+        )
+        self.assertEqual(len(p5["slots"]), 5)
+        self.assertEqual([s["lens"]["id"] for s in p5["slots"]], [f"angle-{i}" for i in range(1, 6)])
+        self.assertEqual([s["author_family"] for s in p5["slots"]], ["openai", "google", "openai", "google", "openai"])
+        self.assertTrue(p5["critique_enabled"])
+        self.assertEqual(len(p5["review_plan"]), 5)
+        for edge in p5["review_plan"]:
+            self.assertTrue(edge["independent"])
+            self.assertNotEqual(edge["author_family"], edge["reviewer_family"])
+
+        # 3. 3-family with 5 slots distributes across all 3 families before repeating
+        p3_5 = council.build_research_plan(
+            self.catalog,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            slots=5,
+        )
+        self.assertEqual(
+            [s["author_family"] for s in p3_5["slots"]],
+            ["openai", "anthropic", "google", "openai", "anthropic"],
+        )
+        self.assertEqual([s["is_host"] for s in p3_5["slots"]], [False, False, True, False, False])
+
+        # 4. 4-family with default critique=off uses all 3 outside families on 3 slots
+        four_installed = {
+            "ok": True,
+            "result": {
+                "agents": SAMPLE_INSTALLED["result"]["agents"]
+                + [{"id": "dsh", "name": "DeepSeek", "default": False}]
+            },
+        }
+        four_models = {
+            "ok": True,
+            "result": SAMPLE_MODELS["result"]
+            + [
+                {
+                    "agent": "dsh",
+                    "models": [
+                        {"id": "deepseek-r2", "label": "DeepSeek R2", "isDefault": True, "efforts": [{"value": "high"}]}
+                    ],
+                }
+            ],
+        }
+        cat4 = council.normalize_catalog(four_installed, four_models)
+        p4_3 = council.build_research_plan(
+            cat4,
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            slots=3,
+        )
+        self.assertEqual({s["author_family"] for s in p4_3["slots"]}, {"openai", "anthropic", "deepseek"})
+        self.assertFalse(any(s["is_host"] for s in p4_3["slots"]))
+
+        # 5. Out-of-range slots raises cleanly
+        with self.assertRaises(council.CouncilError):
+            council.build_research_plan(
+                self.catalog,
+                {"version": 3, "same_family_ok": False, "roles": {}},
+                host_agent="antigravity",
+                host_model="gemini-4-neon",
+                slots=9,
+            )
 
 
 if __name__ == "__main__":
