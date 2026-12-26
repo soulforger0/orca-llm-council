@@ -122,9 +122,16 @@ When the user asks to watch live:
 
 When the user challenges a specific claim or unresolved deadlock:
 
-1. Resolve `challenge` with participant awareness: pass `--used-families <csv>` and `--challenged-family <family>` to `HELPER roles` so `council.py` picks a genuinely unused family first (or discloses a fresh non-speaker session if no unused family exists).
-2. Write a blind read-only brief with anonymous labels (`Position A`, `Position B`, or `Claim under check`) and the supporting evidence. Never include model names.
-3. Dispatch one read-only worker and report its assessment beside the evidence.
+1. Inside a Research run directory, prepare the anonymous single-crux brief programmatically (capped at 1 active challenge per `plan_revision` and bounded by `optional_reserve`):
+
+   ```text
+   python3 HELPER challenge prepare --run-dir <run_dir> --claim "<disputed crux>" \
+     [--position-a "<text>"] [--position-b "<text>"] [--evidence-file <path>] [--seat <override>] [--keep-open] [--offline]
+   ```
+
+   Then launch the returned `command`, ingest its receipt (`HELPER run ingest-receipts --run-dir <run_dir> --stage challenge`), and record its outcome (`HELPER run record --run-dir <run_dir> --challenge-status succeeded`).
+2. Outside a Research run directory, resolve `challenge` with participant awareness by passing `--used-families <csv>` and `--challenged-family <family>` to `HELPER roles`, write a blind read-only brief with anonymous labels (`Position A`, `Position B`, or `Claim under check`, zero model names), and dispatch one read-only worker.
+3. Report its assessment beside the concrete evidence.
 
 ## Universal rules
 
@@ -136,7 +143,7 @@ When the user challenges a specific claim or unresolved deadlock:
 
 ## Files in this skill
 
-- `scripts/council.py`: live Orca discovery, per-role config management, joint cross-family seat resolution (`roles`), dynamic Research planning with rigor scaling and per-lens effort (`plan`), persistent run state, phase-transition guidance, live-freshness `GROUNDED` verdict guards & append-only decision trail (`run init/record/status/next/log/replan/ingest-receipts`), deterministic Stage 1 brief generation (`stage1 prepare`), strict per-claim memo evidence validation (`validate-memo`), lightweight outside-family Trail+Brief audit (`audit prepare`), per-reviewer Stage 2 packet isolation (`stage2 prepare`), seeded anonymization & fencing (`anonymize`), tailored canonical schemas (`schema`), strict Debate / Research / Audit JSON validation (`validate-review`), and Git-optional read-only snapshots (`snapshot`).
+- `scripts/council.py`: live Orca discovery, per-role config management, joint cross-family seat resolution (`roles`), dynamic Research planning with rigor scaling, per-lens effort, and staged launch budgets (`plan --max-extra-dispatches`), persistent run state, idempotent `run resume`, phase-transition guidance, live-freshness `GROUNDED` verdict guards & append-only decision trail (`run init/record/status/next/resume/log/replan/ingest-receipts`), deterministic Stage 1 brief generation (`stage1 prepare --only-pending`), strict per-claim memo evidence validation (`validate-memo`), bounded anonymous single-crux challenge preparation (`challenge prepare`), lightweight outside-family Trail+Brief audit (`audit prepare`), per-reviewer Stage 2 packet isolation (`stage2 prepare`), seeded anonymization & fencing (`anonymize`), tailored canonical schemas (`schema`), strict Debate / Research / Audit JSON validation (`validate-review`), and Git-optional read-only snapshots (`snapshot`).
 - `modes/debate.md`: multi-round adversarial debate and formal critique.
 - `modes/research.md`: dynamic host-designed multi-model research council pipeline.
 - [../setup-orca-council/SKILL.md](../setup-orca-council/SKILL.md): interactive per-role model and reasoning effort setup with cross-host plan previews.
