@@ -4300,6 +4300,7 @@ _DISSENT_SENTENCE_RE = re.compile(
     r"\b(rival|counter[-\s]?case|counter[-\s]?argument|counter[-\s]?evidence|falsif\w*|disprove|bear\s+case|flip\s+condition|reversal\s+trigger|concession\s+trigger|what\s+would\s+(?:change|flip)|change\s+(?:my|our|the)\s+(?:conclusion|mind|view|recommendation)|minority\s+objection|dissent(?:ing)?)\b",
     flags=re.IGNORECASE,
 )
+_LABELED_BULLET_PREFIX_RE = re.compile(r"^[ \t*_`]*([^:\n]{1,80}?)[ \t*_`]*:[ \t*_`]*(?:\s|$)")
 _MD_HEADING_LINE_RE = re.compile(r"^[ \t]*(#{1,6})[ \t]+(.+?)[ \t]*#*$")
 _HR_LINE_RE = re.compile(r"^[ \t]*(?:---+|___+|\*\*\*+)[ \t]*$")
 _INLINE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s][^)]*)\)")
@@ -4614,7 +4615,7 @@ def _extract_question_answers(
     return out
 
 
-def _consume_wrapped_item(lines: list[str], start_idx: int) -> tuple[str, int]:
+def _consume_wrapped_item(lines: list[str], start_idx: int) -> tuple[str, int, bool]:
     line = lines[start_idx]
     lm = _LIST_ITEM_RE.match(line)
     if lm:
@@ -4623,20 +4624,25 @@ def _consume_wrapped_item(lines: list[str], start_idx: int) -> tuple[str, int]:
         cur = start_idx + 1
         while cur < len(lines):
             nxt = lines[cur]
-            if not nxt.strip() or _MD_HEADING_LINE_RE.match(nxt) or _HR_LINE_RE.match(nxt):
-                break
-            if _LIST_ITEM_RE.match(nxt):
+            nxt_stripped = nxt.strip()
+            if (
+                not nxt_stripped
+                or _MD_HEADING_LINE_RE.match(nxt)
+                or _HR_LINE_RE.match(nxt)
+                or _LIST_ITEM_RE.match(nxt)
+                or nxt_stripped.startswith(("```", "~~~", "|", ">"))
+            ):
                 break
             nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
-            if nxt_indent <= base_indent or nxt.lstrip().startswith(("```", "~~~", "|")):
+            if nxt_indent < base_indent:
                 break
-            parts.append(nxt.strip())
+            parts.append(nxt_stripped)
             cur += 1
-        return _collapse_whitespace(" ".join(p for p in parts if p)), cur
+        return _collapse_whitespace(" ".join(p for p in parts if p)), cur, True
 
     stripped = line.strip()
     if stripped.startswith(("```", "~~~", "|")):
-        return stripped, start_idx + 1
+        return stripped, start_idx + 1, False
 
     parts = [stripped]
     cur = start_idx + 1
@@ -4648,12 +4654,24 @@ def _consume_wrapped_item(lines: list[str], start_idx: int) -> tuple[str, int]:
             or _MD_HEADING_LINE_RE.match(nxt)
             or _HR_LINE_RE.match(nxt)
             or _LIST_ITEM_RE.match(nxt)
-            or nxt_stripped.startswith(("```", "~~~", "|"))
+            or nxt_stripped.startswith(("```", "~~~", "|", ">"))
         ):
             break
         parts.append(nxt_stripped)
         cur += 1
-    return _collapse_whitespace(" ".join(p for p in parts if p)), cur
+    return _collapse_whitespace(" ".join(p for p in parts if p)), cur, False
+
+
+def _is_labeled_dissent_bullet(item_body: str) -> bool:
+    m = _LABELED_BULLET_PREFIX_RE.match(item_body)
+    if not m:
+        return False
+    label = _strip_inline_markdown(m.group(1)).strip()
+    if not label or re.match(r"^[CQ]\d+\b", label, flags=re.IGNORECASE):
+        return False
+    if re.search(r"[.!?]\s", label) or len(label.split()) > 8:
+        return False
+    return bool(_DISSENT_SENTENCE_RE.search(label))
 
 
 def _extract_dissent_and_falsifiers(
@@ -4698,8 +4716,13 @@ def _extract_dissent_and_falsifiers(
             idx += 1
             continue
 
-        item_body, next_idx = _consume_wrapped_item(lines, idx)
+        item_body, next_idx, is_list_item = _consume_wrapped_item(lines, idx)
         if rival_heading_level is not None and gaps_heading_level is None:
+            add_item(idx + 1, item_body)
+            idx = next_idx
+            continue
+
+        if is_list_item and _is_labeled_dissent_bullet(item_body):
             add_item(idx + 1, item_body)
             idx = next_idx
             continue
@@ -4737,7 +4760,7 @@ def _extract_gaps_items(lines: list[str], rel_memo: str) -> list[dict[str, Any]]
         if not stripped or _HR_LINE_RE.match(stripped):
             idx += 1
             continue
-        item_body, next_idx = _consume_wrapped_item(lines, idx)
+        item_body, next_idx, _ = _consume_wrapped_item(lines, idx)
         if item_body:
             items.append({"pointer": f"{rel_memo}:{idx + 1}", "text": item_body})
         idx = next_idx

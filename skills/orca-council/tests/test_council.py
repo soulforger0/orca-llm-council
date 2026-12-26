@@ -6005,6 +6005,91 @@ class TestCouncil(unittest.TestCase):
             self.assertIn("Thirty days of shadow traffic with zero queue stalls.", texts)
             self.assertIn("If rollback cost exceeds two engineer-weeks, abort the phased rollout.", texts)
 
+    def test_digest_preserves_multisentence_and_lazy_wrapped_labeled_dissent_bullets(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=2,
+            brief_spec={"shared_questions": ["Q1: Summary?"]},
+        )
+        memo_1 = (
+            "# Indented Multi-Sentence Track\n\n"
+            "- **C1 (fact):** Baseline throughput holds at 12k writes per second on 2026-12-26 "
+            "(https://example.org/c1) across peak traffic. **Flip condition:** Latency crosses 500 ms.\n"
+            "- **Q1:** Baseline holds today.\n"
+            "- Falsifier: latency doubles.\n"
+            "  Withdraw the proposal.\n"
+            "- **Counter-case:** Burst traffic saturates WAL.\n"
+            "  Hold the migration.\n"
+            "> Standalone blockquote that should not join the bullet.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: write spikes saturate disk queues.\n"
+        )
+        memo_2 = (
+            "# Lazy Continuation Track\n\n"
+            "- **C1 (fact):** Peer throughput holds on 2026-12-26 (https://example.org/c2).\n"
+            "- **Q1:** Peer agrees.\n"
+            "- Falsifier: latency doubles.\n"
+            "Withdraw the proposal.\n"
+            "---\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: queue depth climbs during backups.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="wrapped-dissent-lazy",
+                plan=plan,
+                orca_run_id="run_wd_lazy",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(memo_1, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(memo_2, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+            council.record_run_update(rdir, slot_id="slot-2", status="succeeded")
+
+            dig = council.build_stage1_digest(rdir)
+            dissent = dig["dissent_and_falsifiers"]
+            by_slot_ptr = {(d["slot_id"], d["pointer"]): d["text"] for d in dissent}
+
+            self.assertEqual(
+                by_slot_ptr[("slot-1", "stage1/slot-1.md:5")],
+                "Falsifier: latency doubles. Withdraw the proposal.",
+            )
+            self.assertEqual(
+                by_slot_ptr[("slot-1", "stage1/slot-1.md:7")],
+                "**Counter-case:** Burst traffic saturates WAL. Hold the migration.",
+            )
+            self.assertEqual(
+                by_slot_ptr[("slot-2", "stage1/slot-2.md:5")],
+                "Falsifier: latency doubles. Withdraw the proposal.",
+            )
+            self.assertEqual(
+                by_slot_ptr[("slot-1", "stage1/slot-1.md:3")],
+                "**Flip condition:** Latency crosses 500 ms.",
+            )
+            self.assertFalse(any("Standalone blockquote" in d["text"] for d in dissent))
+
+            md_text = Path(dig["digest_md_path"]).read_text(encoding="utf-8")
+            self.assertIn(
+                "`stage1/slot-1.md:5`): Falsifier: latency doubles. Withdraw the proposal.",
+                md_text,
+            )
+            self.assertIn(
+                "`stage1/slot-1.md:7`): **Counter-case:** Burst traffic saturates WAL. Hold the migration.",
+                md_text,
+            )
+            self.assertIn(
+                "`stage1/slot-2.md:5`): Falsifier: latency doubles. Withdraw the proposal.",
+                md_text,
+            )
+            self.assertNotIn("Standalone blockquote", md_text)
+
     def test_digest_file_locator_normalization_preserves_dotfiles_parent_and_abs_paths(self) -> None:
         cfg = {"version": 3, "same_family_ok": False, "roles": {}}
         plan = council.build_research_plan(
