@@ -7917,10 +7917,65 @@ def ingest_receipts(
             })
             continue
 
-        res = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+        prev_status = str(target_entry.get("status") or "").lower() or None
+        res = payload.get("result")
+        if not isinstance(res, dict):
+            _assert_singleton_receipt_identity(kind, None)
+            any_problem = True
+            if prev_status in (None, "pending", "dispatch_unknown"):
+                target_entry["status"] = "dispatch_unknown"
+            target_entry["receipt_path"] = str(out_p.resolve())
+            target_entry["note"] = (
+                "Malformed receipt: expected a JSON object under 'result'; "
+                "check `orca orchestration worker-list` and re-capture a valid receipt before retrying."
+            )
+            target_entry["updated_at"] = now_iso()
+            results.append({
+                "kind": kind,
+                "id": tid,
+                "receipt_status": "malformed_receipt",
+                "receipt_path": str(out_p.resolve()),
+                "stderr": stderr_text or None,
+                "action": (
+                    "Check `orca orchestration worker-list --environment local` and re-capture a valid "
+                    "worker-start receipt with an object 'result' and non-empty 'dispatchId' before retrying."
+                ),
+            })
+            continue
+
         run_id_val = res.get("runId")
         task_id_val = res.get("taskId")
         dispatch_id_val = res.get("dispatchId")
+        new_dispatch_id = dispatch_id_val.strip() if isinstance(dispatch_id_val, str) else ""
+        if not new_dispatch_id:
+            _assert_singleton_receipt_identity(
+                kind,
+                dispatch_id_val if isinstance(dispatch_id_val, str) else None,
+            )
+            any_problem = True
+            if prev_status in (None, "pending", "dispatch_unknown"):
+                target_entry["status"] = "dispatch_unknown"
+            target_entry["receipt_path"] = str(out_p.resolve())
+            target_entry["note"] = (
+                "Malformed receipt: missing or invalid 'result.dispatchId'; "
+                "check `orca orchestration worker-list` and re-capture a valid receipt before retrying."
+            )
+            target_entry["updated_at"] = now_iso()
+            results.append({
+                "kind": kind,
+                "id": tid,
+                "receipt_status": "malformed_receipt",
+                "receipt_path": str(out_p.resolve()),
+                "task_id": task_id_val,
+                "dispatch_id": dispatch_id_val,
+                "stderr": stderr_text or None,
+                "action": (
+                    "Check `orca orchestration worker-list --environment local` and re-capture a valid "
+                    "worker-start receipt with a non-empty string 'result.dispatchId' before retrying."
+                ),
+            })
+            continue
+
         if run_id_val:
             observed_run_ids.add(str(run_id_val))
             if not state.get("orca_run_id"):
@@ -7939,10 +7994,8 @@ def ingest_receipts(
                 )
                 continue
 
-        prev_status = str(target_entry.get("status") or "").lower() or None
         prev_dispatch_id = str(target_entry.get("dispatch_id") or "").strip()
-        new_dispatch_id = str(dispatch_id_val or "").strip()
-        is_new_dispatch = bool(new_dispatch_id) and new_dispatch_id != prev_dispatch_id
+        is_new_dispatch = new_dispatch_id != prev_dispatch_id
 
         if kind == "chair":
             if prev_status == "stale" and prev_dispatch_id and not is_new_dispatch:
@@ -7999,14 +8052,14 @@ def ingest_receipts(
             isinstance(target_entry.get("note"), str)
             and (
                 "quarantined receipt" in target_entry["note"].lower()
+                or "malformed receipt" in target_entry["note"].lower()
                 or prev_status in ("dispatch_unknown", "start_failed")
             )
         ):
             target_entry["note"] = None
 
         target_entry["task_id"] = task_id_val
-        if new_dispatch_id or not prev_dispatch_id:
-            target_entry["dispatch_id"] = dispatch_id_val
+        target_entry["dispatch_id"] = new_dispatch_id
         target_entry["receipt_path"] = str(out_p.resolve())
         target_entry["last_error"] = None
         target_entry["failed_stage"] = None

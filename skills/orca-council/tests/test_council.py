@@ -6534,10 +6534,12 @@ class TestCouncil(unittest.TestCase):
                 before = state_path.read_bytes()
 
                 ok_idless_payloads = [
+                    {"ok": True, "result": "invalid"},
                     {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid}},
                     {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid, "dispatchId": None}},
                     {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid, "dispatchId": ""}},
                     {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid, "dispatchId": "   "}},
+                    {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid, "dispatchId": 123}},
                 ]
                 for payload in ok_idless_payloads:
                     receipt_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -6648,6 +6650,219 @@ class TestCouncil(unittest.TestCase):
                 retry_did="c2",
                 record_d2_kwargs={"challenge_dispatch_id": "c2", "challenge_status": "succeeded"},
             )
+
+    def test_settled_singleton_rejects_idless_success_and_allows_corrected_retry(self) -> None:
+        cfg = {
+            "version": 2,
+            "roles": {
+                "chair": {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+            },
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="high",
+            critique="off",
+            max_extra_dispatches=6,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="settled-idless-retry",
+                plan=plan,
+                orca_run_id="r1",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    f"Substantive memo for {sid} with grounded facts.\n",
+                    encoding="utf-8",
+                )
+                council.record_run_update(rdir, slot_id=sid, status="completed", attempt=1)
+
+            def verify_settled_retry(
+                *,
+                stage_name: str,
+                state_key: str,
+                receipt_path: Path,
+                first_tid: str,
+                first_did: str,
+                retry_tid: str,
+                retry_did: str,
+            ) -> None:
+                receipt_path.parent.mkdir(parents=True, exist_ok=True)
+                receipt_path.write_text(
+                    json.dumps({
+                        "ok": True,
+                        "result": {"runId": "r1", "taskId": first_tid, "dispatchId": first_did},
+                    }),
+                    encoding="utf-8",
+                )
+                ing_active = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertTrue(ing_active["all_ok"])
+                active = council.load_run_state(rdir)[state_key]
+                self.assertEqual(active["status"], "dispatched")
+                self.assertEqual(active["task_id"], first_tid)
+                self.assertEqual(active["dispatch_id"], first_did)
+
+                receipt_path.write_text(
+                    json.dumps({
+                        "ok": False,
+                        "runId": "r1",
+                        "taskId": first_tid,
+                        "dispatchId": first_did,
+                        "error": {"message": "failed start"},
+                    }),
+                    encoding="utf-8",
+                )
+                ing_failed = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertFalse(ing_failed["all_ok"])
+                settled = council.load_run_state(rdir)[state_key]
+                self.assertEqual(settled["status"], "start_failed")
+                self.assertEqual(settled["task_id"], first_tid)
+                self.assertEqual(settled["dispatch_id"], first_did)
+
+                malformed_payloads = [
+                    {"ok": True, "result": {"runId": "r1", "taskId": retry_tid}},
+                    {"ok": True, "result": {"runId": "r1", "taskId": retry_tid, "dispatchId": ""}},
+                    {"ok": True, "result": {"runId": "r1", "taskId": retry_tid, "dispatchId": "   "}},
+                    {"ok": True, "result": {"runId": "r1", "taskId": retry_tid, "dispatchId": 42}},
+                    {"ok": True, "result": "invalid"},
+                ]
+                for payload in malformed_payloads:
+                    receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+                    ing_bad = council.ingest_receipts(rdir, stage=stage_name)
+                    self.assertFalse(ing_bad["all_ok"])
+                    self.assertEqual(ing_bad["receipts"][0]["receipt_status"], "malformed_receipt")
+                    preserved = council.load_run_state(rdir)[state_key]
+                    self.assertEqual(preserved["status"], "start_failed")
+                    self.assertEqual(preserved["task_id"], first_tid)
+                    self.assertEqual(preserved["dispatch_id"], first_did)
+
+                receipt_path.write_text(
+                    json.dumps({
+                        "ok": True,
+                        "result": {"runId": "r1", "taskId": retry_tid, "dispatchId": retry_did},
+                    }),
+                    encoding="utf-8",
+                )
+                ing_retry = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertTrue(ing_retry["all_ok"])
+                self.assertEqual(ing_retry["receipts"][0]["receipt_status"], "ok")
+                retried = council.load_run_state(rdir)[state_key]
+                self.assertEqual(retried["status"], "dispatched")
+                self.assertEqual(retried["task_id"], retry_tid)
+                self.assertEqual(retried["dispatch_id"], retry_did)
+                self.assertIsNone(retried["note"])
+
+            verify_settled_retry(
+                stage_name="stage4",
+                state_key="chair_dispatch",
+                receipt_path=rdir / "stage4" / "receipts" / "chair.out",
+                first_tid="task1",
+                first_did="d1",
+                retry_tid="task2",
+                retry_did="d2",
+            )
+            council.record_run_update(rdir, chair_status="succeeded")
+
+            Path(state["decision_brief_path"]).write_text("# Brief\n\nVerdict.\n", encoding="utf-8")
+            council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            verify_settled_retry(
+                stage_name="audit",
+                state_key="audit",
+                receipt_path=rdir / "audit" / "receipts" / "audit.out",
+                first_tid="task1",
+                first_did="a1",
+                retry_tid="task2",
+                retry_did="a2",
+            )
+
+            prep_c = council.prepare_crux_challenge(
+                rdir,
+                claim="Disputed tail latency claim",
+                catalog=self.catalog,
+                orca_cli="orca",
+            )
+            verify_settled_retry(
+                stage_name="challenge",
+                state_key="crux_check",
+                receipt_path=Path(prep_c["receipt_out"]),
+                first_tid="task1",
+                first_did="c1",
+                retry_tid="task2",
+                retry_did="c2",
+            )
+
+    def test_fresh_pending_chair_malformed_result_stays_unbound_and_recovers_on_valid_receipt(self) -> None:
+        cfg = {
+            "version": 2,
+            "roles": {
+                "chair": {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+            },
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="high",
+            critique="off",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="malformed-fresh-chair",
+                plan=plan,
+                orca_run_id="r1",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    f"Substantive memo for {sid} with grounded facts.\n",
+                    encoding="utf-8",
+                )
+                council.record_run_update(rdir, slot_id=sid, status="completed", attempt=1)
+
+            stage_before = council.load_run_state(rdir)["stage"]
+            self.assertNotEqual(stage_before, "stage4_running")
+
+            chair_rec = rdir / "stage4" / "receipts" / "chair.out"
+            chair_rec.parent.mkdir(parents=True, exist_ok=True)
+            chair_rec.write_text(json.dumps({"ok": True, "result": "invalid"}), encoding="utf-8")
+
+            ing_invalid = council.ingest_receipts(rdir, stage="stage4")
+            self.assertFalse(ing_invalid["all_ok"])
+            self.assertEqual(ing_invalid["receipts"][0]["receipt_status"], "malformed_receipt")
+            self.assertTrue(ing_invalid["receipts"][0].get("action"))
+
+            st_after_invalid = council.load_run_state(rdir)
+            self.assertEqual(st_after_invalid["stage"], stage_before)
+            self.assertNotEqual(st_after_invalid["stage"], "stage4_running")
+            ch_invalid = st_after_invalid["chair_dispatch"]
+            self.assertEqual(ch_invalid["status"], "dispatch_unknown")
+            self.assertIsNone(ch_invalid.get("task_id"))
+            self.assertIsNone(ch_invalid.get("dispatch_id"))
+
+            chair_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "r1", "taskId": "task1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+            ing_valid = council.ingest_receipts(rdir, stage="stage4")
+            self.assertTrue(ing_valid["all_ok"])
+            self.assertEqual(ing_valid["receipts"][0]["receipt_status"], "ok")
+
+            st_after_valid = council.load_run_state(rdir)
+            self.assertEqual(st_after_valid["stage"], "stage4_running")
+            ch_valid = st_after_valid["chair_dispatch"]
+            self.assertEqual(ch_valid["status"], "dispatched")
+            self.assertEqual(ch_valid["task_id"], "task1")
+            self.assertEqual(ch_valid["dispatch_id"], "d1")
+            self.assertIsNone(ch_valid.get("note"))
 
     def test_eval_digest_pilot_clears_ship_gate(self) -> None:
         pilot_script = Path(__file__).resolve().parents[3] / "scripts" / "eval_digest_pilot.py"
