@@ -22,6 +22,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
 from typing import Any, NamedTuple
 
@@ -162,6 +163,203 @@ def config_path() -> Path:
 
 def runs_dir() -> Path:
     return council_home() / "orca-council" / "runs"
+
+
+_PRESET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def bundled_presets_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "presets"
+
+
+def user_presets_dir() -> Path:
+    return council_home() / "orca-council" / "presets"
+
+
+def validate_preset_name(name: str) -> str:
+    cleaned = str(name or "").strip()
+    if not cleaned or not _PRESET_NAME_RE.fullmatch(cleaned):
+        raise CouncilError(
+            f"Invalid preset name '{name}': expected 1-64 lowercase ASCII letters, digits, hyphens, or underscores starting with a letter or digit."
+        )
+    return cleaned
+
+
+def validate_preset_obj(
+    raw: Any,
+    *,
+    expected_name: str | None = None,
+    source_path: Path | None = None,
+) -> dict[str, Any]:
+    loc = f" in {source_path}" if source_path else ""
+    if not isinstance(raw, dict):
+        raise CouncilError(f"Preset must be a JSON object{loc}.")
+
+    raw_name = raw.get("name")
+    if raw_name is None:
+        if not expected_name:
+            raise CouncilError(f"Preset missing required 'name'{loc}.")
+        norm_name = validate_preset_name(expected_name)
+    else:
+        if not isinstance(raw_name, str):
+            raise CouncilError(f"Preset 'name' must be a string{loc}.")
+        norm_name = validate_preset_name(raw_name)
+        if expected_name and norm_name != expected_name:
+            raise CouncilError(
+                f"Preset name '{norm_name}' does not match filename '{expected_name}'{loc}."
+            )
+
+    description = raw.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise CouncilError(f"Preset '{norm_name}' missing non-empty 'description'{loc}.")
+
+    topology = str(raw.get("topology") or "").strip().lower()
+    if topology not in TOPOLOGIES:
+        raise CouncilError(
+            f"Preset '{norm_name}' has invalid topology '{raw.get('topology')}'{loc} "
+            f"(expected one of {', '.join(TOPOLOGIES)})."
+        )
+
+    depth = str(raw.get("depth") or "").strip().lower()
+    if depth not in DEPTHS:
+        raise CouncilError(
+            f"Preset '{norm_name}' has invalid depth '{raw.get('depth')}'{loc} "
+            f"(expected one of {', '.join(DEPTHS)})."
+        )
+
+    stakes = str(raw.get("stakes") or "").strip().lower()
+    if stakes not in STAKES_LEVELS:
+        raise CouncilError(
+            f"Preset '{norm_name}' has invalid stakes '{raw.get('stakes')}'{loc} "
+            f"(expected one of {', '.join(STAKES_LEVELS)})."
+        )
+
+    freshness = str(raw.get("freshness") or "").strip().lower()
+    if freshness not in FRESHNESS_LEVELS:
+        raise CouncilError(
+            f"Preset '{norm_name}' has invalid freshness '{raw.get('freshness')}'{loc} "
+            f"(expected one of {', '.join(FRESHNESS_LEVELS)})."
+        )
+
+    lenses = raw.get("lenses")
+    if not isinstance(lenses, list) or not lenses:
+        raise CouncilError(f"Preset '{norm_name}' must define a non-empty 'lenses' list{loc}.")
+    if len(lenses) > MAX_RESEARCH_SLOTS:
+        raise CouncilError(
+            f"Preset '{norm_name}' defines {len(lenses)} lenses (max {MAX_RESEARCH_SLOTS}){loc}."
+        )
+
+    shared_questions = raw.get("shared_questions")
+    if shared_questions is not None:
+        if not isinstance(shared_questions, list) or not all(
+            isinstance(q, str) and q.strip() for q in shared_questions
+        ):
+            raise CouncilError(
+                f"Preset '{norm_name}' 'shared_questions' must be a list of non-empty strings{loc}."
+            )
+
+    dummy_slots = [
+        {"slot_id": f"slot-{idx + 1}", "is_host": False, "seat": {}}
+        for idx in range(len(lenses))
+    ]
+    brief_candidate: dict[str, Any] = {
+        "stakes": stakes,
+        "freshness": freshness,
+        "lenses": lenses,
+    }
+    if shared_questions is not None:
+        brief_candidate["shared_questions"] = [q.strip() for q in shared_questions]
+    for opt_key in ("constraints", "assumptions", "decision_predicate"):
+        if opt_key in raw and raw[opt_key] is not None:
+            brief_candidate[opt_key] = raw[opt_key]
+
+    norm_brief, _ = _validate_brief_spec(
+        brief_candidate,
+        topology=topology,
+        slot_entries=dummy_slots,
+    )
+    out: dict[str, Any] = {
+        "name": norm_name,
+        "description": description.strip(),
+        "topology": topology,
+        "depth": depth,
+        "stakes": stakes,
+        "freshness": freshness,
+        "lenses": norm_brief["lenses"],
+    }
+    if "shared_questions" in norm_brief:
+        out["shared_questions"] = norm_brief["shared_questions"]
+    for opt_key in ("constraints", "assumptions", "decision_predicate"):
+        if opt_key in norm_brief:
+            out[opt_key] = norm_brief[opt_key]
+    return out
+
+
+def _is_contained_preset_file(candidate: Path, root: Path) -> bool:
+    if not root.is_dir():
+        return False
+    try:
+        root_res = root.resolve()
+        cand_res = candidate.resolve()
+    except OSError:
+        return False
+    return cand_res.is_file() and cand_res.is_relative_to(root_res)
+
+
+def load_preset(name: str) -> dict[str, Any]:
+    valid_name = validate_preset_name(name)
+    search_roots = [
+        ("user", user_presets_dir()),
+        ("bundled", bundled_presets_dir()),
+    ]
+    for source, base_dir in search_roots:
+        candidate = base_dir / f"{valid_name}.json"
+        if not _is_contained_preset_file(candidate, base_dir):
+            continue
+        resolved_candidate = candidate.resolve()
+        try:
+            raw = json.loads(resolved_candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise CouncilError(f"Cannot read preset '{valid_name}' at {resolved_candidate}: {exc}") from exc
+        validated = validate_preset_obj(raw, expected_name=valid_name, source_path=resolved_candidate)
+        validated["source"] = source
+        validated["path"] = str(resolved_candidate)
+        return validated
+
+    available = [p["name"] for p in list_presets()]
+    avail_str = ", ".join(available) if available else "none"
+    raise CouncilError(f"Unknown preset '{valid_name}' (available: {avail_str}).")
+
+
+def list_presets() -> list[dict[str, Any]]:
+    discovered: dict[str, dict[str, Any]] = {}
+    for source, base_dir in (("bundled", bundled_presets_dir()), ("user", user_presets_dir())):
+        if not base_dir.is_dir():
+            continue
+        for pfile in sorted(base_dir.glob("*.json")):
+            if not _is_contained_preset_file(pfile, base_dir):
+                continue
+            stem = pfile.stem
+            if not _PRESET_NAME_RE.fullmatch(stem):
+                continue
+            resolved_pfile = pfile.resolve()
+            try:
+                raw = json.loads(resolved_pfile.read_text(encoding="utf-8"))
+                validated = validate_preset_obj(raw, expected_name=stem, source_path=resolved_pfile)
+            except (OSError, ValueError, CouncilError) as exc:
+                raise CouncilError(f"Invalid preset file {resolved_pfile}: {exc}") from exc
+            discovered[validated["name"]] = {
+                "name": validated["name"],
+                "source": source,
+                "description": validated["description"],
+                "topology": validated["topology"],
+                "depth": validated["depth"],
+                "stakes": validated["stakes"],
+                "freshness": validated["freshness"],
+                "lens_ids": [lens["id"] for lens in validated["lenses"]],
+                "path": str(resolved_pfile),
+            }
+    return [discovered[k] for k in sorted(discovered)]
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -2384,8 +2582,8 @@ def build_research_plan(
     host_agent: str,
     host_model: str | None = None,
     host_effort: str | None = None,
-    topology: str = "hybrid",
-    depth: str = "standard",
+    topology: str | None = None,
+    depth: str | None = None,
     stakes: str | None = None,
     freshness: str | None = None,
     slots: int | None = None,
@@ -2398,6 +2596,7 @@ def build_research_plan(
     chair: str | None = None,
     chair_effort: str | None = None,
     brief_spec: dict[str, Any] | None = None,
+    preset: str | None = None,
     max_extra_dispatches: int = DEFAULT_MAX_EXTRA_DISPATCHES,
 ) -> dict[str, Any]:
     """Compute a dynamic, task-driven Research plan.
@@ -2407,6 +2606,51 @@ def build_research_plan(
     the task calls for more angles than available families. Stage 2 cross-family critique is
     off by default (opt-in via `critique="on"` or `reserved_critic=True`).
     """
+    if preset is not None and brief_spec is not None:
+        raise CouncilError("Cannot specify both --preset and --brief-file; choose one.")
+
+    preset_meta: dict[str, Any] | None = None
+    preset_warnings: list[str] = []
+    if preset is not None:
+        loaded_preset = load_preset(preset)
+        preset_meta = {
+            "name": loaded_preset["name"],
+            "source": loaded_preset["source"],
+            "path": loaded_preset["path"],
+        }
+        if topology is None:
+            topology = loaded_preset["topology"]
+        if depth is None:
+            depth = loaded_preset["depth"]
+        if stakes is None:
+            stakes = loaded_preset["stakes"]
+        if freshness is None:
+            freshness = loaded_preset["freshness"]
+        preset_lenses = [dict(lens) for lens in loaded_preset["lenses"]]
+        if slots is not None and 1 <= slots < len(preset_lenses):
+            orig_len = len(preset_lenses)
+            preset_lenses = preset_lenses[:slots]
+            preset_warnings.append(
+                f"Preset '{loaded_preset['name']}' defines {orig_len} lenses; sliced to first {slots} lens(es) to match --slots {slots}."
+            )
+        brief_spec = {
+            "preset": loaded_preset["name"],
+            "preset_source": loaded_preset["source"],
+            "stakes": stakes,
+            "freshness": freshness,
+            "lenses": preset_lenses,
+        }
+        if "shared_questions" in loaded_preset:
+            brief_spec["shared_questions"] = list(loaded_preset["shared_questions"])
+        for opt_key in ("constraints", "assumptions", "decision_predicate"):
+            if opt_key in loaded_preset:
+                brief_spec[opt_key] = loaded_preset[opt_key]
+
+    if topology is None:
+        topology = "hybrid"
+    if depth is None:
+        depth = "standard"
+
     if topology not in TOPOLOGIES:
         raise CouncilError(f"Unknown topology '{topology}'. Expected one of: {', '.join(TOPOLOGIES)}.")
     if depth not in DEPTHS:
@@ -2491,7 +2735,7 @@ def build_research_plan(
     else:
         desired_slots = 2
 
-    plan_warnings = list(roles_res["warnings"])
+    plan_warnings = list(roles_res["warnings"]) + preset_warnings
     plan_overlaps = list(roles_res["overlaps"])
     if not critique_enabled:
         # Remove critique-only overlap noise when Stage 2 critique is off
@@ -2765,6 +3009,8 @@ def build_research_plan(
     }
     if norm_brief_spec is not None:
         out["brief_spec"] = norm_brief_spec
+    if preset_meta is not None:
+        out["preset"] = preset_meta
     return out
 
 
@@ -4031,6 +4277,181 @@ def _extract_claim_header_types(line: str, cid_end: int, is_table: bool, block: 
     return seen
 
 
+_DIGEST_URL_RE = re.compile(r"https?://[^\s<>'\"`]+", flags=re.IGNORECASE)
+_DIGEST_FILE_LOCATOR_RE = re.compile(
+    r"(?<![A-Za-z0-9_/@])(?P<path>[\w./-]+\.(?:py|ts|tsx|js|jsx|md|json|yaml|yml|go|rs|sql|sh|toml))`?"
+    r"(?::(?P<colon>\d+(?:[-\u2013]\d+)?)|#L(?P<hash>\d+(?:-L?\d+)?)|\s*\(L(?P<paren>\d+(?:[-\u2013]\d+)?)\))",
+    flags=re.IGNORECASE,
+)
+_DIGEST_REF_RE = re.compile(
+    r"\b(?:arXiv:\d{4}\.\d{4,5}(?:v\d+)?|RFC\s+\d+|doi:10\.\d{4,9}/[^\s,;)\]>\"'`]+)",
+    flags=re.IGNORECASE,
+)
+_DIGEST_TRACKING_PARAMS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid"})
+_RIVAL_HEADING_RE = re.compile(
+    r"\b(rival|counter[-\s]?case|counter[-\s]?argument|counter[-\s]?evidence|falsif\w*|bear\s+case|dissent|minority\s+objection|reversal\s+trigger|flip\s+condition|concession\s+trigger|what\s+would\s+(?:change|flip)|change\s+(?:my|our|the)\s+(?:conclusion|mind|view|recommendation))\b",
+    flags=re.IGNORECASE,
+)
+_GAPS_HEADING_RE = re.compile(
+    r"^(?:(?:evidence|access|coverage|known|data|research|key)\s+)?(?:gaps?|limitations?|unknowns|uncertainties)(?:\s*(?:&|and|/)\s*(?:gaps?|limitations?|unknowns|uncertainties|caveats))*$",
+    flags=re.IGNORECASE,
+)
+_DISSENT_SENTENCE_RE = re.compile(
+    r"\b(rival|counter[-\s]?case|counter[-\s]?argument|counter[-\s]?evidence|falsif\w*|disprove|bear\s+case|flip\s+condition|reversal\s+trigger|concession\s+trigger|what\s+would\s+(?:change|flip)|change\s+(?:my|our|the)\s+(?:conclusion|mind|view|recommendation)|minority\s+objection|dissent(?:ing)?)\b",
+    flags=re.IGNORECASE,
+)
+_LABELED_BULLET_PREFIX_RE = re.compile(r"^[ \t*_`]*([^:\n]{1,80}?)[ \t*_`]*:[ \t*_`]*(?:\s|$)")
+_MD_HEADING_LINE_RE = re.compile(r"^[ \t]*(#{1,6})[ \t]+(.+?)[ \t]*#*$")
+_HR_LINE_RE = re.compile(r"^[ \t]*(?:---+|___+|\*\*\*+)[ \t]*$")
+_INLINE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s][^)]*)\)")
+
+
+def _normalize_url_locator(raw_url: str) -> str:
+    url = raw_url.strip()
+    while url and url[-1] in ".,;:!?\"'`":
+        url = url[:-1]
+    while url.endswith(")") and url.count(")") > url.count("("):
+        url = url[:-1]
+    while url.endswith("]") and url.count("]") > url.count("["):
+        url = url[:-1]
+    while url and url[-1] in ".,;:!?\"'`":
+        url = url[:-1]
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    path = parts.path.rstrip("/") if parts.path and parts.path != "/" else ""
+    query_items = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in _DIGEST_TRACKING_PARAMS
+    ]
+    query = urlencode(query_items, doseq=True)
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+
+def _normalize_file_locator(path_str: str, line_spec: str) -> str:
+    cleaned_path = path_str.strip()
+    while cleaned_path.startswith("./"):
+        cleaned_path = cleaned_path[2:]
+    cleaned_lines = line_spec.strip().replace("\u2013", "-").replace("L", "").replace("l", "")
+    return f"{cleaned_path}:{cleaned_lines}"
+
+
+def _extract_concrete_locators(text: str) -> list[tuple[str, str]]:
+    mentions: list[tuple[str, str]] = []
+
+    def stash_url(match: re.Match[str]) -> str:
+        norm = _normalize_url_locator(match.group(0))
+        if norm:
+            mentions.append(("url", norm))
+        return " "
+
+    masked = _DIGEST_URL_RE.sub(stash_url, text)
+    for m in _DIGEST_FILE_LOCATOR_RE.finditer(masked):
+        line_spec = m.group("colon") or m.group("hash") or m.group("paren") or ""
+        if line_spec:
+            mentions.append(("file_line", _normalize_file_locator(m.group("path"), line_spec)))
+    for m in _DIGEST_REF_RE.finditer(masked):
+        ref = re.sub(r"\s+", " ", m.group(0).strip().rstrip(".,;:!?)]"))
+        if ref:
+            mentions.append(("ref", ref))
+    return mentions
+
+
+def _collapse_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _strip_inline_markdown(text: str) -> str:
+    cleaned = _INLINE_MD_LINK_RE.sub(r"\1", text)
+    cleaned = _DIGEST_URL_RE.sub("", cleaned)
+    cleaned = cleaned.replace("`", "")
+    cleaned = re.sub(r"\*\*|__", "", cleaned)
+    cleaned = re.sub(r"(?<!\w)[*_]+|[*_]+(?!\w)", "", cleaned)
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    return _collapse_whitespace(cleaned)
+
+
+def _split_sentences_verbatim(text: str) -> list[str]:
+    urls: list[str] = []
+
+    def stash(m: re.Match[str]) -> str:
+        idx = len(urls)
+        urls.append(m.group(0))
+        return f"__DIGEST_URL_{idx}__"
+
+    masked = _DIGEST_URL_RE.sub(stash, text)
+    protected = re.sub(r"\b(et al|e\.g|i\.e|vs|Mr|Mrs|Dr|Inc|Ltd|No|Fig|Sec|Vol|Ch)\.", r"\1__DOT__", masked, flags=re.IGNORECASE)
+    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9*`\"'(])", protected)
+    out: list[str] = []
+    for part in parts:
+        restored = part.replace("__DOT__", ".")
+        for idx, u in enumerate(urls):
+            restored = restored.replace(f"__DIGEST_URL_{idx}__", u)
+        s = restored.strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def _trim_words(text: str, max_words: int) -> str:
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    return " ".join(words[:max_words]).rstrip(",;:-") + "..."
+
+
+def _first_sentences(text: str, *, max_sentences: int, max_words: int) -> str:
+    stripped = _strip_inline_markdown(text)
+    if not stripped:
+        return ""
+    sents = _split_sentences_verbatim(stripped)
+    if not sents:
+        return _trim_words(stripped, max_words)
+    picked_sents = list(sents[:max_sentences])
+    if max_sentences == 1 and len(picked_sents[0].split()) < 8 and len(sents) > 1:
+        picked_sents.append(sents[1])
+    return _trim_words(" ".join(picked_sents), max_words)
+
+
+def _extract_claim_summary(block: str, claim_id: str) -> str:
+    lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    first_line = lines[0]
+    first_line = re.sub(r"^(?:#{1,6}|[-*+]|\d+[.)]|\|)[ \t]*", "", first_line)
+    first_line = re.sub(
+        rf"^[*_`]*{re.escape(claim_id)}\b[*_`]*[ \t]*",
+        "",
+        first_line,
+        flags=re.IGNORECASE,
+    )
+    first_line = re.sub(
+        r"^(?:[\(\[]\s*[*_`]*\b(?:fact|estimate|assumption|judgment)(?:[\s/*_`|\u00b7]+(?:fact|estimate|assumption|judgment))*[*_`]*\s*[\)\]]"
+        r"|(?:[|\u00b7\u2022\u2013\u2014:-][ \t]*)+[*_`]*\b(?:fact|estimate|assumption|judgment)(?:[\s/*_`|\u00b7]+(?:fact|estimate|assumption|judgment))*[*_`]*)[ \t]*",
+        "",
+        first_line,
+        flags=re.IGNORECASE,
+    )
+    first_line = re.sub(
+        r"^(?:[\u00b7\u2022|:-][ \t]*)*" + _ISO_DATE_PATTERN + r"[ \t]*(?:[.\u00b7\u2022\u2013\u2014:-][ \t]*)*",
+        "",
+        first_line,
+    )
+    first_line = first_line.lstrip(" \t.:;|\u00b7\u2022\u2013\u2014-*_`")
+    joined = first_line if len(first_line.split()) >= 5 else " ".join([first_line, *lines[1:2]])
+    return _first_sentences(joined, max_sentences=1, max_words=18)
+
+
 def _parse_claim_entries(text: str) -> list[dict[str, Any]]:
     lines = text.splitlines()
     starts: list[tuple[int, re.Match[str]]] = []
@@ -4088,14 +4509,840 @@ def _parse_claim_entries(text: str) -> list[dict[str, Any]]:
                     end_idx += 1
 
         block = "\n".join(lines[start_idx:end_idx])
+        cid = m.group("cid").upper()
+        has_src = _has_source_locator(block)
+        unverified = bool(_UNVERIFIED_CLAIM_RE.search(block))
+        seen_locs: list[str] = []
+        for _, loc in _extract_concrete_locators(block):
+            if loc not in seen_locs:
+                seen_locs.append(loc)
         entries.append({
-            "id": m.group("cid").upper(),
+            "id": cid,
+            "line_no": start_idx + 1,
             "types": _extract_claim_header_types(lines[start_idx], m.end("cid"), is_table, block),
-            "has_source_locator": _has_source_locator(block),
+            "has_source_locator": has_src,
             "has_date": _has_valid_date(block),
-            "marked_unverified": bool(_UNVERIFIED_CLAIM_RE.search(block)),
+            "marked_unverified": unverified,
+            "summary": _extract_claim_summary(block, cid),
+            "locators": seen_locs,
+            "grounded": bool(has_src and not unverified),
         })
     return entries
+
+
+def _extract_question_answers(
+    lines: list[str],
+    rel_memo: str,
+    qids: list[str],
+) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for qid in qids:
+        inline_re = re.compile(
+            rf"^[ \t]*(?:[-*+]|\d+[.)])?[ \t]*[*_`]*{re.escape(qid)}\b(?:\s*\([^)]*\))?[*_`]*[ \t]*(?:[:\u2014\u2013-][ \t]*|\s+)(.*)$",
+            flags=re.IGNORECASE,
+        )
+        heading_re = re.compile(
+            rf"^[ \t]*#{{1,6}}[ \t]+[*_`]*{re.escape(qid)}\b",
+            flags=re.IGNORECASE,
+        )
+        found: dict[str, Any] | None = None
+
+        for idx, line in enumerate(lines):
+            if _MD_HEADING_LINE_RE.match(line):
+                continue
+            m = inline_re.match(line)
+            if not m:
+                continue
+            body_parts = [m.group(1).strip()] if m.group(1).strip() else []
+            cur = idx + 1
+            base_indent = len(line) - len(line.lstrip(" \t"))
+            while cur < len(lines) and len(" ".join(body_parts).split()) < 65:
+                nxt = lines[cur]
+                if not nxt.strip() or _MD_HEADING_LINE_RE.match(nxt) or _HR_LINE_RE.match(nxt):
+                    break
+                if re.match(r"^[ \t]*(?:[-*+]|\d+[.)])?[ \t]*[*_`]*Q\d+\b", nxt, flags=re.IGNORECASE):
+                    break
+                nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+                if _LIST_ITEM_RE.match(nxt) and nxt_indent <= base_indent:
+                    break
+                body_parts.append(re.sub(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", "", nxt).strip())
+                cur += 1
+            snippet = _first_sentences(" ".join(body_parts), max_sentences=2, max_words=35)
+            if snippet:
+                found = {"pointer": f"{rel_memo}:{idx + 1}", "snippet": snippet}
+                break
+
+        if found is None:
+            for idx, line in enumerate(lines):
+                if not heading_re.match(line):
+                    continue
+                body_parts: list[str] = []
+                first_body_line: int | None = None
+                cur = idx + 1
+                while cur < len(lines) and len(" ".join(body_parts).split()) < 65:
+                    nxt = lines[cur]
+                    if _MD_HEADING_LINE_RE.match(nxt) or _HR_LINE_RE.match(nxt):
+                        break
+                    if not nxt.strip():
+                        if body_parts:
+                            break
+                        cur += 1
+                        continue
+                    if first_body_line is None:
+                        first_body_line = cur + 1
+                    cleaned_ln = re.sub(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", "", nxt).strip()
+                    body_parts.append(cleaned_ln)
+                    cur += 1
+                snippet = _first_sentences(" ".join(body_parts), max_sentences=2, max_words=35)
+                if snippet:
+                    found = {
+                        "pointer": f"{rel_memo}:{first_body_line or (idx + 1)}",
+                        "snippet": snippet,
+                    }
+                    break
+
+        if found is None:
+            fallback_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(qid)}(?![A-Za-z0-9])", flags=re.IGNORECASE)
+            for idx, line in enumerate(lines):
+                if fallback_re.search(line) and not _MD_HEADING_LINE_RE.match(line):
+                    snippet = _first_sentences(line, max_sentences=2, max_words=35)
+                    if snippet:
+                        found = {"pointer": f"{rel_memo}:{idx + 1}", "snippet": snippet}
+                        break
+
+        if found is not None:
+            out[qid] = found
+    return out
+
+
+def _consume_wrapped_item(lines: list[str], start_idx: int) -> tuple[str, int, bool]:
+    line = lines[start_idx]
+    lm = _LIST_ITEM_RE.match(line)
+    if lm:
+        base_indent = len(lm.group("indent"))
+        parts = [line[lm.end():].strip()]
+        cur = start_idx + 1
+        while cur < len(lines):
+            nxt = lines[cur]
+            nxt_stripped = nxt.strip()
+            if (
+                not nxt_stripped
+                or _MD_HEADING_LINE_RE.match(nxt)
+                or _HR_LINE_RE.match(nxt)
+                or _LIST_ITEM_RE.match(nxt)
+                or nxt_stripped.startswith(("```", "~~~", "|", ">"))
+            ):
+                break
+            nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+            if nxt_indent < base_indent:
+                break
+            parts.append(nxt_stripped)
+            cur += 1
+        return _collapse_whitespace(" ".join(p for p in parts if p)), cur, True
+
+    stripped = line.strip()
+    if stripped.startswith(("```", "~~~", "|")):
+        return stripped, start_idx + 1, False
+
+    parts = [stripped]
+    cur = start_idx + 1
+    while cur < len(lines):
+        nxt = lines[cur]
+        nxt_stripped = nxt.strip()
+        if (
+            not nxt_stripped
+            or _MD_HEADING_LINE_RE.match(nxt)
+            or _HR_LINE_RE.match(nxt)
+            or _LIST_ITEM_RE.match(nxt)
+            or nxt_stripped.startswith(("```", "~~~", "|", ">"))
+        ):
+            break
+        parts.append(nxt_stripped)
+        cur += 1
+    return _collapse_whitespace(" ".join(p for p in parts if p)), cur, False
+
+
+def _is_labeled_dissent_bullet(item_body: str) -> bool:
+    m = _LABELED_BULLET_PREFIX_RE.match(item_body)
+    if not m:
+        return False
+    label = _strip_inline_markdown(m.group(1)).strip()
+    if not label or re.match(r"^[CQ]\d+\b", label, flags=re.IGNORECASE):
+        return False
+    if re.search(r"[.!?]\s", label) or len(label.split()) > 8:
+        return False
+    return bool(_DISSENT_SENTENCE_RE.search(label))
+
+
+def _extract_dissent_and_falsifiers(
+    lines: list[str],
+    rel_memo: str,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    rival_heading_level: int | None = None
+    gaps_heading_level: int | None = None
+
+    def add_item(line_no: int, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned or _HR_LINE_RE.match(cleaned):
+            return
+        ptr = f"{rel_memo}:{line_no}"
+        key = (ptr, cleaned)
+        if key not in seen:
+            seen.add(key)
+            items.append({"pointer": ptr, "text": cleaned})
+
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        hm = _MD_HEADING_LINE_RE.match(line)
+        if hm:
+            lvl = len(hm.group(1))
+            title = _strip_inline_markdown(hm.group(2).strip())
+            if rival_heading_level is not None and lvl <= rival_heading_level:
+                rival_heading_level = None
+            if gaps_heading_level is not None and lvl <= gaps_heading_level:
+                gaps_heading_level = None
+            if lvl >= 2 and _RIVAL_HEADING_RE.search(title):
+                rival_heading_level = lvl
+            if lvl >= 2 and _GAPS_HEADING_RE.fullmatch(title):
+                gaps_heading_level = lvl
+            idx += 1
+            continue
+
+        stripped = line.strip()
+        if not stripped or _HR_LINE_RE.match(stripped):
+            idx += 1
+            continue
+
+        item_body, next_idx, is_list_item = _consume_wrapped_item(lines, idx)
+        if rival_heading_level is not None and gaps_heading_level is None:
+            add_item(idx + 1, item_body)
+            idx = next_idx
+            continue
+
+        if is_list_item and _is_labeled_dissent_bullet(item_body):
+            add_item(idx + 1, item_body)
+            idx = next_idx
+            continue
+
+        if _DISSENT_SENTENCE_RE.search(item_body):
+            for sent in _split_sentences_verbatim(item_body):
+                if _DISSENT_SENTENCE_RE.search(sent):
+                    add_item(idx + 1, sent)
+        idx = next_idx
+    return items
+
+
+def _extract_gaps_items(lines: list[str], rel_memo: str) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    gaps_level: int | None = None
+
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        hm = _MD_HEADING_LINE_RE.match(line)
+        if hm:
+            lvl = len(hm.group(1))
+            title = _strip_inline_markdown(hm.group(2).strip())
+            if gaps_level is not None and lvl <= gaps_level:
+                gaps_level = None
+            if lvl >= 2 and _GAPS_HEADING_RE.fullmatch(title):
+                gaps_level = lvl
+            idx += 1
+            continue
+
+        if gaps_level is None:
+            idx += 1
+            continue
+        stripped = line.strip()
+        if not stripped or _HR_LINE_RE.match(stripped):
+            idx += 1
+            continue
+        item_body, next_idx, _ = _consume_wrapped_item(lines, idx)
+        if item_body:
+            items.append({"pointer": f"{rel_memo}:{idx + 1}", "text": item_body})
+        idx = next_idx
+    return items
+
+
+def _load_memo_ledger_sidecar(memo_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    sidecar = memo_path.with_suffix(".ledger.json")
+    if sidecar.is_symlink():
+        try:
+            if not sidecar.resolve().is_relative_to(memo_path.parent.resolve()):
+                return None, f"Ignoring unsafe ledger sidecar symlink {sidecar.name}."
+        except OSError as exc:
+            return None, f"Ignoring unreadable ledger sidecar {sidecar.name}: {exc}"
+    if not sidecar.is_file():
+        return None, None
+    try:
+        raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"Ignoring malformed ledger sidecar {sidecar.name}: {exc}"
+    if not isinstance(raw, dict):
+        return None, f"Ignoring invalid ledger sidecar {sidecar.name}: root must be a JSON object."
+
+    position = raw.get("position")
+    confidence = raw.get("confidence")
+    answers = raw.get("answers")
+    claims = raw.get("claims")
+    falsifiers = raw.get("falsifiers")
+    gaps = raw.get("gaps")
+
+    if "position" in raw:
+        if not isinstance(position, str) or not position.strip():
+            return None, f"Ignoring invalid ledger sidecar {sidecar.name}: 'position' must be a non-empty string."
+
+    norm_confidence = ""
+    if "confidence" in raw:
+        if not isinstance(confidence, str) or confidence.strip().lower() not in ("low", "medium", "high"):
+            return None, f"Ignoring invalid ledger sidecar {sidecar.name}: 'confidence' must be low, medium, or high."
+        norm_confidence = confidence.strip().lower()
+
+    norm_answers: dict[str, str] = {}
+    if "answers" in raw:
+        if not isinstance(answers, dict):
+            return None, f"Ignoring invalid ledger sidecar {sidecar.name}: 'answers' must be an object."
+        for k, v in answers.items():
+            if not isinstance(k, str) or not re.fullmatch(r"Q\d+", k.strip(), flags=re.IGNORECASE):
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: answer keys must match Q<n>."
+            if not isinstance(v, str) or not v.strip():
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: answer values must be non-empty strings."
+            norm_k = k.strip().upper()
+            if norm_k in norm_answers:
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: duplicate answer key '{norm_k}'."
+            norm_answers[norm_k] = v.strip()
+
+    norm_claims: list[dict[str, Any]] = []
+    if "claims" in raw:
+        if not isinstance(claims, list):
+            return None, f"Ignoring invalid ledger sidecar {sidecar.name}: 'claims' must be a list."
+        seen_cids: set[str] = set()
+        for item in claims:
+            if not isinstance(item, dict):
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: each claim must be an object."
+            raw_cid = item.get("id")
+            if not isinstance(raw_cid, str) or not re.fullmatch(r"C\d+", raw_cid.strip(), flags=re.IGNORECASE):
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: claim 'id' must match C<n>."
+            cid = raw_cid.strip().upper()
+            if cid in seen_cids:
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: duplicate claim id '{cid}'."
+            seen_cids.add(cid)
+
+            raw_text = item.get("text")
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: claim '{cid}' requires non-empty string 'text'."
+
+            raw_type = item.get("type")
+            if not isinstance(raw_type, str) or raw_type.strip().lower() not in ("fact", "estimate", "assumption", "judgment"):
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: claim '{cid}' has invalid 'type'."
+            ctype = raw_type.strip().lower()
+
+            raw_source = item.get("source")
+            if raw_source is not None and not isinstance(raw_source, str):
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: claim '{cid}' field 'source' must be a string or null."
+            raw_as_of = item.get("as_of")
+            if raw_as_of is not None and not isinstance(raw_as_of, str):
+                return None, f"Ignoring invalid ledger sidecar {sidecar.name}: claim '{cid}' field 'as_of' must be a string or null."
+
+            source_str = (raw_source or "").strip()
+            locs = [loc for _, loc in _extract_concrete_locators(source_str)]
+            if not locs and source_str and not _is_placeholder_phrase(source_str):
+                if _has_source_locator(source_str):
+                    locs = [source_str]
+            norm_claims.append({
+                "id": cid,
+                "types": [ctype],
+                "text": raw_text.strip(),
+                "source": source_str,
+                "as_of": (raw_as_of or "").strip(),
+                "locators": locs,
+                "grounded": bool(locs or (_has_source_locator(source_str) and not _is_placeholder_phrase(source_str))),
+            })
+
+    norm_falsifiers: list[str] = []
+    if "falsifiers" in raw:
+        if not isinstance(falsifiers, list) or not all(isinstance(x, str) and x.strip() for x in falsifiers):
+            return None, f"Ignoring invalid ledger sidecar {sidecar.name}: 'falsifiers' must be a list of non-empty strings."
+        norm_falsifiers = [x.strip() for x in falsifiers]
+
+    norm_gaps: list[str] = []
+    if "gaps" in raw:
+        if not isinstance(gaps, list) or not all(isinstance(x, str) and x.strip() for x in gaps):
+            return None, f"Ignoring invalid ledger sidecar {sidecar.name}: 'gaps' must be a list of non-empty strings."
+        norm_gaps = [x.strip() for x in gaps]
+
+    if not any((norm_answers, norm_claims, norm_falsifiers, norm_gaps)):
+        return None, f"Ignoring empty ledger sidecar {sidecar.name}: at least one substantive field is required."
+
+    return {
+        "path": str(sidecar.resolve()),
+        "position": position.strip() if isinstance(position, str) else "",
+        "confidence": norm_confidence,
+        "answers": norm_answers,
+        "claims": norm_claims,
+        "falsifiers": norm_falsifiers,
+        "gaps": norm_gaps,
+    }, None
+
+
+def _render_stage1_digest_md(digest: dict[str, Any]) -> str:
+    metrics = digest["metrics"]
+    source_id_by_locator = {
+        src["locator"]: f"S{idx}"
+        for idx, src in enumerate(digest["shared_sources"], start=1)
+    }
+    lines: list[str] = [
+        f"# Stage 1 Digest ({digest['run_id']})",
+        "",
+        "Chair guide: use this deterministic index to compare tracks across shared questions and sources; open full memos at `stage1/<slot>.md:<line>` on decisive cruxes, contradictions, and dissenting passages.",
+        "",
+        f"Stats: {metrics['accepted_slots']} slots | {metrics['full_memo_words']}w memos -> {metrics['digest_words']}w digest ({metrics['word_reduction_pct']}% reduction) | {metrics['unique_sources']} unique sources ({metrics['source_mentions']} mentions) | {metrics['claims_indexed']} claims | {metrics['dissent_items']} dissent/falsifiers | {metrics['gap_items']} gaps",
+        "",
+        "## Shared Question Join",
+    ]
+    def _fmt_pointer(item: dict[str, Any]) -> str:
+        if item.get("provenance") == "sidecar" and item.get("ledger_path"):
+            lpath = item["ledger_path"]
+            ptr = item["pointer"]
+            if ptr != lpath:
+                return f"sidecar `{lpath}`, prose `{ptr}`"
+            return f"sidecar `{lpath}`"
+        return f"`{item['pointer']}`"
+
+    if not digest["question_join"]:
+        lines.append("- None found.")
+    else:
+        for q_entry in digest["question_join"]:
+            q_label = f"{q_entry['id']}: {q_entry['question']}" if q_entry.get("question") else q_entry["id"]
+            lines.append(f"### {q_label}")
+            for ans in q_entry["answers"]:
+                lines.append(
+                    f"- {ans['slot_id']} ({ans['author_family']}, {_fmt_pointer(ans)}): {ans['snippet']}"
+                )
+            if q_entry.get("missing_slots"):
+                lines.append(f"- Missing: {', '.join(q_entry['missing_slots'])}")
+    lines.append("")
+
+    lines.append("## Shared Sources")
+    if not digest["shared_sources"]:
+        lines.append("- None extracted.")
+    else:
+        grouped_file_refs: dict[str, tuple[list[str], set[str]]] = {}
+        for idx, src in enumerate(digest["shared_sources"], start=1):
+            is_single_file_ref = (
+                src["kind"] == "file_line"
+                and len(src["cited_by"]) == 1
+                and int(src["mention_count"]) == 1
+                and ":" in src["locator"]
+            )
+            if is_single_file_ref:
+                fpath, lspec = src["locator"].rsplit(":", 1)
+                lspecs, slots = grouped_file_refs.setdefault(fpath, ([], set()))
+                if lspec not in lspecs:
+                    lspecs.append(lspec)
+                slots.update(src["cited_by"])
+                continue
+            lines.append(
+                f"- S{idx}: {src['locator']} (cited by: {', '.join(src['cited_by'])}; {src['mention_count']}x)"
+            )
+        for fpath in sorted(grouped_file_refs):
+            lspecs, slots = grouped_file_refs[fpath]
+            lines.append(
+                f"- {fpath}: lines {', '.join(lspecs)} (cited by: {', '.join(sorted(slots))})"
+            )
+    lines.append("")
+
+    lines.append("## Claims Index")
+    if not digest["claims"]:
+        lines.append("- None extracted.")
+    else:
+        for claim in digest["claims"]:
+            type_str = "/".join(claim["types"]) if claim["types"] else "untyped"
+            g_str = "grounded" if claim["grounded"] else "ungrounded"
+            s_refs = [
+                source_id_by_locator[loc]
+                for loc in claim["locators"]
+                if loc in source_id_by_locator
+                and any(
+                    s["locator"] == loc
+                    and not (s["kind"] == "file_line" and len(s["cited_by"]) == 1 and int(s["mention_count"]) == 1)
+                    for s in digest["shared_sources"]
+                )
+            ]
+            meta = f"{type_str}, {g_str}" + (f", {','.join(s_refs)}" if s_refs else "")
+            lines.append(
+                f"- {claim['slot_id']} {claim['id']} [{meta}] ({_fmt_pointer(claim)}): {claim['summary']}"
+            )
+    lines.append("")
+
+    lines.append("## Dissent, Rivals & Falsifiers (Verbatim)")
+    if not digest["dissent_and_falsifiers"]:
+        lines.append("- None extracted.")
+    else:
+        for item in digest["dissent_and_falsifiers"]:
+            lines.append(
+                f"- {item['slot_id']} ({item['author_family']}, {_fmt_pointer(item)}): {item['text']}"
+            )
+    lines.append("")
+
+    lines.append("## Gaps (Verbatim)")
+    if not digest["gaps"]:
+        lines.append("- None extracted.")
+    else:
+        for item in digest["gaps"]:
+            lines.append(
+                f"- {item['slot_id']} ({item['author_family']}, {_fmt_pointer(item)}): {item['text']}"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _validate_stage1_digest_targets(rdir: Path) -> tuple[Path, Path]:
+    stage1_dir = rdir / "stage1"
+    if stage1_dir.is_symlink():
+        raise CouncilError(f"Refusing to write digest through symlinked Stage 1 directory: {stage1_dir}")
+    if stage1_dir.exists():
+        if not stage1_dir.is_dir():
+            raise CouncilError(f"Stage 1 path is not a directory: {stage1_dir}")
+        if not stage1_dir.resolve().is_relative_to(rdir):
+            raise CouncilError(f"Stage 1 directory escapes run directory: {stage1_dir}")
+    digest_json = stage1_dir / "digest.json"
+    digest_md = stage1_dir / "digest.md"
+    for target in (digest_json, digest_md):
+        if target.is_symlink():
+            raise CouncilError(f"Refusing to write digest to symlink target: {target}")
+        if target.exists() and target.is_dir():
+            raise CouncilError(f"Refusing to overwrite directory at digest target: {target}")
+    return digest_json, digest_md
+
+
+def build_stage1_digest(run_dir: Path, *, allow_incomplete: bool = False) -> dict[str, Any]:
+    rdir = run_dir.expanduser().resolve()
+    state = load_run_state(rdir)
+    stage_now = str(state.get("stage") or "stage0_planned")
+    if stage_now in ("stopped", "aborted"):
+        raise CouncilError(
+            f"Cannot build Stage 1 digest for run '{state.get('run_id')}' in terminal stage '{stage_now}'."
+        )
+    digest_json_path, digest_md_path = _validate_stage1_digest_targets(rdir)
+
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    brief_spec = plan.get("brief_spec") if isinstance(plan.get("brief_spec"), dict) else {}
+    raw_shared_q = brief_spec.get("shared_questions") if isinstance(brief_spec.get("shared_questions"), list) else []
+    depth = str(plan.get("depth") or "standard")
+    freshness = str(plan.get("freshness") or "recent")
+
+    accepted: list[tuple[str, dict[str, Any], Path, dict[str, Any]]] = []
+    pending_blind_hosts: list[str] = []
+    ready_families: set[str] = set()
+
+    for sid, entry in sorted((state.get("slots") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        status_low = str(entry.get("status") or "pending").lower()
+        if status_low == "dropped":
+            continue
+        check = _slot_is_quorum_eligible(
+            entry,
+            shared_questions=raw_shared_q or None,
+            depth=depth,
+            freshness=freshness,
+        )
+        if check.quorum_eligible and entry.get("memo_path"):
+            mpath = Path(entry["memo_path"]).resolve()
+            accepted.append((sid, entry, mpath, check.validation))
+            fam = entry.get("author_family")
+            if fam:
+                ready_families.add(str(fam))
+        elif entry.get("is_host") and entry.get("blind", True):
+            pending_blind_hosts.append(sid)
+
+    if not accepted:
+        raise CouncilError("No eligible Stage 1 memos found on disk to digest.")
+
+    if not allow_incomplete:
+        if pending_blind_hosts:
+            raise CouncilError(
+                f"Blindness guard: host slot(s) {', '.join(pending_blind_hosts)} do not have an eligible Stage 1 memo on disk yet. "
+                "Write the blind host memo first or pass --allow-incomplete."
+            )
+        quorum = plan.get("quorum") or {"min_memos": 1, "min_families": 1}
+        min_memos = int(quorum.get("min_memos", 1))
+        min_fams = int(quorum.get("min_families", 1))
+        if len(accepted) < min_memos or len(ready_families) < min_fams:
+            raise CouncilError(
+                f"Stage 1 quorum not yet met ({len(accepted)}/{min_memos} memos, {len(ready_families)}/{min_fams} families). "
+                "Wait for quorum or pass --allow-incomplete."
+            )
+
+    q_text_by_id: dict[str, str] = {}
+    qids: list[str] = []
+    for idx, item in enumerate(raw_shared_q, start=1):
+        raw_s = str(item or "").strip()
+        m_q = re.match(r"^(Q\d+)\b[\s:\u2014\u2013-]*(.*)$", raw_s, flags=re.IGNORECASE)
+        qid = m_q.group(1).upper() if m_q else f"Q{idx}"
+        qbody = m_q.group(2).strip() if m_q else raw_s
+        if qid not in qids:
+            qids.append(qid)
+        if qbody:
+            q_text_by_id[qid] = qbody
+
+    slot_texts: dict[str, tuple[str, list[str], str, dict[str, Any] | None]] = {}
+    ledger_sources: dict[str, str] = {}
+    warnings: list[str] = []
+    full_memo_words = 0
+
+    for sid, entry, mpath, mval in accepted:
+        text = mpath.read_text(encoding="utf-8", errors="replace")
+        full_memo_words += int(mval["word_count"])
+        try:
+            rel_memo = mpath.relative_to(rdir).as_posix()
+        except ValueError:
+            rel_memo = f"stage1/{mpath.name}"
+        sidecar, warn = _load_memo_ledger_sidecar(mpath)
+        if warn:
+            warnings.append(warn)
+        ledger_sources[sid] = "sidecar" if sidecar is not None else "prose"
+        slot_texts[sid] = (text, text.splitlines(), rel_memo, sidecar)
+
+    if not qids:
+        discovered_q: set[str] = set()
+        for text, _, _, sidecar in slot_texts.values():
+            for m_q in re.finditer(r"(?<![A-Za-z0-9])(Q\d+)(?![A-Za-z0-9])", text, flags=re.IGNORECASE):
+                discovered_q.add(m_q.group(1).upper())
+            if sidecar is not None:
+                for qk in sidecar["answers"]:
+                    if re.fullmatch(r"Q\d+", qk):
+                        discovered_q.add(qk)
+        qids = sorted(discovered_q, key=lambda q: (int(q[1:]), q))
+
+    answers_by_qid: dict[str, list[dict[str, Any]]] = {qid: [] for qid in qids}
+    missing_by_qid: dict[str, list[str]] = {qid: [] for qid in qids}
+    claims_out: list[dict[str, Any]] = []
+    dissent_out: list[dict[str, Any]] = []
+    gaps_out: list[dict[str, Any]] = []
+    source_agg: dict[str, dict[str, Any]] = {}
+    source_mentions = 0
+
+    def register_source(kind: str, locator: str, sid: str) -> None:
+        nonlocal source_mentions
+        source_mentions += 1
+        rec = source_agg.get(locator)
+        if rec is None:
+            rec = {"locator": locator, "kind": kind, "cited_by": [sid], "mention_count": 1}
+            source_agg[locator] = rec
+        else:
+            rec["mention_count"] += 1
+            if sid not in rec["cited_by"]:
+                rec["cited_by"].append(sid)
+
+    for sid, entry, mpath, _ in accepted:
+        afam = str(entry.get("author_family") or "unknown")
+        text, lines, rel_memo, sidecar = slot_texts[sid]
+        rel_ledger = Path(rel_memo).with_suffix(".ledger.json").as_posix()
+
+        for kind, loc in _extract_concrete_locators(text):
+            register_source(kind, loc, sid)
+
+        prose_q = _extract_question_answers(lines, rel_memo, qids)
+        for qid in qids:
+            if sidecar is not None and qid in sidecar["answers"]:
+                ptr = prose_q[qid]["pointer"] if qid in prose_q else rel_ledger
+                snippet = _first_sentences(sidecar["answers"][qid], max_sentences=2, max_words=45)
+                answers_by_qid[qid].append({
+                    "slot_id": sid,
+                    "author_family": afam,
+                    "pointer": ptr,
+                    "provenance": "sidecar",
+                    "ledger_path": rel_ledger,
+                    "snippet": snippet,
+                })
+            elif qid in prose_q:
+                answers_by_qid[qid].append({
+                    "slot_id": sid,
+                    "author_family": afam,
+                    "pointer": prose_q[qid]["pointer"],
+                    "provenance": "prose",
+                    "snippet": prose_q[qid]["snippet"],
+                })
+            else:
+                missing_by_qid[qid].append(sid)
+
+        prose_claims = _parse_claim_entries(text)
+        prose_claim_by_id = {c["id"]: c for c in prose_claims}
+        if sidecar is not None and sidecar["claims"]:
+            seen_cids: set[str] = set()
+            for sc in sidecar["claims"]:
+                cid = sc["id"]
+                seen_cids.add(cid)
+                pc = prose_claim_by_id.get(cid)
+                line_no = pc["line_no"] if pc else None
+                ptr = f"{rel_memo}:{line_no}" if line_no else rel_ledger
+                locs = list(sc["locators"])
+                for kind, loc in _extract_concrete_locators(sc["source"]):
+                    if loc not in source_agg or sid not in source_agg[loc]["cited_by"]:
+                        register_source(kind, loc, sid)
+                if pc:
+                    for loc in pc["locators"]:
+                        if loc not in locs:
+                            locs.append(loc)
+                claims_out.append({
+                    "slot_id": sid,
+                    "author_family": afam,
+                    "id": cid,
+                    "types": sc["types"] or (pc["types"] if pc else []),
+                    "line": line_no,
+                    "pointer": ptr,
+                    "provenance": "sidecar",
+                    "ledger_path": rel_ledger,
+                    "summary": _first_sentences(sc["text"], max_sentences=1, max_words=18),
+                    "locators": locs,
+                    "grounded": bool(sc["grounded"] or (pc["grounded"] if pc else False)),
+                })
+            for pc in prose_claims:
+                if pc["id"] not in seen_cids:
+                    claims_out.append({
+                        "slot_id": sid,
+                        "author_family": afam,
+                        "id": pc["id"],
+                        "types": pc["types"],
+                        "line": pc["line_no"],
+                        "pointer": f"{rel_memo}:{pc['line_no']}",
+                        "provenance": "prose",
+                        "summary": pc["summary"],
+                        "locators": pc["locators"],
+                        "grounded": pc["grounded"],
+                    })
+        else:
+            for pc in prose_claims:
+                claims_out.append({
+                    "slot_id": sid,
+                    "author_family": afam,
+                    "id": pc["id"],
+                    "types": pc["types"],
+                    "line": pc["line_no"],
+                    "pointer": f"{rel_memo}:{pc['line_no']}",
+                    "provenance": "prose",
+                    "summary": pc["summary"],
+                    "locators": pc["locators"],
+                    "grounded": pc["grounded"],
+                })
+
+        prose_dissent = _extract_dissent_and_falsifiers(lines, rel_memo)
+        seen_dissent_texts: set[str] = set()
+        for item in prose_dissent:
+            seen_dissent_texts.add(item["text"].lower())
+            dissent_out.append({
+                "slot_id": sid,
+                "author_family": afam,
+                "pointer": item["pointer"],
+                "provenance": "prose",
+                "text": item["text"],
+            })
+        if sidecar is not None:
+            for fals in sidecar["falsifiers"]:
+                if fals.lower() not in seen_dissent_texts:
+                    seen_dissent_texts.add(fals.lower())
+                    dissent_out.append({
+                        "slot_id": sid,
+                        "author_family": afam,
+                        "pointer": rel_ledger,
+                        "provenance": "sidecar",
+                        "ledger_path": rel_ledger,
+                        "text": fals,
+                    })
+
+        prose_gaps = _extract_gaps_items(lines, rel_memo)
+        seen_gap_texts: set[str] = set()
+        for item in prose_gaps:
+            seen_gap_texts.add(item["text"].lower())
+            gaps_out.append({
+                "slot_id": sid,
+                "author_family": afam,
+                "pointer": item["pointer"],
+                "provenance": "prose",
+                "text": item["text"],
+            })
+        if sidecar is not None:
+            for gap_item in sidecar["gaps"]:
+                if gap_item.lower() not in seen_gap_texts:
+                    seen_gap_texts.add(gap_item.lower())
+                    gaps_out.append({
+                        "slot_id": sid,
+                        "author_family": afam,
+                        "pointer": rel_ledger,
+                        "provenance": "sidecar",
+                        "ledger_path": rel_ledger,
+                        "text": gap_item,
+                    })
+
+    shared_sources = sorted(
+        source_agg.values(),
+        key=lambda rec: (-len(rec["cited_by"]), -rec["mention_count"], rec["locator"]),
+    )
+    question_join = [
+        {
+            "id": qid,
+            "question": q_text_by_id.get(qid, ""),
+            "answers": answers_by_qid[qid],
+            "missing_slots": missing_by_qid[qid],
+        }
+        for qid in qids
+    ]
+
+    digest_json_path, digest_md_path = _validate_stage1_digest_targets(rdir)
+
+    digest: dict[str, Any] = {
+        "run_id": state.get("run_id"),
+        "plan_revision": int(state.get("plan_revision") or 1),
+        "accepted_slots": [sid for sid, _, _, _ in accepted],
+        "ledger_sources": ledger_sources,
+        "question_join": question_join,
+        "claims": claims_out,
+        "shared_sources": shared_sources,
+        "dissent_and_falsifiers": dissent_out,
+        "gaps": gaps_out,
+        "warnings": warnings,
+        "metrics": {
+            "full_memo_words": full_memo_words,
+            "digest_words": 0,
+            "word_reduction_pct": 0.0,
+            "accepted_slots": len(accepted),
+            "source_mentions": source_mentions,
+            "unique_sources": len(shared_sources),
+            "claims_indexed": len(claims_out),
+            "dissent_items": len(dissent_out),
+            "gap_items": len(gaps_out),
+        },
+        "digest_json_path": str(digest_json_path),
+        "digest_md_path": str(digest_md_path),
+    }
+
+    md_first = _render_stage1_digest_md(digest)
+    digest_words = len(_WORD_TOKEN_RE.findall(md_first))
+    digest["metrics"]["digest_words"] = digest_words
+    digest["metrics"]["word_reduction_pct"] = (
+        round((1.0 - digest_words / full_memo_words) * 100.0, 1)
+        if full_memo_words > 0
+        else 0.0
+    )
+    md_final = _render_stage1_digest_md(digest)
+    final_words = len(_WORD_TOKEN_RE.findall(md_final))
+    if final_words != digest_words:
+        digest["metrics"]["digest_words"] = final_words
+        digest["metrics"]["word_reduction_pct"] = (
+            round((1.0 - final_words / full_memo_words) * 100.0, 1)
+            if full_memo_words > 0
+            else 0.0
+        )
+        md_final = _render_stage1_digest_md(digest)
+
+    save_json_atomic(digest_json_path, digest)
+    _write_text_atomic(digest_md_path, md_final)
+    return digest
 
 
 def _memo_validation_result(
@@ -8373,7 +9620,20 @@ def cmd_roles(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def cmd_presets(args: argparse.Namespace) -> dict[str, Any]:
+    return {"presets": list_presets()}
+
+
+def cmd_digest(args: argparse.Namespace) -> dict[str, Any]:
+    return build_stage1_digest(
+        Path(args.run_dir).expanduser().resolve(),
+        allow_incomplete=args.allow_incomplete,
+    )
+
+
 def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
+    if args.preset and args.brief_file:
+        raise CouncilError("Cannot pass both --preset and --brief-file; choose one.")
     catalog = discover_live(args.orca_cli, args.worktree)
     cfg = load_config(strict=True)
     brief_spec: dict[str, Any] | None = None
@@ -8402,6 +9662,7 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
         chair=args.chair,
         chair_effort=args.chair_effort,
         brief_spec=brief_spec,
+        preset=args.preset,
         max_extra_dispatches=args.max_extra_dispatches,
     )
     if args.out:
@@ -8413,6 +9674,12 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     if args.run_cmd == "init":
+        if args.preset and args.brief_file:
+            raise CouncilError("Cannot pass both --preset and --brief-file; choose one.")
+        if args.preset and args.plan_file:
+            raise CouncilError("Cannot combine --preset with --plan-file.")
+        if args.preset and not args.host_agent:
+            raise CouncilError("--preset requires --host-agent for inline planning in `run init`.")
         plan_obj: dict[str, Any] | None = None
         override_extra: int | None = args.max_extra_dispatches
         if args.plan_file:
@@ -8447,6 +9714,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
                 chair=args.chair,
                 chair_effort=args.chair_effort,
                 brief_spec=brief_spec,
+                preset=args.preset,
                 max_extra_dispatches=(
                     DEFAULT_MAX_EXTRA_DISPATCHES
                     if args.max_extra_dispatches is None
@@ -9022,12 +10290,18 @@ def build_parser() -> argparse.ArgumentParser:
     roles_p.add_argument("--used-families", default=None, help="Comma-separated families already used in this exchange (for participant-aware challenge)")
     roles_p.add_argument("--challenged-family", default=None, help="Family of the challenged speaker (for challenge)")
 
+    sub.add_parser("presets", help="List bundled and user-overridden Stage 0 lens presets")
+
+    dig_p = sub.add_parser("digest", help="Build deterministic post-Stage-1 claim/question digest without mutating state.json")
+    dig_p.add_argument("--run-dir", required=True)
+    dig_p.add_argument("--allow-incomplete", action="store_true", help="Allow building digest before quorum or host blind memo finishes")
+
     plan_p = sub.add_parser("plan", help="Generate a dynamic, task-driven Research workflow plan (N slots, quorum, optional critique)")
     plan_p.add_argument("--host-agent", required=True)
     plan_p.add_argument("--host-model", default=None)
     plan_p.add_argument("--host-effort", default=None)
-    plan_p.add_argument("--topology", choices=TOPOLOGIES, default="hybrid")
-    plan_p.add_argument("--depth", choices=DEPTHS, default="standard")
+    plan_p.add_argument("--topology", choices=TOPOLOGIES, default=None)
+    plan_p.add_argument("--depth", choices=DEPTHS, default=None)
     plan_p.add_argument("--stakes", choices=STAKES_LEVELS, default=None, help="Decision stakes (low|medium|high); scales rigor tier")
     plan_p.add_argument("--freshness", choices=FRESHNESS_LEVELS, default=None, help="Evidence freshness requirement (static|recent|live)")
     plan_p.add_argument("--slots", type=int, default=None, help=f"Dynamic number of Stage 1 slots (1-{MAX_RESEARCH_SLOTS}; defaults to brief lenses count or 2)")
@@ -9040,6 +10314,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_p.add_argument("--chair", default=None)
     plan_p.add_argument("--chair-effort", default=None)
     plan_p.add_argument("--brief-file", default=None, help="Optional Stage 0 brief/lens JSON spec to validate and bind to slots")
+    plan_p.add_argument("--preset", default=None, help="Named Stage 0 lens preset (mutually exclusive with --brief-file)")
     plan_p.add_argument("--max-extra-dispatches", type=int, default=DEFAULT_MAX_EXTRA_DISPATCHES, help="Reserve for optional retries, continuations, crux challenge, or unreserved audits (default: 2)")
     plan_p.add_argument("--out", default=None, help="Write plan JSON to this path")
 
@@ -9055,8 +10330,8 @@ def build_parser() -> argparse.ArgumentParser:
     r_init.add_argument("--host-agent", default=None, help="Optional inline planning host agent (avoids /tmp plan file)")
     r_init.add_argument("--host-model", default=None)
     r_init.add_argument("--host-effort", default=None)
-    r_init.add_argument("--topology", choices=TOPOLOGIES, default="hybrid")
-    r_init.add_argument("--depth", choices=DEPTHS, default="standard")
+    r_init.add_argument("--topology", choices=TOPOLOGIES, default=None)
+    r_init.add_argument("--depth", choices=DEPTHS, default=None)
     r_init.add_argument("--stakes", choices=STAKES_LEVELS, default=None)
     r_init.add_argument("--freshness", choices=FRESHNESS_LEVELS, default=None)
     r_init.add_argument("--slots", type=int, default=None)
@@ -9069,6 +10344,7 @@ def build_parser() -> argparse.ArgumentParser:
     r_init.add_argument("--chair", default=None)
     r_init.add_argument("--chair-effort", default=None)
     r_init.add_argument("--brief-file", default=None)
+    r_init.add_argument("--preset", default=None, help="Named Stage 0 lens preset (mutually exclusive with --brief-file)")
     r_init.add_argument("--max-extra-dispatches", type=int, default=None, help="Reserve for optional retries, continuations, crux challenge, or unreserved audits (default: 2 unless set by --plan-file)")
 
     r_rec = run_sub.add_parser("record", help="Atomically update run state (stage, slot task/dispatch IDs, memo/receipt paths)")
@@ -9232,6 +10508,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise CouncilError(f"Unknown config subcommand: {args.config_cmd}")
         elif args.cmd == "roles":
             result = cmd_roles(args)
+        elif args.cmd == "presets":
+            result = cmd_presets(args)
+        elif args.cmd == "digest":
+            result = cmd_digest(args)
         elif args.cmd == "plan":
             result = cmd_plan(args)
         elif args.cmd == "run":

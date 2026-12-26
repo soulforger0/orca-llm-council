@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -5360,6 +5361,869 @@ class TestCouncil(unittest.TestCase):
             nxt_s2 = council.inspect_run_next(rdir)
             self.assertEqual(nxt_s2["action"], "ingest_pending_receipts")
             self.assertIn(f"critique:{s2_cid}:unrecorded_receipt", nxt_s2["blockers"])
+
+    def test_digest_joins_questions_deduplicates_sources_preserves_dissent_and_is_idempotent(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=3,
+            brief_spec={
+                "shared_questions": [
+                    "Q1: What is the baseline throughput?",
+                    "Q2: What breaks under load?",
+                    "Q3: What flips the choice?",
+                ]
+            },
+        )
+        host_slot = next(sl["slot_id"] for sl in plan["slots"] if sl["is_host"])
+        ext_slots = [sl["slot_id"] for sl in plan["slots"] if not sl["is_host"]]
+        parser = council.build_parser()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="digest-behavior",
+                question="Compare storage paths",
+                plan=plan,
+                orca_run_id="run_dig",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+
+            with self.assertRaises(council.CouncilError):
+                council.build_stage1_digest(rdir)
+            with self.assertRaises(council.CouncilError):
+                council.build_stage1_digest(rdir, allow_incomplete=True)
+
+            memo_ext_1 = (
+                "# Track One\n\n"
+                "- **C1 (fact):** Baseline ingest reaches 20M events per day on 2026-12-26 "
+                "(https://docs.example.org/storage/bench#latency., src/store/engine.py:42-60).\n"
+                "- **C2 (judgment):** Partition pruning keeps latency predictable for recent windows "
+                "(https://docs.example.org/storage/bench?utm_source=test).\n\n"
+                "## Shared Decision Questions\n"
+                "- **Q1:** Throughput stays above 20M daily rows with monthly partitions.\n"
+                "- **Q2:** Cross-quarter joins spill memory past 90 days.\n"
+                "- **Q3:** Sustained p99 above 400 ms flips the recommendation.\n\n"
+                "## Strongest Rival Case\n"
+                "- Counter-case: operational overhead of dual stores may exceed query savings.\n\n"
+                "## Gaps\n"
+                "- No live cluster trace from Q4 traffic spikes was available.\n"
+            )
+            memo_ext_2 = (
+                "# Track Two\n\n"
+                "- **C1 (fact):** Merge compaction stalls occur at 18M rows per day on 2026-12-26 "
+                "(https://docs.example.org/storage/bench/, src/store/engine.py:42\u201360).\n"
+                "- **C2 (estimate):** Memory overhead doubles during background merges "
+                "(https://notes.example.org/compaction-report).\n\n"
+                "## Shared Decision Questions\n"
+                "- **Q1:** Peak throughput drops when merges overlap ingestion.\n"
+                "- **Q2:** Late updates break strict read-after-write guarantees.\n"
+                "- **Q3:** Zero duplicate billing rows in a 14-day replay falsifies the objection.\n\n"
+                "## Strongest Rival Case & Falsifier\n"
+                "- Minority objection: ReplacingMergeTree merges drop strict billing idempotency on late mutations.\n"
+                "- Observable falsifier: 14-day shadow replay showing zero duplicate-row drift under FINAL queries withdraws this objection.\n\n"
+                "## Gaps\n"
+                "- Billing replay traces could not be accessed from this environment.\n"
+            )
+            memo_host = (
+                "# Host Blind Track\n\n"
+                "- **C1 (fact):** Backup restore takes 12 minutes on 2026-12-26 "
+                "(https://docs.example.org/storage/bench).\n\n"
+                "## Q1\n"
+                "Restore tests confirm baseline throughput meets SLA.\n\n"
+                "## Q2\n"
+                "Replication lag climbs during bulk backfills.\n\n"
+                "## Q3\n"
+                "Automated backfill throttling below 50 ms lag resolves the concern.\n\n"
+                "## Strongest Rival\n"
+                "- Rival view: simpler read replicas avoid a full engine migration.\n\n"
+                "## Gaps\n"
+                "- DR failover timing was estimated from staging rather than production.\n"
+            )
+
+            Path(state["slots"][ext_slots[0]]["memo_path"]).write_text(memo_ext_1, encoding="utf-8")
+            Path(state["slots"][ext_slots[1]]["memo_path"]).write_text(memo_ext_2, encoding="utf-8")
+            council.record_run_update(rdir, slot_id=ext_slots[0], status="succeeded")
+            council.record_run_update(rdir, slot_id=ext_slots[1], status="succeeded")
+
+            with self.assertRaises(council.CouncilError):
+                council.build_stage1_digest(rdir)
+
+            partial_dig = council.build_stage1_digest(rdir, allow_incomplete=True)
+            self.assertEqual(partial_dig["accepted_slots"], sorted(ext_slots))
+
+            host_mpath = Path(state["slots"][host_slot]["memo_path"])
+            host_mpath.write_text(memo_host, encoding="utf-8")
+            council.record_run_update(rdir, slot_id=host_slot, status="succeeded")
+
+            sidecar_path = Path(state["slots"][ext_slots[0]]["memo_path"]).with_suffix(".ledger.json")
+            sidecar_path.write_text(
+                json.dumps({
+                    "position": "Sidecar summary position",
+                    "answers": {
+                        "Q1": "Sidecar Q1 answer: 20M daily rows sustained.",
+                        "Q2": "Sidecar Q2 answer: 90-day joins spill memory.",
+                        "Q3": "Sidecar Q3 answer: p99 over 400 ms flips decision.",
+                    },
+                    "claims": [
+                        {
+                            "id": "C1",
+                            "text": "Baseline ingest reaches 20M events per day.",
+                            "type": "fact",
+                            "source": "https://docs.example.org/storage/bench#section2",
+                            "as_of": "2026-12-26",
+                        }
+                    ],
+                    "falsifiers": ["Sidecar falsifier: memory pressure drops below 40% after indexing."],
+                    "gaps": ["Sidecar gap: multi-region latency not measured."],
+                }),
+                encoding="utf-8",
+            )
+            bad_sidecar_path = host_mpath.with_suffix(".ledger.json")
+            bad_sidecar_path.write_text("{not valid json", encoding="utf-8")
+
+            state_path = council.run_state_path(rdir)
+            state_before = state_path.read_bytes()
+            state_obj_before = council.load_run_state(rdir)
+
+            dig1 = council.cmd_digest(parser.parse_args(["digest", "--run-dir", str(rdir)]))
+            state_after = state_path.read_bytes()
+            self.assertEqual(state_before, state_after)
+            self.assertEqual(council.load_run_state(rdir)["state_revision"], state_obj_before["state_revision"])
+            self.assertEqual(council.load_run_state(rdir)["stage"], state_obj_before["stage"])
+
+            self.assertEqual(dig1["ledger_sources"][ext_slots[0]], "sidecar")
+            self.assertEqual(dig1["ledger_sources"][ext_slots[1]], "prose")
+            self.assertEqual(dig1["ledger_sources"][host_slot], "prose")
+            self.assertTrue(any("malformed ledger sidecar" in w.lower() for w in dig1["warnings"]))
+
+            q_by_id = {q["id"]: q for q in dig1["question_join"]}
+            self.assertEqual(sorted(q_by_id.keys()), ["Q1", "Q2", "Q3"])
+            for qid in ("Q1", "Q2", "Q3"):
+                self.assertEqual(q_by_id[qid]["missing_slots"], [])
+                self.assertEqual(len(q_by_id[qid]["answers"]), 3)
+                for ans in q_by_id[qid]["answers"]:
+                    self.assertRegex(ans["pointer"], r"^stage1/slot-\d+\.md:\d+$")
+
+            src_by_loc = {s["locator"]: s for s in dig1["shared_sources"]}
+            self.assertIn("https://docs.example.org/storage/bench", src_by_loc)
+            self.assertEqual(
+                sorted(src_by_loc["https://docs.example.org/storage/bench"]["cited_by"]),
+                sorted(state["slots"].keys()),
+            )
+            self.assertIn("src/store/engine.py:42-60", src_by_loc)
+            self.assertEqual(
+                sorted(src_by_loc["src/store/engine.py:42-60"]["cited_by"]),
+                sorted(ext_slots),
+            )
+            self.assertGreater(dig1["metrics"]["source_mentions"], dig1["metrics"]["unique_sources"])
+
+            dissent_texts = [d["text"] for d in dig1["dissent_and_falsifiers"]]
+            self.assertTrue(any("ReplacingMergeTree merges drop strict billing idempotency" in t for t in dissent_texts))
+            self.assertTrue(any("14-day shadow replay showing zero duplicate-row drift" in t for t in dissent_texts))
+            self.assertTrue(any("Sidecar falsifier: memory pressure drops below 40%" in t for t in dissent_texts))
+
+            gap_texts = [g["text"] for g in dig1["gaps"]]
+            self.assertTrue(any("Billing replay traces could not be accessed" in t for t in gap_texts))
+            self.assertTrue(any("DR failover timing was estimated from staging" in t for t in gap_texts))
+            self.assertTrue(any("Sidecar gap: multi-region latency not measured." in t for t in gap_texts))
+
+            json_bytes_1 = Path(dig1["digest_json_path"]).read_bytes()
+            md_bytes_1 = Path(dig1["digest_md_path"]).read_bytes()
+            dig2 = council.build_stage1_digest(rdir)
+            self.assertEqual(dig1, dig2)
+            self.assertEqual(json_bytes_1, Path(dig2["digest_json_path"]).read_bytes())
+            self.assertEqual(md_bytes_1, Path(dig2["digest_md_path"]).read_bytes())
+
+            council.record_run_update(rdir, stage="stopped", note="Operator stopped")
+            with self.assertRaises(council.CouncilError):
+                council.build_stage1_digest(rdir)
+            with self.assertRaises(council.CouncilError):
+                council.build_stage1_digest(rdir, allow_incomplete=True)
+
+            council.record_run_update(rdir, stage="aborted", allow_reopen=True, note="Aborted")
+            with self.assertRaises(council.CouncilError):
+                council.build_stage1_digest(rdir, allow_incomplete=True)
+
+    def test_presets_list_load_override_and_reject_path_traversal(self) -> None:
+        parser = council.build_parser()
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+
+        with tempfile.TemporaryDirectory() as home_tmp:
+            with mock.patch.dict(os.environ, {"ORCA_COUNCIL_HOME": home_tmp}):
+                listed = council.cmd_presets(parser.parse_args(["presets"]))["presets"]
+                by_name = {p["name"]: p for p in listed}
+                self.assertEqual(
+                    sorted(by_name.keys()),
+                    ["architecture-tradeoff", "deep-research", "postmortem", "vendor-compare"],
+                )
+                for name in ("architecture-tradeoff", "deep-research", "postmortem", "vendor-compare"):
+                    self.assertEqual(by_name[name]["source"], "bundled")
+                self.assertEqual(by_name["vendor-compare"]["topology"], "tracks")
+                self.assertEqual(len(by_name["vendor-compare"]["lens_ids"]), 3)
+                self.assertEqual(by_name["postmortem"]["topology"], "hypotheses")
+                self.assertEqual(by_name["postmortem"]["stakes"], "high")
+                self.assertEqual(by_name["architecture-tradeoff"]["freshness"], "static")
+
+                for bad_name in ("../etc/passwd", "foo/bar", "a\\b", "", "UpperCase", ".."):
+                    with self.assertRaises(council.CouncilError):
+                        council.load_preset(bad_name)
+
+                override_dir = Path(home_tmp) / "orca-council" / "presets"
+                override_dir.mkdir(parents=True, exist_ok=True)
+                override_payload = {
+                    "name": "deep-research",
+                    "description": "User-overridden deep research preset",
+                    "topology": "tracks",
+                    "depth": "deep",
+                    "stakes": "high",
+                    "freshness": "live",
+                    "shared_questions": ["Q1: Custom override question?"],
+                    "lenses": [
+                        {
+                            "id": "custom-primary",
+                            "question": "Custom primary lens question",
+                            "sources": "Custom source A",
+                            "method": "Custom method A",
+                            "exclusions": "Custom exclusion A",
+                        },
+                        {
+                            "id": "custom-counter",
+                            "question": "Custom counter lens question",
+                            "sources": "Custom source B",
+                            "method": "Custom method B",
+                            "exclusions": "Custom exclusion B",
+                        },
+                    ],
+                }
+                (override_dir / "deep-research.json").write_text(
+                    json.dumps(override_payload, indent=2), encoding="utf-8"
+                )
+
+                listed_after = {p["name"]: p for p in council.list_presets()}
+                self.assertEqual(listed_after["deep-research"]["source"], "user")
+                self.assertEqual(listed_after["deep-research"]["topology"], "tracks")
+                self.assertEqual(listed_after["deep-research"]["lens_ids"], ["custom-primary", "custom-counter"])
+
+                with mock.patch.object(council, "discover_live", return_value=self.catalog), \
+                     mock.patch.object(council, "load_config", return_value=cfg):
+                    plan_default = council.cmd_plan(parser.parse_args([
+                        "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                        "--preset", "vendor-compare",
+                    ]))
+                    self.assertEqual(plan_default["topology"], "tracks")
+                    self.assertEqual(plan_default["depth"], "standard")
+                    self.assertEqual(plan_default["stakes"], "medium")
+                    self.assertEqual(plan_default["freshness"], "recent")
+                    self.assertEqual(len(plan_default["slots"]), 3)
+                    self.assertEqual(plan_default["preset"]["name"], "vendor-compare")
+                    self.assertEqual(plan_default["preset"]["source"], "bundled")
+
+                    plan_override = council.cmd_plan(parser.parse_args([
+                        "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                        "--preset", "postmortem", "--topology", "panel", "--depth", "deep",
+                        "--slots", "2",
+                    ]))
+                    self.assertEqual(plan_override["topology"], "panel")
+                    self.assertEqual(plan_override["depth"], "deep")
+                    self.assertEqual(plan_override["stakes"], "high")
+                    self.assertEqual(len(plan_override["slots"]), 2)
+                    self.assertEqual(
+                        [s["lens"]["id"] for s in plan_override["slots"]],
+                        ["code-and-config-hypothesis", "infra-and-dependency-hypothesis"],
+                    )
+                    self.assertTrue(any("sliced to first 2 lens" in w for w in plan_override["warnings"]))
+
+                    plan_more = council.cmd_plan(parser.parse_args([
+                        "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                        "--preset", "vendor-compare", "--slots", "4",
+                    ]))
+                    self.assertEqual(len(plan_more["slots"]), 4)
+                    self.assertEqual(
+                        [s["lens"]["id"] for s in plan_more["slots"][:3]],
+                        ["capabilities-and-docs", "tco-and-lock-in", "risks-and-exit"],
+                    )
+                    self.assertNotIn("lens", plan_more["slots"][3])
+
+                    init_state = council.cmd_run(parser.parse_args([
+                        "run", "init", "--topic", "preset-init",
+                        "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                        "--preset", "deep-research",
+                    ]))
+                    self.assertEqual(init_state["plan"]["topology"], "tracks")
+                    self.assertEqual(init_state["plan"]["depth"], "deep")
+                    self.assertEqual(init_state["plan"]["stakes"], "high")
+                    self.assertEqual(init_state["plan"]["freshness"], "live")
+                    self.assertEqual(init_state["plan"]["preset"]["source"], "user")
+                    self.assertEqual(len(init_state["slots"]), 2)
+
+                    brief_file = Path(home_tmp) / "brief.json"
+                    brief_file.write_text(json.dumps({"shared_questions": ["Q1: x"]}), encoding="utf-8")
+                    with self.assertRaises(council.CouncilError):
+                        council.cmd_plan(parser.parse_args([
+                            "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                            "--preset", "vendor-compare", "--brief-file", str(brief_file),
+                        ]))
+                    with self.assertRaises(council.CouncilError):
+                        council.cmd_run(parser.parse_args([
+                            "run", "init", "--topic", "conflict",
+                            "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                            "--preset", "vendor-compare", "--brief-file", str(brief_file),
+                        ]))
+
+    def test_digest_refuses_symlinks_for_stage1_dir_and_outputs_without_mutating_targets(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=2,
+            brief_spec={"shared_questions": ["Q1: Baseline?"]},
+        )
+        memo_body = (
+            "# Memo\n\n"
+            "- **C1 (fact):** Observed throughput on 2026-12-26 (https://example.org/doc).\n"
+            "- **Q1:** Throughput meets target.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: latency could spike under load.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            outside_target = tmp_path / "outside-target.txt"
+            outside_target.write_text("UNTOUCHED_OUTSIDE\n", encoding="utf-8")
+
+            state = council.init_run_dir(
+                topic="symlink-targets",
+                plan=plan,
+                orca_run_id="run_sym",
+                base_dir=tmp_path,
+            )
+            rdir = Path(state["run_dir"])
+            for sid in sorted(state["slots"]):
+                Path(state["slots"][sid]["memo_path"]).write_text(memo_body, encoding="utf-8")
+                council.record_run_update(rdir, slot_id=sid, status="succeeded")
+
+            state_path = council.run_state_path(rdir)
+            state_before = state_path.read_bytes()
+            slot1_memo = Path(state["slots"]["slot-1"]["memo_path"])
+            memo_before = slot1_memo.read_bytes()
+            stage1_dir = rdir / "stage1"
+
+            for fname, link_target in (
+                ("digest.json", Path("../state.json")),
+                ("digest.md", Path("../state.json")),
+                ("digest.md", Path("slot-1.md")),
+                ("digest.json", outside_target),
+                ("digest.md", outside_target),
+            ):
+                d_json = stage1_dir / "digest.json"
+                d_md = stage1_dir / "digest.md"
+                d_json.unlink(missing_ok=True)
+                d_md.unlink(missing_ok=True)
+                (stage1_dir / fname).symlink_to(link_target)
+                with self.assertRaises(council.CouncilError):
+                    council.build_stage1_digest(rdir)
+                self.assertEqual(state_path.read_bytes(), state_before)
+                self.assertEqual(slot1_memo.read_bytes(), memo_before)
+                self.assertEqual(outside_target.read_text(encoding="utf-8"), "UNTOUCHED_OUTSIDE\n")
+                other = d_md if fname == "digest.json" else d_json
+                self.assertFalse(other.exists())
+                (stage1_dir / fname).unlink()
+
+            ext_stage1 = tmp_path / "external-stage1"
+            ext_stage1.mkdir()
+            for sid in sorted(state["slots"]):
+                (ext_stage1 / f"{sid}.md").write_text(memo_body, encoding="utf-8")
+            shutil.rmtree(stage1_dir)
+            stage1_dir.symlink_to(ext_stage1)
+            with self.assertRaises(council.CouncilError):
+                council.build_stage1_digest(rdir)
+            self.assertEqual(state_path.read_bytes(), state_before)
+            self.assertFalse((ext_stage1 / "digest.json").exists())
+            self.assertFalse((ext_stage1 / "digest.md").exists())
+
+    def test_presets_exclude_and_reject_external_symlinks_without_parse_leaks(self) -> None:
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as home_tmp:
+            home_path = Path(home_tmp)
+            outside_dir = home_path / "outside"
+            outside_dir.mkdir()
+            user_dir = home_path / "orca-council" / "presets"
+            user_dir.mkdir(parents=True)
+
+            valid_ext = outside_dir / "external.json"
+            valid_ext.write_text(
+                json.dumps({
+                    "name": "external",
+                    "description": "External preset outside root",
+                    "topology": "tracks",
+                    "depth": "quick",
+                    "stakes": "low",
+                    "freshness": "static",
+                    "lenses": [
+                        {
+                            "id": "lens-a",
+                            "question": "Question A",
+                            "sources": "Source A",
+                            "method": "Method A",
+                            "exclusions": "Exclusion A",
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            link_path = user_dir / "external.json"
+            link_path.symlink_to(valid_ext)
+
+            with mock.patch.dict(os.environ, {"ORCA_COUNCIL_HOME": home_tmp}):
+                listed_names = [p["name"] for p in council.cmd_presets(parser.parse_args(["presets"]))["presets"]]
+                self.assertNotIn("external", listed_names)
+                with self.assertRaises(council.CouncilError) as ctx_valid:
+                    council.load_preset("external")
+                self.assertIn("Unknown preset 'external'", str(ctx_valid.exception))
+                self.assertNotIn("external,", str(ctx_valid.exception))
+                self.assertNotIn(", external", str(ctx_valid.exception))
+
+                valid_ext.write_text("{malformed json outside root", encoding="utf-8")
+                listed_after = [p["name"] for p in council.list_presets()]
+                self.assertNotIn("external", listed_after)
+                with self.assertRaises(council.CouncilError) as ctx_bad:
+                    council.load_preset("external")
+                self.assertIn("Unknown preset 'external'", str(ctx_bad.exception))
+                self.assertNotIn("Invalid preset", str(ctx_bad.exception))
+
+    def test_run_init_rejects_preset_without_host_agent_or_with_plan_file(self) -> None:
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as home_tmp:
+            home_path = Path(home_tmp)
+            runs_root = home_path / "orca-council" / "runs"
+            plan_file = home_path / "plan.json"
+            plan_file.write_text(
+                json.dumps({
+                    "topology": "hybrid",
+                    "depth": "standard",
+                    "stakes": "medium",
+                    "freshness": "recent",
+                    "critique_enabled": False,
+                    "quorum": {"min_memos": 1, "min_families": 1},
+                    "slots": [],
+                    "review_plan": [],
+                    "chair": {"mode": "host", "family": "google"},
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"ORCA_COUNCIL_HOME": home_tmp}):
+                with self.assertRaises(council.CouncilError):
+                    council.cmd_run(parser.parse_args([
+                        "run", "init", "--topic", "no-host-preset", "--preset", "vendor-compare",
+                    ]))
+                self.assertFalse(runs_root.exists())
+
+                with self.assertRaises(council.CouncilError):
+                    council.cmd_run(parser.parse_args([
+                        "run", "init", "--topic", "plan-and-preset",
+                        "--host-agent", "antigravity",
+                        "--preset", "vendor-compare",
+                        "--plan-file", str(plan_file),
+                    ]))
+                self.assertFalse(runs_root.exists())
+
+    def test_digest_sidecar_validation_rejects_malformed_fields_and_preserves_provenance(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=2,
+            brief_spec={"shared_questions": ["Q1: Baseline?"]},
+        )
+        memo_1 = (
+            "# Slot One\n\n"
+            "- **C1 (fact):** Original prose claim one on 2026-12-26 (https://example.org/prose-c1).\n"
+            "- **C2 (estimate):** Original prose claim two on 2026-12-26 (https://example.org/prose-c2).\n"
+            "- **Q1:** Original prose Q1 answer.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: prose rival note.\n"
+        )
+        memo_2 = (
+            "# Slot Two\n\n"
+            "- **C1 (fact):** Peer prose claim one on 2026-12-26 (https://example.org/prose-c1).\n"
+            "- **Q1:** Peer prose Q1 answer.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: peer rival note.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="sidecar-strict",
+                plan=plan,
+                orca_run_id="run_sc",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            s1_memo = Path(state["slots"]["slot-1"]["memo_path"])
+            s2_memo = Path(state["slots"]["slot-2"]["memo_path"])
+            s1_memo.write_text(memo_1, encoding="utf-8")
+            s2_memo.write_text(memo_2, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+            council.record_run_update(rdir, slot_id="slot-2", status="succeeded")
+
+            baseline = council.build_stage1_digest(rdir)
+            base_claim_count = len(baseline["claims"])
+            base_c1 = next(c for c in baseline["claims"] if c["slot_id"] == "slot-1" and c["id"] == "C1")
+
+            sidecar_path = s1_memo.with_suffix(".ledger.json")
+            bad_payloads = [
+                {
+                    "claims": [
+                        {"id": "C1", "text": {"bad": "dict"}, "type": "bogus", "source": ["https://example.org/x"]}
+                    ]
+                },
+                {
+                    "claims": [
+                        {"id": 23, "text": 42, "type": "fact", "source": "https://example.org/x"}
+                    ]
+                },
+                {
+                    "claims": [
+                        {"id": "C1", "text": "First C1", "type": "fact", "source": "https://example.org/a"},
+                        {"id": "C1", "text": "Duplicate C1", "type": "fact", "source": "https://example.org/b"},
+                    ]
+                },
+                {"position": 999, "answers": {"Q1": "Should not load"}},
+                {"position": "Position only without substantive fields"},
+                {"confidence": "certain", "answers": {"Q1": "Invalid confidence"}},
+                {"claims": [{"id": "C1", "text": "Valid text", "type": "fact", "source": ["not-a-str"]}]},
+            ]
+            for payload in bad_payloads:
+                sidecar_path.write_text(json.dumps(payload), encoding="utf-8")
+                dig = council.build_stage1_digest(rdir)
+                self.assertEqual(dig["ledger_sources"]["slot-1"], "prose")
+                self.assertEqual(len(dig["claims"]), base_claim_count)
+                cur_c1 = next(c for c in dig["claims"] if c["slot_id"] == "slot-1" and c["id"] == "C1")
+                self.assertEqual(cur_c1["summary"], base_c1["summary"])
+                self.assertEqual(cur_c1["provenance"], "prose")
+                self.assertTrue(any("ledger sidecar" in w.lower() for w in dig["warnings"]))
+
+            sidecar_path.write_text(
+                json.dumps({
+                    "position": "Validated sidecar position",
+                    "confidence": "high",
+                    "answers": {"Q1": "Sidecar Q1 override text."},
+                    "claims": [
+                        {
+                            "id": "C1",
+                            "text": "Sidecar C1 override claim.",
+                            "type": "fact",
+                            "source": "https://example.org/sidecar-c1",
+                            "as_of": "2026-12-26",
+                        }
+                    ],
+                    "falsifiers": ["Sidecar falsifier statement."],
+                    "gaps": ["Sidecar gap statement."],
+                }),
+                encoding="utf-8",
+            )
+            dig_ok = council.build_stage1_digest(rdir)
+            self.assertEqual(dig_ok["ledger_sources"]["slot-1"], "sidecar")
+            self.assertEqual(dig_ok["warnings"], [])
+            q1_s1 = next(a for a in dig_ok["question_join"][0]["answers"] if a["slot_id"] == "slot-1")
+            self.assertEqual(q1_s1["provenance"], "sidecar")
+            self.assertEqual(q1_s1["ledger_path"], "stage1/slot-1.ledger.json")
+            self.assertTrue(q1_s1["pointer"].startswith("stage1/slot-1.md:"))
+            c1_s1 = next(c for c in dig_ok["claims"] if c["slot_id"] == "slot-1" and c["id"] == "C1")
+            self.assertEqual(c1_s1["provenance"], "sidecar")
+            self.assertEqual(c1_s1["ledger_path"], "stage1/slot-1.ledger.json")
+            self.assertTrue(c1_s1["pointer"].startswith("stage1/slot-1.md:"))
+            c2_s1 = next(c for c in dig_ok["claims"] if c["slot_id"] == "slot-1" and c["id"] == "C2")
+            self.assertEqual(c2_s1["provenance"], "prose")
+
+            md_text = Path(dig_ok["digest_md_path"]).read_text(encoding="utf-8")
+            self.assertIn("sidecar `stage1/slot-1.ledger.json`, prose `stage1/slot-1.md:", md_text)
+
+    def test_digest_preserves_wrapped_dissent_bullets_and_counter_case_headings(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=2,
+            brief_spec={"shared_questions": ["Q1: Summary?"]},
+        )
+        memo_1 = (
+            "# Wrapped Dissent Track\n\n"
+            "- **C1 (fact):** Baseline metric observed on 2026-12-26 (https://example.org/m1).\n"
+            "- **Q1:** Baseline holds today.\n"
+            "- Falsifier: if latency doubles,\n"
+            "  withdraw the proposal.\n\n"
+            "## Counter case\n"
+            "- Shared storage contention could stall peak writes,\n"
+            "  eliminating the projected throughput gain.\n\n"
+            "## What would change my mind\n"
+            "- Thirty days of shadow traffic with zero queue stalls.\n"
+        )
+        memo_2 = (
+            "# Peer Track\n\n"
+            "- **C1 (fact):** Peer metric observed on 2026-12-26 (https://example.org/m2).\n"
+            "- **Q1:** Peer agrees.\n\n"
+            "## Falsification Triggers\n"
+            "If rollback cost exceeds two engineer-weeks,\n"
+            "abort the phased rollout.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="wrapped-dissent",
+                plan=plan,
+                orca_run_id="run_wd",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(memo_1, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(memo_2, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+            council.record_run_update(rdir, slot_id="slot-2", status="succeeded")
+
+            dig = council.build_stage1_digest(rdir)
+            texts = [d["text"] for d in dig["dissent_and_falsifiers"]]
+            self.assertIn("Falsifier: if latency doubles, withdraw the proposal.", texts)
+            self.assertIn(
+                "Shared storage contention could stall peak writes, eliminating the projected throughput gain.",
+                texts,
+            )
+            self.assertIn("Thirty days of shadow traffic with zero queue stalls.", texts)
+            self.assertIn("If rollback cost exceeds two engineer-weeks, abort the phased rollout.", texts)
+
+    def test_digest_preserves_multisentence_and_lazy_wrapped_labeled_dissent_bullets(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=2,
+            brief_spec={"shared_questions": ["Q1: Summary?"]},
+        )
+        memo_1 = (
+            "# Indented Multi-Sentence Track\n\n"
+            "- **C1 (fact):** Baseline throughput holds at 12k writes per second on 2026-12-26 "
+            "(https://example.org/c1) across peak traffic. **Flip condition:** Latency crosses 500 ms.\n"
+            "- **Q1:** Baseline holds today.\n"
+            "- Falsifier: latency doubles.\n"
+            "  Withdraw the proposal.\n"
+            "- **Counter-case:** Burst traffic saturates WAL.\n"
+            "  Hold the migration.\n"
+            "> Standalone blockquote that should not join the bullet.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: write spikes saturate disk queues.\n"
+        )
+        memo_2 = (
+            "# Lazy Continuation Track\n\n"
+            "- **C1 (fact):** Peer throughput holds on 2026-12-26 (https://example.org/c2).\n"
+            "- **Q1:** Peer agrees.\n"
+            "- Falsifier: latency doubles.\n"
+            "Withdraw the proposal.\n"
+            "---\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: queue depth climbs during backups.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="wrapped-dissent-lazy",
+                plan=plan,
+                orca_run_id="run_wd_lazy",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(memo_1, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(memo_2, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+            council.record_run_update(rdir, slot_id="slot-2", status="succeeded")
+
+            dig = council.build_stage1_digest(rdir)
+            dissent = dig["dissent_and_falsifiers"]
+            by_slot_ptr = {(d["slot_id"], d["pointer"]): d["text"] for d in dissent}
+
+            self.assertEqual(
+                by_slot_ptr[("slot-1", "stage1/slot-1.md:5")],
+                "Falsifier: latency doubles. Withdraw the proposal.",
+            )
+            self.assertEqual(
+                by_slot_ptr[("slot-1", "stage1/slot-1.md:7")],
+                "**Counter-case:** Burst traffic saturates WAL. Hold the migration.",
+            )
+            self.assertEqual(
+                by_slot_ptr[("slot-2", "stage1/slot-2.md:5")],
+                "Falsifier: latency doubles. Withdraw the proposal.",
+            )
+            self.assertEqual(
+                by_slot_ptr[("slot-1", "stage1/slot-1.md:3")],
+                "**Flip condition:** Latency crosses 500 ms.",
+            )
+            self.assertFalse(any("Standalone blockquote" in d["text"] for d in dissent))
+
+            md_text = Path(dig["digest_md_path"]).read_text(encoding="utf-8")
+            self.assertIn(
+                "`stage1/slot-1.md:5`): Falsifier: latency doubles. Withdraw the proposal.",
+                md_text,
+            )
+            self.assertIn(
+                "`stage1/slot-1.md:7`): **Counter-case:** Burst traffic saturates WAL. Hold the migration.",
+                md_text,
+            )
+            self.assertIn(
+                "`stage1/slot-2.md:5`): Falsifier: latency doubles. Withdraw the proposal.",
+                md_text,
+            )
+            self.assertNotIn("Standalone blockquote", md_text)
+
+    def test_digest_file_locator_normalization_preserves_dotfiles_parent_and_abs_paths(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=2,
+            brief_spec={"shared_questions": ["Q1: Files?"]},
+        )
+        memo_1 = (
+            "# Track One\n\n"
+            "- **C1 (fact):** Workflow check (.github/workflows/check.yml:8) and ./src/app.py:5 on 2026-12-26.\n"
+            "- **C2 (fact):** Parent path (../src/app.py:5) on 2026-12-26.\n"
+            "- **Q1:** Checked dotfiles and relative paths.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: path mismatch could skew analysis.\n"
+        )
+        memo_2 = (
+            "# Track Two\n\n"
+            "- **C1 (fact):** Non-dot path (github/workflows/check.yml:8) and src/app.py:5 on 2026-12-26.\n"
+            "- **C2 (fact):** Absolute path (/src/app.py:5) on 2026-12-26.\n"
+            "- **Q1:** Checked regular and absolute paths.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: absolute path differs from workspace relative path.\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="file-norm",
+                plan=plan,
+                orca_run_id="run_fn",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(memo_1, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(memo_2, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+            council.record_run_update(rdir, slot_id="slot-2", status="succeeded")
+
+            dig = council.build_stage1_digest(rdir)
+            by_loc = {s["locator"]: s for s in dig["shared_sources"]}
+            self.assertIn(".github/workflows/check.yml:8", by_loc)
+            self.assertIn("github/workflows/check.yml:8", by_loc)
+            self.assertEqual(by_loc[".github/workflows/check.yml:8"]["mention_count"], 1)
+            self.assertEqual(by_loc["github/workflows/check.yml:8"]["mention_count"], 1)
+            self.assertIn("src/app.py:5", by_loc)
+            self.assertEqual(sorted(by_loc["src/app.py:5"]["cited_by"]), ["slot-1", "slot-2"])
+            self.assertIn("../src/app.py:5", by_loc)
+            self.assertEqual(by_loc["../src/app.py:5"]["mention_count"], 1)
+            self.assertIn("/src/app.py:5", by_loc)
+            self.assertEqual(by_loc["/src/app.py:5"]["mention_count"], 1)
+
+    def test_digest_fallback_question_ordering_is_deterministic_across_hash_seeds(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=2,
+        )
+        memo_1 = (
+            "# Track One\n\n"
+            "- **C1 (fact):** Observation on 2026-12-26 (https://example.org/q).\n"
+            "- **Q1:** Answer for Q1.\n"
+            "- **Q01:** Answer for Q01.\n"
+            "- **Q2:** Answer for Q2.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: ordering matters.\n"
+        )
+        memo_2 = (
+            "# Track Two\n\n"
+            "- **C1 (fact):** Peer observation on 2026-12-26 (https://example.org/q).\n"
+            "- **Q01:** Peer Q01.\n"
+            "- **Q1:** Peer Q1.\n\n"
+            "## Strongest Rival\n"
+            "- Rival view: peer note.\n"
+        )
+        council_script = Path(__file__).resolve().parents[1] / "scripts" / "council.py"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="q-order",
+                plan=plan,
+                orca_run_id="run_qo",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            Path(state["slots"]["slot-1"]["memo_path"]).write_text(memo_1, encoding="utf-8")
+            Path(state["slots"]["slot-2"]["memo_path"]).write_text(memo_2, encoding="utf-8")
+            council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+            council.record_run_update(rdir, slot_id="slot-2", status="succeeded")
+
+            orders = []
+            for seed in ("1", "3", "42"):
+                env = dict(os.environ)
+                env["PYTHONHASHSEED"] = seed
+                proc = subprocess.run(
+                    [sys.executable, str(council_script), "digest", "--run-dir", str(rdir)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+                out = json.loads(proc.stdout)
+                orders.append([q["id"] for q in out["question_join"]])
+            self.assertEqual(orders, [["Q01", "Q1", "Q2"], ["Q01", "Q1", "Q2"], ["Q01", "Q1", "Q2"]])
+
+    def test_eval_digest_pilot_clears_ship_gate(self) -> None:
+        pilot_script = Path(__file__).resolve().parents[3] / "scripts" / "eval_digest_pilot.py"
+        proc = subprocess.run(
+            [sys.executable, str(pilot_script), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["cases_evaluated"], 10)
+        self.assertEqual(report["assumptions"]["variant_a_truncation_mode"], "simulated_1200w_truncation")
+        self.assertEqual(report["variant_a_embedded_ledger"]["truncation_mode"], "simulated_1200w_truncation")
+        self.assertEqual(report["variant_a_embedded_ledger"]["prose_only_ceiling_breaches"], 0)
+        self.assertGreater(report["variant_a_embedded_ledger"]["ceiling_breach_memos"], 0)
+        vb = report["variant_b_deterministic_digest"]
+        self.assertGreaterEqual(vb["mean_net_reduction_pct"], 30.0)
+        self.assertGreaterEqual(vb["min_net_reduction_pct"], 30.0)
+        self.assertEqual(vb["missed_minority_dissent"], 0)
+        self.assertEqual(vb["minority_dissent_preserved_cases"], 10)
+        self.assertLess(vb["parse_failure_rate_pct"], 5.0)
+        self.assertTrue(report["ship_gate"]["passed"])
 
 
 if __name__ == "__main__":

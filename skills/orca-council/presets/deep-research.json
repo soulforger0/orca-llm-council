@@ -1,0 +1,43 @@
+{
+  "name": "deep-research",
+  "description": "Balanced four-angle investigation pairing primary mechanics, comparative baseline, practical implications, and an adversarial skeptic.",
+  "topology": "hybrid",
+  "depth": "standard",
+  "stakes": "medium",
+  "freshness": "recent",
+  "shared_questions": [
+    "Q1: What are the verified core mechanics and primary facts that govern this decision?",
+    "Q2: How does the proposed option compare against the strongest baseline or status quo?",
+    "Q3: What is the highest-impact risk, failure mode, or falsifier that would flip the recommendation?"
+  ],
+  "lenses": [
+    {
+      "id": "primary-mechanics",
+      "question": "Establish the primary-source facts, technical or structural mechanics, and current state of the subject.",
+      "sources": "Primary specifications, official documentation, filings, datasets, or local repository files",
+      "method": "Direct primary-source verification separating confirmed facts from estimates and assumptions",
+      "exclusions": "Do not extrapolate long-term strategy or perform vendor pricing comparisons outside primary mechanics"
+    },
+    {
+      "id": "comparative-baseline",
+      "question": "Benchmark the subject against the strongest incumbent baseline and credible alternatives on measurable criteria.",
+      "sources": "Published benchmarks, historical analogues, competing architecture or market reports",
+      "method": "Structured side-by-side comparison against the status quo and top alternative",
+      "exclusions": "Do not restate primary mechanics already scoped to the mechanics track; focus on relative deltas"
+    },
+    {
+      "id": "practical-implications",
+      "question": "Evaluate operational feasibility, adoption friction, resource costs, and real-world constraints for execution.",
+      "sources": "Operational runbooks, practitioner field reports, cost models, and workflow constraints",
+      "method": "Constraint-driven execution and cost-benefit assessment under stated working assumptions",
+      "exclusions": "Do not argue abstract theory without tying back to concrete operational constraints"
+    },
+    {
+      "id": "adversarial-skeptic",
+      "question": "Red-team the consensus thesis, surface hidden assumptions, and define observable falsification triggers.",
+      "sources": "Failure postmortems, critical reviews, counter-evidence, and edge-case stress analyses",
+      "method": "Adversarial falsification testing every load-bearing assumption and proposing the strongest rival view",
+      "exclusions": "Do not rubber-stamp consensus claims; every critique must cite counter-evidence or a concrete falsifier"
+    }
+  ]
+}
