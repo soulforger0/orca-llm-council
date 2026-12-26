@@ -34,7 +34,7 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         ],
         "shared_files": [
             "src/analytics/ingest_pipeline.py:42-98",
-            "infra/terraform/analytics_cluster.tf:18-64",
+            "infra/terraform/analytics_cluster.yml:18-64",
         ],
         "contradiction_a": "partitioned Postgres stays under 220 ms p95 aggregation latency at 20M daily rows with monthly BRIN indexes",
         "contradiction_b": "partitioned Postgres degrades past 1,450 ms p95 on rolling 90-day cohort joins once daily ingest crosses 15M rows",
@@ -124,7 +124,7 @@ SCENARIOS: tuple[dict[str, Any], ...] = (
         ],
         "shared_files": [
             "gateway/middleware/limiter.rs:33-112",
-            "gateway/scripts/token_bucket.lua:1-38",
+            "gateway/scripts/token_bucket.sh:1-38",
         ],
         "contradiction_a": "centralized Redis Lua counters enforce strict global quotas within 1.8 ms median overhead per API call",
         "contradiction_b": "centralized Redis round-trips add 14 ms tail latency across edge PoPs and create a single regional blast radius",
@@ -341,6 +341,25 @@ def _truncate_at_word_limit(text: str, max_words: int) -> str:
     return text[: matches[max_words - 1].end()]
 
 
+def _pointer_has_valid_line(rdir: Path, pointer: str, memo_line_counts: dict[str, int]) -> bool:
+    if ":" not in pointer:
+        return False
+    rel_path, line_str = pointer.rsplit(":", 1)
+    if not line_str.isdigit():
+        return False
+    line_no = int(line_str)
+    if line_no <= 0:
+        return False
+    total = memo_line_counts.get(rel_path)
+    if total is None:
+        mpath = rdir / rel_path
+        if not mpath.is_file():
+            return False
+        total = len(mpath.read_text(encoding="utf-8").splitlines())
+        memo_line_counts[rel_path] = total
+    return line_no <= total
+
+
 def _sample_plan_for_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
     slots = []
     for sid, fam, lens_id, seat_ref in SLOT_SPECS:
@@ -450,14 +469,44 @@ def run_pilot() -> dict[str, Any]:
 
             parse_failed = False
             digest: dict[str, Any] | None = None
+            memo_line_counts: dict[str, int] = {}
+            expected_claim_ids = {"C1", "C2", "C3", "C4", "C5"}
             try:
                 digest = council.build_stage1_digest(rdir)
                 reloaded_json = json.loads(Path(digest["digest_json_path"]).read_text(encoding="utf-8"))
                 digest_md = Path(digest["digest_md_path"]).read_text(encoding="utf-8")
+                claims_list = reloaded_json.get("claims") or []
+                claims_complete = len(claims_list) == len(SLOT_SPECS) * len(expected_claim_ids) and all(
+                    {c["id"] for c in claims_list if c["slot_id"] == sid} == expected_claim_ids
+                    for sid, _, _, _ in SLOT_SPECS
+                )
+                pointers_valid = (
+                    all(
+                        isinstance(c.get("line"), int)
+                        and c["line"] > 0
+                        and _pointer_has_valid_line(rdir, str(c.get("pointer") or ""), memo_line_counts)
+                        for c in claims_list
+                    )
+                    and all(
+                        _pointer_has_valid_line(rdir, str(ans.get("pointer") or ""), memo_line_counts)
+                        for q in reloaded_json.get("question_join") or []
+                        for ans in q.get("answers") or []
+                    )
+                    and all(
+                        _pointer_has_valid_line(rdir, str(item.get("pointer") or ""), memo_line_counts)
+                        for item in reloaded_json.get("dissent_and_falsifiers") or []
+                    )
+                    and all(
+                        _pointer_has_valid_line(rdir, str(item.get("pointer") or ""), memo_line_counts)
+                        for item in reloaded_json.get("gaps") or []
+                    )
+                )
                 if (
                     reloaded_json["metrics"]["accepted_slots"] != len(SLOT_SPECS)
                     or len(reloaded_json["question_join"]) != 3
                     or any(q["missing_slots"] for q in reloaded_json["question_join"])
+                    or not claims_complete
+                    or not pointers_valid
                 ):
                     parse_failed = True
             except (OSError, ValueError, KeyError, council.CouncilError):
@@ -548,12 +597,16 @@ def run_pilot() -> dict[str, Any]:
         "cases_evaluated": total_cases,
         "memos_per_case": len(SLOT_SPECS),
         "assumptions": {
+            "workload_kind": "synthetic_template_regression",
+            "workload_note": "Synthetic 40-memo template workload with fixed 300w/case reread budget; reduction percentages are workload-length sensitive.",
+            "variant_a_truncation_mode": "simulated_1200w_truncation",
             "prose_ceiling_words": PROSE_CEILING_WORDS,
             "reread_words_per_crux": REREAD_WORDS_PER_CRUX,
             "cruxes_per_case": CRUXES_PER_CASE,
             "total_reread_words_per_case": REREAD_WORDS_PER_CRUX * CRUXES_PER_CASE,
         },
         "variant_a_embedded_ledger": {
+            "truncation_mode": "simulated_1200w_truncation",
             "memos_evaluated": variant_a_total_memos,
             "mean_prose_words": round(sum(variant_a_prose_words_all) / max(1, len(variant_a_prose_words_all)), 1),
             "min_prose_words": min(variant_a_prose_words_all) if variant_a_prose_words_all else 0,
@@ -567,6 +620,8 @@ def run_pilot() -> dict[str, Any]:
             "ceiling_breach_rate_pct": a_breach_pct,
             "truncation_parse_failures": variant_a_parse_failures,
             "truncation_parse_failure_rate_pct": a_parse_fail_pct,
+            "simulated_1200w_truncation_parse_failures": variant_a_parse_failures,
+            "simulated_1200w_truncation_parse_failure_rate_pct": a_parse_fail_pct,
         },
         "variant_b_deterministic_digest": {
             "mean_raw_reduction_pct": mean_raw_red,
@@ -603,13 +658,13 @@ def main(argv: list[str] | None = None) -> int:
         va = report["variant_a_embedded_ledger"]
         vb = report["variant_b_deterministic_digest"]
         gate = report["ship_gate"]
-        print(f"Digest Paired Pilot ({report['cases_evaluated']} cases x {report['memos_per_case']} memos)")
+        print(f"Digest Paired Pilot (synthetic template workload: {report['cases_evaluated']} cases x {report['memos_per_case']} memos)")
         print(
-            f"Variant A (embedded JSON ledger, {PROSE_CEILING_WORDS}w ceiling): "
+            f"Variant A (embedded JSON ledger, simulated_1200w_truncation): "
             f"mean {va['mean_prose_words']}w prose + {va['mean_ledger_words']}w ledger = {va['mean_combined_words']}w "
             f"(range {va['min_combined_words']}-{va['max_combined_words']}w), "
             f"ceiling breach {va['ceiling_breach_memos']}/{va['memos_evaluated']} ({va['ceiling_breach_rate_pct']}%), "
-            f"truncation parse failure {va['truncation_parse_failures']}/{va['memos_evaluated']} ({va['truncation_parse_failure_rate_pct']}%)"
+            f"simulated_1200w_truncation parse failure {va['truncation_parse_failures']}/{va['memos_evaluated']} ({va['truncation_parse_failure_rate_pct']}%)"
         )
         print(
             f"Variant B (deterministic digest + {report['assumptions']['total_reread_words_per_case']}w rereads/case): "
