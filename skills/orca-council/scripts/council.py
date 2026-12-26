@@ -3393,6 +3393,26 @@ def _audit_is_validated(
     return bool(vpath) and _path_nonempty(vpath, file_flags)
 
 
+def _assert_active_dispatch_identity(
+    entry: dict[str, Any] | None,
+    new_dispatch_id: str | None,
+    *,
+    label: str,
+) -> None:
+    if isinstance(entry, dict) and str(entry.get("status") or "").lower() == "dispatched":
+        existing_did = str(entry.get("dispatch_id") or "").strip()
+        if existing_did and new_dispatch_id is not None:
+            new_did = str(new_dispatch_id).strip()
+            if not new_did:
+                raise CouncilError(
+                    f"Active {label} dispatch '{existing_did}' cannot be cleared with an empty dispatch ID while still dispatched; settle '{existing_did}' first."
+                )
+            if new_did != existing_did:
+                raise CouncilError(
+                    f"Active {label} dispatch '{existing_did}' cannot be replaced by '{new_did}' while still dispatched; settle '{existing_did}' first."
+                )
+
+
 def _assert_can_start_chair(
     state: dict[str, Any],
     *,
@@ -3401,18 +3421,11 @@ def _assert_can_start_chair(
     plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
     curr_rev = int(state.get("plan_revision") or 1)
 
-    active_chair = _active_chair_dispatch(state)
-    if (
-        active_chair is not None
-        and str(active_chair.get("status") or "").lower() == "dispatched"
-    ):
-        existing_did = str(active_chair.get("dispatch_id") or "").strip()
-        new_did = str(new_dispatch_id or "").strip()
-        if existing_did and new_did and new_did != existing_did:
-            raise CouncilError(
-                f"Duplicate Chair dispatch blocked: active Chair dispatch '{existing_did}' is already dispatched "
-                f"(attempted '{new_did}')."
-            )
+    _assert_active_dispatch_identity(
+        _active_chair_dispatch(state),
+        new_dispatch_id,
+        label="Chair",
+    )
 
     if plan.get("critique_enabled"):
         curr_critiques = _current_critiques(state)
@@ -3512,6 +3525,24 @@ def record_run_update(
         )
 
     chair_status_low = chair_status.strip().lower() if chair_status is not None else None
+    if chair_dispatch_id is not None:
+        _assert_active_dispatch_identity(
+            _active_chair_dispatch(state),
+            chair_dispatch_id,
+            label="Chair",
+        )
+    if audit_dispatch_id is not None:
+        _assert_active_dispatch_identity(
+            _active_audit(state),
+            audit_dispatch_id,
+            label="audit",
+        )
+    if challenge_dispatch_id is not None:
+        _assert_active_dispatch_identity(
+            _active_crux_check(state),
+            challenge_dispatch_id,
+            label="challenge",
+        )
     entering_synthesis = (
         stage in ("synthesizing", "stage4_running")
         or chair_status_low in ("dispatched", "succeeded", "completed")
@@ -3520,7 +3551,7 @@ def record_run_update(
     if entering_synthesis:
         _assert_can_start_chair(
             state,
-            new_dispatch_id=chair_dispatch_id if chair_status_low in (None, "dispatched") else None,
+            new_dispatch_id=chair_dispatch_id,
         )
 
     _materialize_budget(state)
@@ -3730,10 +3761,11 @@ def record_run_update(
                 raise CouncilError(
                     f"Stale challenge dispatch_id '{ch_did_clean}' belongs to a superseded challenge revision/attempt."
                 )
+            _assert_active_dispatch_identity(cc, challenge_dispatch_id, label="challenge")
             prev_cc_status = str(cc.get("status") or "").lower()
             prev_cc_did = str(cc.get("dispatch_id") or "").strip()
             if (
-                prev_cc_status in ("dispatched", "succeeded", "completed")
+                prev_cc_status in ("succeeded", "completed")
                 and prev_cc_did
                 and ch_did_clean
                 and ch_did_clean != prev_cc_did
@@ -7811,6 +7843,13 @@ def ingest_receipts(
                     )
                     continue
 
+            if kind == "chair":
+                _assert_active_dispatch_identity(_active_chair_dispatch(state), partial_did, label="Chair")
+            elif kind == "audit":
+                _assert_active_dispatch_identity(_active_audit(state), partial_did, label="audit")
+            elif kind == "challenge":
+                _assert_active_dispatch_identity(_active_crux_check(state), partial_did, label="challenge")
+
             target_entry["status"] = "start_failed"
             target_entry["receipt_path"] = str(out_p.resolve())
             target_entry["last_error"] = err_obj or None
@@ -7887,6 +7926,7 @@ def ingest_receipts(
                     f"Stale audit receipt '{dispatch_id_val}' belongs to a superseded audit revision/attempt; "
                     f"launch a new audit worker for plan_revision {curr_rev}."
                 )
+            _assert_active_dispatch_identity(_active_audit(state), dispatch_id_val, label="audit")
         elif kind == "critique":
             archived_dids = {
                 str(c.get("dispatch_id") or "").strip()
@@ -7905,8 +7945,9 @@ def ingest_receipts(
                     f"Stale challenge receipt '{dispatch_id_val}' belongs to a superseded revision/attempt; "
                     f"launch a new challenge worker for plan_revision {curr_rev}."
                 )
+            _assert_active_dispatch_identity(_active_crux_check(state), dispatch_id_val, label="challenge")
             if (
-                prev_status in ("dispatched", "succeeded", "completed")
+                prev_status in ("succeeded", "completed")
                 and prev_dispatch_id
                 and new_dispatch_id
                 and new_dispatch_id != prev_dispatch_id

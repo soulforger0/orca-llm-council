@@ -2,6 +2,7 @@
 """Unit tests for scripts/council.py (no network, no live Orca required)."""
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -6202,6 +6203,248 @@ class TestCouncil(unittest.TestCase):
                 orders.append([q["id"] for q in out["question_join"]])
             self.assertEqual(orders, [["Q01", "Q1", "Q2"], ["Q01", "Q1", "Q2"], ["Q01", "Q1", "Q2"]])
 
+    def test_active_chair_audit_and_challenge_block_d2_overwrite_across_statuses_and_failed_receipts(self) -> None:
+        cfg = {
+            "version": 3,
+            "same_family_ok": False,
+            "roles": {
+                "chair": {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+            },
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="high",
+            critique="off",
+            max_extra_dispatches=6,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="active-dispatch-identity",
+                plan=plan,
+                orca_run_id="run_ident",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            state_path = council.run_state_path(rdir)
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    f"Substantive memo for {sid} with grounded facts.\n",
+                    encoding="utf-8",
+                )
+                council.record_run_update(rdir, slot_id=sid, status="completed", attempt=1)
+
+            s4_rec = rdir / "stage4" / "receipts"
+            s4_rec.mkdir(parents=True, exist_ok=True)
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": False, "runId": "run_ident", "error": {"message": "transient start failure"}}),
+                encoding="utf-8",
+            )
+            ing_ch_fail0 = council.ingest_receipts(rdir, stage="stage4")
+            self.assertFalse(ing_ch_fail0["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "start_failed")
+
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ident", "taskId": "tc1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+            ing_ch1 = council.ingest_receipts(rdir, stage="stage4")
+            self.assertTrue(ing_ch1["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["dispatch_id"], "d1")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "dispatched")
+
+            chair_before = state_path.read_bytes()
+            for st_val in ("succeeded", "completed", "failed", "stopped", "dispatched", None):
+                with self.assertRaises(council.CouncilError):
+                    council.record_run_update(rdir, chair_dispatch_id="d2", chair_status=st_val)
+                self.assertEqual(state_path.read_bytes(), chair_before)
+            for empty_did in ("", "   "):
+                for st_val in ("succeeded", "completed", "failed", "stopped", "dispatched", None):
+                    with self.assertRaises(council.CouncilError):
+                        council.record_run_update(rdir, chair_dispatch_id=empty_did, chair_status=st_val)
+                    self.assertEqual(state_path.read_bytes(), chair_before)
+            cli_chair_empty = subprocess.run(
+                [sys.executable, str(council.__file__), "run", "record", "--run-dir", str(rdir), "--chair-dispatch-id", ""],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(cli_chair_empty.returncode, 0)
+            self.assertEqual(state_path.read_bytes(), chair_before)
+
+            (s4_rec / "chair.out").write_text(
+                json.dumps({
+                    "ok": False,
+                    "runId": "run_ident",
+                    "taskId": "tc2",
+                    "dispatchId": "d2",
+                    "error": {"message": "failed duplicate start"},
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="stage4")
+            self.assertEqual(state_path.read_bytes(), chair_before)
+
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ident", "taskId": "tc2", "dispatchId": "d2"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="stage4")
+            self.assertEqual(state_path.read_bytes(), chair_before)
+
+            (s4_rec / "chair.out").write_text(
+                json.dumps({
+                    "ok": False,
+                    "runId": "run_ident",
+                    "taskId": "tc1",
+                    "dispatchId": "d1",
+                    "error": {"message": "d1 failed at start"},
+                }),
+                encoding="utf-8",
+            )
+            ing_ch_d1_fail = council.ingest_receipts(rdir, stage="stage4")
+            self.assertFalse(ing_ch_d1_fail["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "start_failed")
+
+            (s4_rec / "chair.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ident", "taskId": "tc2", "dispatchId": "d2"}}),
+                encoding="utf-8",
+            )
+            ing_ch2 = council.ingest_receipts(rdir, stage="stage4")
+            self.assertTrue(ing_ch2["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["dispatch_id"], "d2")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "dispatched")
+
+            council.record_run_update(rdir, chair_status="failed")
+            council.record_run_update(rdir, chair_dispatch_id="d3", chair_status="dispatched")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["dispatch_id"], "d3")
+            council.record_run_update(rdir, chair_dispatch_id="d3", chair_status="succeeded")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "succeeded")
+
+            Path(state["decision_brief_path"]).write_text("# Brief\n\nVerdict.\n", encoding="utf-8")
+            council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            au_rec = rdir / "audit" / "receipts"
+            (au_rec / "audit.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ident", "taskId": "ta1", "dispatchId": "a1"}}),
+                encoding="utf-8",
+            )
+            self.assertTrue(council.ingest_receipts(rdir, stage="audit")["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["audit"]["dispatch_id"], "a1")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["status"], "dispatched")
+
+            audit_before = state_path.read_bytes()
+            for st_val in ("succeeded", "failed", "stopped", "dispatched", None):
+                with self.assertRaises(council.CouncilError):
+                    council.record_run_update(rdir, audit_dispatch_id="a2", audit_status=st_val)
+                self.assertEqual(state_path.read_bytes(), audit_before)
+            for empty_did in ("", "   "):
+                for st_val in ("succeeded", "failed", "stopped", "dispatched", None):
+                    with self.assertRaises(council.CouncilError):
+                        council.record_run_update(rdir, audit_dispatch_id=empty_did, audit_status=st_val)
+                    self.assertEqual(state_path.read_bytes(), audit_before)
+            cli_audit_empty = subprocess.run(
+                [sys.executable, str(council.__file__), "run", "record", "--run-dir", str(rdir), "--audit-dispatch-id", ""],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(cli_audit_empty.returncode, 0)
+            self.assertEqual(state_path.read_bytes(), audit_before)
+
+            (au_rec / "audit.out").write_text(
+                json.dumps({
+                    "ok": False,
+                    "runId": "run_ident",
+                    "taskId": "ta2",
+                    "dispatchId": "a2",
+                    "error": {"message": "duplicate audit failed"},
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="audit")
+            self.assertEqual(state_path.read_bytes(), audit_before)
+
+            (au_rec / "audit.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ident", "taskId": "ta2", "dispatchId": "a2"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="audit")
+            self.assertEqual(state_path.read_bytes(), audit_before)
+
+            council.record_run_update(rdir, audit_status="failed")
+            self.assertTrue(council.ingest_receipts(rdir, stage="audit")["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["audit"]["dispatch_id"], "a2")
+            self.assertEqual(council.load_run_state(rdir)["audit"]["status"], "dispatched")
+
+            prep_c = council.prepare_crux_challenge(
+                rdir,
+                claim="Disputed tail latency claim",
+                catalog=self.catalog,
+                orca_cli="orca",
+            )
+            c_rec = Path(prep_c["receipt_out"])
+            c_rec.parent.mkdir(parents=True, exist_ok=True)
+            c_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ident", "taskId": "tx1", "dispatchId": "c1"}}),
+                encoding="utf-8",
+            )
+            self.assertTrue(council.ingest_receipts(rdir, stage="challenge")["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["crux_check"]["dispatch_id"], "c1")
+            self.assertEqual(council.load_run_state(rdir)["crux_check"]["status"], "dispatched")
+
+            challenge_before = state_path.read_bytes()
+            for st_val in ("succeeded", "failed", "stopped", "dispatched", None):
+                with self.assertRaises(council.CouncilError):
+                    council.record_run_update(rdir, challenge_dispatch_id="c2", challenge_status=st_val)
+                self.assertEqual(state_path.read_bytes(), challenge_before)
+            for empty_did in ("", "   "):
+                for st_val in ("succeeded", "failed", "stopped", "dispatched", None):
+                    with self.assertRaises(council.CouncilError):
+                        council.record_run_update(rdir, challenge_dispatch_id=empty_did, challenge_status=st_val)
+                    self.assertEqual(state_path.read_bytes(), challenge_before)
+            cli_ch_empty = subprocess.run(
+                [sys.executable, str(council.__file__), "run", "record", "--run-dir", str(rdir), "--challenge-dispatch-id", ""],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(cli_ch_empty.returncode, 0)
+            self.assertEqual(state_path.read_bytes(), challenge_before)
+
+            c_rec.write_text(
+                json.dumps({
+                    "ok": False,
+                    "runId": "run_ident",
+                    "taskId": "tx2",
+                    "dispatchId": "c2",
+                    "error": {"message": "duplicate challenge failed"},
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="challenge")
+            self.assertEqual(state_path.read_bytes(), challenge_before)
+
+            c_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_ident", "taskId": "tx2", "dispatchId": "c2"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="challenge")
+            self.assertEqual(state_path.read_bytes(), challenge_before)
+
+            council.record_run_update(rdir, challenge_status="failed")
+            self.assertTrue(council.ingest_receipts(rdir, stage="challenge")["all_ok"])
+            self.assertEqual(council.load_run_state(rdir)["crux_check"]["dispatch_id"], "c2")
+            self.assertEqual(council.load_run_state(rdir)["crux_check"]["status"], "dispatched")
+
     def test_eval_digest_pilot_clears_ship_gate(self) -> None:
         pilot_script = Path(__file__).resolve().parents[3] / "scripts" / "eval_digest_pilot.py"
         proc = subprocess.run(
@@ -6213,17 +6456,88 @@ class TestCouncil(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
         report = json.loads(proc.stdout)
         self.assertEqual(report["cases_evaluated"], 10)
-        self.assertEqual(report["assumptions"]["variant_a_truncation_mode"], "simulated_1200w_truncation")
-        self.assertEqual(report["variant_a_embedded_ledger"]["truncation_mode"], "simulated_1200w_truncation")
-        self.assertEqual(report["variant_a_embedded_ledger"]["prose_only_ceiling_breaches"], 0)
-        self.assertGreater(report["variant_a_embedded_ledger"]["ceiling_breach_memos"], 0)
-        vb = report["variant_b_deterministic_digest"]
-        self.assertGreaterEqual(vb["mean_net_reduction_pct"], 30.0)
-        self.assertGreaterEqual(vb["min_net_reduction_pct"], 30.0)
-        self.assertEqual(vb["missed_minority_dissent"], 0)
-        self.assertEqual(vb["minority_dissent_preserved_cases"], 10)
-        self.assertLess(vb["parse_failure_rate_pct"], 5.0)
+        self.assertEqual(report["strata_evaluated"], ["short_concise", "standard", "deep"])
+        self.assertIn("break_even_guidance", report)
+
+        expected_paragraphs = {"short_concise": 40, "standard": 240, "deep": 400}
+        for sname in ("short_concise", "standard", "deep"):
+            srep = report["strata"][sname]
+            self.assertEqual(srep["duplicate_sentence_count"], 0)
+            self.assertEqual(srep["cross_case_duplicate_paragraphs"], 0)
+            self.assertEqual(srep["prose_paragraph_count"], expected_paragraphs[sname])
+            self.assertEqual(srep["distinct_prose_paragraphs"], expected_paragraphs[sname])
+            vb_s = srep["variant_b_deterministic_digest"]
+            self.assertEqual(vb_s["missed_minority_dissent"], 0)
+            self.assertEqual(vb_s["minority_dissent_preserved_cases"], 10)
+            self.assertEqual(vb_s["parse_failures"], 0)
+            self.assertLess(vb_s["parse_failure_rate_pct"], 5.0)
+
+        self.assertEqual(report["break_even_guidance"]["recommended_strata"], ["standard", "deep"])
+        self.assertEqual(report["break_even_guidance"]["tested_memos_per_case"], 4)
+        self.assertIn("10/10 minority dissent preserved", report["break_even_guidance"]["summary"])
+
+        short_rep = report["strata"]["short_concise"]
+        self.assertEqual(short_rep["depth"], "quick")
+        self.assertFalse(short_rep["ship_gate"]["applicable"])
+        self.assertLess(short_rep["variant_b_deterministic_digest"]["mean_net_reduction_pct"], 0.0)
+        self.assertFalse(short_rep["variant_b_deterministic_digest"]["digest_recommended"])
+
+        std_rep = report["strata"]["standard"]
+        va_std = std_rep["variant_a_embedded_ledger"]
+        vb_std = std_rep["variant_b_deterministic_digest"]
+        self.assertEqual(va_std["nominal_ceiling_words"], 1200)
+        self.assertEqual(va_std["validator_ceiling_words"], 1680)
+        self.assertEqual(va_std["prose_only_nominal_ceiling_breaches"], 0)
+        self.assertGreater(va_std["nominal_ceiling_breaches"], 0)
+        self.assertEqual(va_std["validator_ceiling_breaches"], 0)
+        self.assertEqual(va_std["validator_combined_complete_memos"], 40)
+        self.assertGreater(va_std["simulated_1200w_truncation_parse_failures"], 0)
+        self.assertGreaterEqual(vb_std["mean_net_reduction_pct"], 30.0)
+        self.assertGreaterEqual(vb_std["min_net_reduction_pct"], 30.0)
+        self.assertTrue(std_rep["ship_gate"]["passed"])
+
+        deep_rep = report["strata"]["deep"]
+        vb_deep = deep_rep["variant_b_deterministic_digest"]
+        self.assertGreaterEqual(vb_deep["mean_net_reduction_pct"], 30.0)
+        self.assertGreaterEqual(vb_deep["min_net_reduction_pct"], 30.0)
+        self.assertGreater(vb_deep["mean_net_reduction_pct"], vb_std["mean_net_reduction_pct"])
+        self.assertTrue(deep_rep["ship_gate"]["passed"])
         self.assertTrue(report["ship_gate"]["passed"])
+        self.assertTrue(report["ship_gate"]["standard_passed"])
+        self.assertTrue(report["ship_gate"]["deep_passed"])
+
+    def test_eval_digest_pilot_summary_reflects_mocked_dissent_failure(self) -> None:
+        pilot_script = Path(__file__).resolve().parents[3] / "scripts" / "eval_digest_pilot.py"
+        spec = importlib.util.spec_from_file_location("eval_digest_pilot_testmod", pilot_script)
+        assert spec is not None and spec.loader is not None
+        pilot_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pilot_mod)
+
+        orig_build = pilot_mod.council.build_stage1_digest
+
+        def drop_one_standard_dissent(run_dir: Path, *args: object, **kwargs: object) -> dict[str, object]:
+            res = orig_build(run_dir, *args, **kwargs)
+            if run_dir.name == "standard-case-01-postgres-clickhouse":
+                res["dissent_and_falsifiers"] = []
+                Path(res["digest_md_path"]).write_text("# Digest without dissent\n", encoding="utf-8")
+            return res
+
+        with mock.patch.object(pilot_mod.council, "build_stage1_digest", side_effect=drop_one_standard_dissent):
+            report = pilot_mod.run_pilot()
+
+        self.assertFalse(report["ship_gate"]["passed"])
+        self.assertFalse(report["ship_gate"]["standard_passed"])
+        self.assertTrue(report["ship_gate"]["deep_passed"])
+        std_vb = report["strata"]["standard"]["variant_b_deterministic_digest"]
+        self.assertEqual(std_vb["minority_dissent_preserved_cases"], 9)
+        self.assertEqual(std_vb["missed_minority_dissent"], 1)
+        self.assertFalse(std_vb["digest_recommended"])
+        guidance = report["break_even_guidance"]
+        self.assertEqual(guidance["recommended_strata"], ["deep"])
+        self.assertFalse(any(item.startswith("standard ") for item in guidance["use_digest_for"]))
+        self.assertIn("9/10 minority dissent preserved", guidance["summary"])
+        self.assertIn("do not recommend standard", guidance["summary"])
+        self.assertNotIn("Use digest on standard", guidance["summary"])
 
 
 if __name__ == "__main__":
