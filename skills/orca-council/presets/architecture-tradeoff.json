@@ -1,0 +1,43 @@
+{
+  "name": "architecture-tradeoff",
+  "description": "Four-angle engineering design review covering system design, failure modes, cost and migration, and an independent counter-design.",
+  "topology": "hybrid",
+  "depth": "standard",
+  "stakes": "medium",
+  "freshness": "static",
+  "shared_questions": [
+    "Q1: Which architectural invariants and performance or scale bounds actually constrain this design?",
+    "Q2: What are the top failure modes, migration risks, and operational costs of the proposed architecture?",
+    "Q3: Under what concrete threshold or requirement should the team choose the counter-design instead?"
+  ],
+  "lenses": [
+    {
+      "id": "system-design",
+      "question": "Assess the proposed data model, boundaries, interfaces, and scaling mechanics against the stated requirements.",
+      "sources": "Design RFCs, codebase modules, interface contracts, and protocol specifications",
+      "method": "First-principles boundary and invariant analysis across data flow and state transitions",
+      "exclusions": "Do not price cloud bills or draft migration rollouts; focus on structural design soundness"
+    },
+    {
+      "id": "failure-modes",
+      "question": "Identify concurrency hazards, partial-failure states, blast radius, recovery paths, and observability gaps.",
+      "sources": "Error-handling paths, durability specs, incident patterns, and distributed-systems failure checklists",
+      "method": "Fault-injection and crash-recovery walkthrough across every external dependency and state write",
+      "exclusions": "Do not propose unrelated greenfield rewrites; focus on concrete failure scenarios and mitigations"
+    },
+    {
+      "id": "cost-and-migration",
+      "question": "Quantify engineering effort, incremental rollout path, backward compatibility, rollback safety, and ongoing operational cost.",
+      "sources": "Infrastructure sizing estimates, deployment pipelines, schema compatibility rules, and maintenance records",
+      "method": "Phased migration, rollback, and total-cost-of-ownership estimation",
+      "exclusions": "Do not re-litigate abstract data structures; focus on delivery path, reversibility, and operating cost"
+    },
+    {
+      "id": "counter-design",
+      "question": "Build the strongest simpler or competing architecture that meets the core requirements with fewer moving parts.",
+      "sources": "Alternative patterns, minimal baseline architectures, and counter-examples from comparable systems",
+      "method": "Steel-manned alternative architecture with explicit win/loss thresholds against the proposal",
+      "exclusions": "Do not merely list objections; present a concrete competing design and its falsifiable trade-offs"
+    }
+  ]
+}

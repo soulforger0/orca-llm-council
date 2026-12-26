@@ -107,11 +107,11 @@ flowchart LR
   Synth --> User
 ```
 
-1. **Resolve live cross-family seats and dynamic slots.** The host runs `council.py roles` (or `council.py plan --slots N --max-extra-dispatches 2` in Research). The script queries `orca agent installed --json` and `orca agent models --json`, loads `~/.agents/orca-council.json` strictly (honoring `disabled_models` and `disabled_families`), distributes `N` task-driven slots round-robin across available families (cleanly reusing models when `N > available_families`), validates optional Stage 0 lenses (`--brief-file`), computes a staged launch budget reserving mandatory stages separately from `optional_reserve`, and returns exact `--agent`, `--model`, and `--effort` flags plus a guaranteed-feasible quorum.
+1. **Resolve live cross-family seats and dynamic slots.** The host runs `council.py roles` (or `council.py plan --slots N --max-extra-dispatches 2` / `--preset deep-research` in Research). The script queries `orca agent installed --json` and `orca agent models --json`, loads `~/.agents/orca-council.json` strictly (honoring `disabled_models` and `disabled_families`), distributes `N` task-driven slots round-robin across available families (cleanly reusing models when `N > available_families`), validates optional Stage 0 lenses (`--brief-file` or declarative named presets via `council.py presets` / `--preset <name>`), computes a staged launch budget reserving mandatory stages separately from `optional_reserve`, and returns exact `--agent`, `--model`, and `--effort` flags plus a guaranteed-feasible quorum.
 2. **Persist run state and execute dynamically.**
    - In **Ask**, the host launches one auto-selected outside-family guest with a blind brief, finishes its own analysis while the guest runs, verifies checkable claims, and compares both positions.
    - In **Debate**, follow-up rounds go to the exact same worker through `orca orchestration send --to dispatch:<id>`, citing concrete evidence for every accepted or rejected point.
-   - In **Research**, the host creates an isolated Orca Run (`orca orchestration run-create`), breaks the question into `N` distinct angles with a falsifiable Decision Predicate (and optional per-lens `effort` across `tracks`, `panel`, `thesis`, `hypotheses`, or `hybrid` topologies), runs one-step `council.py run init --max-extra-dispatches <N>` + `stage1 prepare [--only-pending]` to render blind file-first briefs, ingests receipts atomically with idempotent budget tracking (`council.py run ingest-receipts --stage stage1|stage2|stage4|audit|challenge`), validates memo artifacts on disk (`council.py validate-memo` / `run status`), optionally runs one bounded anonymous single-crux check (`council.py challenge prepare`), and writes a durable operator-first Decision Brief (`<run_dir>/decision-brief.md`) alongside an append-only `decisions.tsv` trail (with optional outside-family Trail+Brief Audit via `council.py audit prepare` or full opt-in critique via `critique=on`).
+   - In **Research**, the host creates an isolated Orca Run (`orca orchestration run-create`), breaks the question into `N` distinct angles with a falsifiable Decision Predicate (using a named preset like `deep-research`, `architecture-tradeoff`, `vendor-compare`, or `postmortem`, or custom lenses with optional per-lens `effort` across `tracks`, `panel`, `thesis`, `hypotheses`, or `hybrid` topologies), runs one-step `council.py run init --max-extra-dispatches <N>` + `stage1 prepare [--only-pending]` to render blind file-first briefs, ingests receipts atomically with idempotent budget tracking (`council.py run ingest-receipts --stage stage1|stage2|stage4|audit|challenge`), validates memo artifacts on disk (`council.py validate-memo` / `run status`), builds a deterministic post-Stage-1 claim/question digest without mutating `state.json` (`council.py digest --run-dir <run_dir>`), optionally runs one bounded anonymous single-crux check (`council.py challenge prepare`), and writes a durable operator-first Decision Brief (`<run_dir>/decision-brief.md`) alongside an append-only `decisions.tsv` trail (with optional outside-family Trail+Brief Audit via `council.py audit prepare` or full opt-in critique via `critique=on`).
 3. **Keep every turn advisory, recoverable, and verified.** When inside a Git repo, `council.py snapshot` records pre- and post-round fingerprints to verify zero project files changed; outside a Git repo it returns a clean no-op. Attempt-scoped memo paths, memo-contract stub filtering (excluding stubs and failed/quota-blocked/unknown starts from quorum), overdue side-effect budgets (`stuck_after_sec`), idempotent `council.py run resume` (reusing `COMPLETE` memos, blocking unsafe slots with explicit required actions, and emitting commands only for safe pending dispatches), `council.py run replan` for user-approved mid-run seat changes, and persisted `orca_run_id` / `task_id` / `dispatch_id` / `decisions.tsv` records enable clean compaction recovery without silent provider switching or unsafe retries on `unverifiable` liveness.
 
 ## Examples
@@ -212,6 +212,7 @@ What happens: the host recommends the right mode (**Ask**, **Debate**, or **Rese
 ```text
 orca-llm-council/
 ├── scripts/
+│   ├── eval_digest_pilot.py
 │   ├── install.sh
 │   └── validate.py
 ├── skills/
@@ -220,6 +221,11 @@ orca-llm-council/
 │   │   ├── modes/
 │   │   │   ├── debate.md
 │   │   │   └── research.md
+│   │   ├── presets/
+│   │   │   ├── architecture-tradeoff.json
+│   │   │   ├── deep-research.json
+│   │   │   ├── postmortem.json
+│   │   │   └── vendor-compare.json
 │   │   ├── scripts/
 │   │   │   └── council.py
 │   │   └── tests/
@@ -231,10 +237,11 @@ orca-llm-council/
 
 ## Development and verification
 
-Run the validator and unit test suite:
+Run the validator, unit test suite, and offline 10-case digest pilot:
 
 ```bash
 python3 scripts/validate.py
+python3 scripts/eval_digest_pilot.py
 ```
 
 ## Acknowledgments

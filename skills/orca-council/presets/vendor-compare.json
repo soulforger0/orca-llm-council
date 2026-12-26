@@ -1,0 +1,36 @@
+{
+  "name": "vendor-compare",
+  "description": "Three-track vendor evaluation separating verified capabilities, total cost and lock-in, and operational risks with exit strategy.",
+  "topology": "tracks",
+  "depth": "standard",
+  "stakes": "medium",
+  "freshness": "recent",
+  "shared_questions": [
+    "Q1: Which candidate best satisfies the must-have functional and integration requirements based on verified documentation?",
+    "Q2: What is the realistic 3-year total cost of ownership and switching cost for each candidate?",
+    "Q3: Which single risk, SLA gap, or lock-in constraint is a deal-breaker?"
+  ],
+  "lenses": [
+    {
+      "id": "capabilities-and-docs",
+      "question": "Verify feature coverage, API limits, security compliance, and integration fit across candidate vendors.",
+      "sources": "Official vendor documentation, API references, security whitepapers, and release changelogs",
+      "method": "Requirement-by-requirement capability matrix grounded in cited documentation and limits",
+      "exclusions": "Do not rely on marketing claims without doc citations; leave pricing and contract terms to the TCO track"
+    },
+    {
+      "id": "tco-and-lock-in",
+      "question": "Model direct licensing, usage scaling tiers, hidden add-ons, migration effort, and proprietary lock-in surfaces.",
+      "sources": "Published pricing tables, usage calculators, contract terms, and data-export specifications",
+      "method": "Unit-economics sensitivity modeling at baseline and 3x growth alongside portability audit",
+      "exclusions": "Do not duplicate API feature matrices; focus on total cost trajectory and switching friction"
+    },
+    {
+      "id": "risks-and-exit",
+      "question": "Evaluate vendor reliability, support quality, roadmap stability, outage history, and concrete exit or fallback paths.",
+      "sources": "Status-page histories, independent user postmortems, SLA exclusions, and data-egress policies",
+      "method": "Downside risk audit and exit-plan feasibility test under vendor deprecation or price-hike scenarios",
+      "exclusions": "Do not repeat baseline feature checklists; focus on operational resilience and reversibility"
+    }
+  ]
+}

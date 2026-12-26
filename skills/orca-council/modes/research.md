@@ -41,6 +41,7 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
      - `thesis`: opposing propositions with symmetric evidence standards and explicit concession triggers.
      - `hypotheses`: shared list of 3-5 competing hypotheses (including "other") tested against distinct evidence streams.
    - Save the Stage 0 brief spec as JSON (`stakes`, `freshness`, `decision_predicate`, `constraints`, `assumptions`, `shared_questions`, and `lenses` with optional per-lens `effort`) to pass via `--brief-file` (automatically setting slot count to `len(lenses)` when `--slots` is omitted).
+   - Or reuse a declarative named Stage 0 preset via `--preset <name>` (mutually exclusive with `--brief-file`). Run `python3 HELPER presets` to list bundled presets (`deep-research`, `architecture-tradeoff`, `vendor-compare`, `postmortem`) and any user overrides placed in `~/.agents/orca-council/presets/<name>.json`. Explicit CLI flags (`--topology`, `--depth`, `--stakes`, `--freshness`, `--slots`) override preset defaults; when `--slots N` is smaller than the preset's lens list, the first `N` lenses are bound with a warning.
 
 3. **Create a dedicated Orca Run and initialize persistent state in one step (no `/tmp`):**
 
@@ -55,7 +56,8 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
    ```text
    python3 HELPER run init --topic "<short-slug>" --question "<user question>" \
      --orca-run-id <orca_run_id> --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
-     --topology <tracks|panel|hybrid|thesis|hypotheses> --depth <quick|standard|deep> \
+     [--preset <deep-research|architecture-tradeoff|vendor-compare|postmortem>] \
+     [--topology <tracks|panel|hybrid|thesis|hypotheses>] [--depth <quick|standard|deep>] \
      [--stakes <low|medium|high>] [--freshness <static|recent|live>] \
      [--slots <1-8>] [--critique off|on] [--max-extra-dispatches <N>] [--brief-file <stage0-brief.json>]
    ```
@@ -137,9 +139,15 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
 
 ## Stage 2 (Default Final Stage): Synthesis, durable Decision Brief, and graduated audit
 
-Once Stage 1 meets quorum (and opt-in `critique=on` is off), proceed **directly to synthesis**.
+Once Stage 1 meets quorum (and opt-in `critique=on` is off), build the deterministic post-Stage-1 digest first and then proceed **directly to synthesis**:
 
-If `chair` is `host`, synthesize directly and **always write the full brief to `<run_dir>/decision-brief.md`**; if `chair` is a dedicated configured model, dispatch one final read-only synthesis worker (writing `<run_dir>/decision-brief.md` before `worker_done --report-path` and tracking via `HELPER run record --chair-task-id ... --chair-dispatch-id ... --chair-status ...`) with all accepted Stage 1 memos.
+```text
+python3 HELPER digest --run-dir <run_dir> [--allow-incomplete]
+```
+
+`council.py digest` is strictly read-only on `state.json` (never mutating `stage` or `state_revision`, and refusing `stopped`/`aborted` runs or runs with an unwritten blind host slot unless `--allow-incomplete` is passed). It writes `<run_dir>/stage1/digest.json` and `<run_dir>/stage1/digest.md` atomically, joining all accepted memos across `Q1..Qn`, indexing `C1..` claims with `stage1/<slot>.md:<line>` pointers (merging valid `<slot>.ledger.json` sidecars when present and falling back cleanly to prose), deduplicating repeated URL and `file:line` citations, and preserving every rival counter-case, falsifier, and `## Gaps` entry verbatim. Use `digest.md` as the first-pass comparison map and open the full Stage 1 memos at `stage1/<slot>.md:<line>` on decisive cruxes, contradictions, and dissenting passages.
+
+If `chair` is `host`, synthesize directly and **always write the full brief to `<run_dir>/decision-brief.md`**; if `chair` is a dedicated configured model, dispatch one final read-only synthesis worker (writing `<run_dir>/decision-brief.md` before `worker_done --report-path` and tracking via `HELPER run record --chair-task-id ... --chair-dispatch-id ... --chair-status ...`) with `stage1/digest.md` and all accepted Stage 1 memos.
 
 Apply the **Chair Synthesis Rules**:
 - **Anti-majority & graft discipline:** never average opposing views or count votes; an evidence-backed point from one track overrides repeated unsupported claims. Build one coherent base mental model and graft proven insights rather than stitching fragments mechanically. If all tracks converge suspiciously easily, suspect shared framing or a shared blind spot; if they wildly diverge on fundamentals, diagnose the framing gap instead of averaging.
@@ -200,6 +208,16 @@ Run Stage 2 cross-family anonymous critique **only** when the user explicitly re
 2. After Stage 1 quorum, run `python3 HELPER stage2 prepare --run-dir <run_dir>` to freeze `label_map`, build isolated per-reviewer packets strictly from `plan.review_plan`, and emit tailored `research-critique` JSON schemas.
 3. Dispatch fresh blind external reviewers (and write any `reviewer_is_host: true` critique), ingest receipts (`--stage stage2`), and validate each returned `output_path` with `python3 HELPER validate-review --schema research --run-dir <run_dir> --critique-id <id> --file <output_path>` (omit `--out` so `validate-review` writes the revision-scoped validated JSON path by default and never overwrites prior revision evidence).
 4. Feed the validated findings (`<critique_id>:<finding_id>`) directly into Chair synthesis.
+
+## Design boundaries (what Orca Council does not do)
+
+Orca Council intentionally excludes five patterns that conflict with cross-family independence, local CLI safety, or consumer quota budgets:
+
+1. **No LLM-written host orchestration scripts.** Control flow, state transitions, receipt correlation, packet isolation, and digest indexing live in audited, deterministic `council.py` subcommands rather than dynamically generated host scripts.
+2. **No high-fan-out fleets (`>8` slots) or silent auto-escalation.** Runs stay bounded at `1..8` slots, `<=4` concurrent starts per batch, downward-only effort clamping, and an explicit `optional_reserve` budget.
+3. **No single-vendor self-verification or majority-vote filtering.** Independent cross-family seats and evidence-backed Chair synthesis always override vote counts or same-family rubber-stamping.
+4. **No autonomous retries on `unverifiable` liveness or silent provider swaps.** Ambiguous worker liveness requires `worker-show` inspection, and quota exhaustion (`usageLimitReached`) stops for explicit operator choice instead of silently switching providers.
+5. **No code-editing build loops.** Every council turn is read-only and advisory (guarded by `council.py snapshot` inside Git repos); code implementation stays in dedicated coding skills.
 
 ## Worked example: `"should we buy gold under current economic climate"` (4 dynamic slots, 2 families)
 

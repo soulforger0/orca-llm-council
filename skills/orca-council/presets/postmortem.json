@@ -1,0 +1,43 @@
+{
+  "name": "postmortem",
+  "description": "Four competing root-cause hypotheses (code/config, infra/dependency, data/state, and competing other) for high-stakes incident diagnosis.",
+  "topology": "hypotheses",
+  "depth": "standard",
+  "stakes": "high",
+  "freshness": "recent",
+  "shared_questions": [
+    "Q1: Which causal timeline and mechanism best explains the observed failure symptoms without contradicting the evidence?",
+    "Q2: What single diagnostic check or log artifact definitively separates the leading hypothesis from rival hypotheses?",
+    "Q3: Which immediate containment and permanent structural fix prevents recurrence?"
+  ],
+  "lenses": [
+    {
+      "id": "code-and-config-hypothesis",
+      "question": "Test whether an application code regression, feature flag, or configuration change directly triggered the incident.",
+      "sources": "Recent commits, diffs, config files, deployment manifests, and application stack traces",
+      "method": "Change-correlation and code-path tracing from trigger condition to observed failure symptom",
+      "exclusions": "Do not assume infrastructure faults without ruling out code and configuration paths first"
+    },
+    {
+      "id": "infra-and-dependency-hypothesis",
+      "question": "Test whether runtime infrastructure, resource exhaustion, networking, or an upstream dependency caused or amplified the failure.",
+      "sources": "Host/container metrics, timeout settings, retry policies, dependency status reports, and orchestration logs",
+      "method": "Dependency-graph and resource-saturation analysis checking cascading timeouts and queueing effects",
+      "exclusions": "Do not ignore contradictory timing; explicitly note any symptom that an infra cause cannot explain"
+    },
+    {
+      "id": "data-and-state-hypothesis",
+      "question": "Test whether corrupt state, schema drift, stale caches, race conditions, or poison-pill inputs caused the failure.",
+      "sources": "State files, database schemas, migration logs, cache invalidation rules, and sample failing payloads",
+      "method": "State-invariant and data-lineage audit verifying whether persisted state violated downstream assumptions",
+      "exclusions": "Do not speculate about data corruption without identifying the concrete state transition or input shape"
+    },
+    {
+      "id": "competing-other-hypothesis",
+      "question": "Formulate and test the strongest alternative or multi-factor root-cause hypothesis not covered by the first three tracks.",
+      "sources": "Cross-cutting timeline anomalies, external traffic shifts, operator actions, and unexplained side effects",
+      "method": "Hypothesis-of-last-resort testing compound triggers, hidden coupling, and falsifiers against all sibling hypotheses",
+      "exclusions": "Do not merely summarize the other three categories; propose a genuinely distinct causal explanation or compound mechanism"
+    }
+  ]
+}
