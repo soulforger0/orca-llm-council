@@ -3401,11 +3401,16 @@ def _assert_active_dispatch_identity(
 ) -> None:
     if isinstance(entry, dict) and str(entry.get("status") or "").lower() == "dispatched":
         existing_did = str(entry.get("dispatch_id") or "").strip()
-        new_did = str(new_dispatch_id or "").strip()
-        if existing_did and new_did and new_did != existing_did:
-            raise CouncilError(
-                f"Active {label} dispatch '{existing_did}' cannot be replaced by '{new_did}' while still dispatched; settle '{existing_did}' first."
-            )
+        if existing_did and new_dispatch_id is not None:
+            new_did = str(new_dispatch_id).strip()
+            if not new_did:
+                raise CouncilError(
+                    f"Active {label} dispatch '{existing_did}' cannot be cleared with an empty dispatch ID while still dispatched; settle '{existing_did}' first."
+                )
+            if new_did != existing_did:
+                raise CouncilError(
+                    f"Active {label} dispatch '{existing_did}' cannot be replaced by '{new_did}' while still dispatched; settle '{existing_did}' first."
+                )
 
 
 def _assert_can_start_chair(

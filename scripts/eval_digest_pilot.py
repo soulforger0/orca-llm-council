@@ -357,6 +357,26 @@ def _count_duplicate_sentences(text: str) -> int:
     return dups
 
 
+def _extract_prose_paragraphs(text: str) -> list[str]:
+    paragraphs: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped:
+            continue
+        if (
+            stripped.startswith("#")
+            or stripped.startswith("As-of date:")
+            or re.match(r"^(?:[-*+]|\d+\.)\s+", stripped)
+        ):
+            continue
+        paragraphs.append(re.sub(r"\s+", " ", stripped.lower()))
+    return paragraphs
+
+
 def _build_standard_sections(
     scenario: dict[str, Any],
     slot_idx: int,
@@ -527,6 +547,7 @@ def _build_deep_sections(
     unique_url: str,
     unique_file: str,
 ) -> list[str]:
+    domain = scenario["domain"]
     u0, u1, u2 = scenario["shared_urls"]
     f0, f1 = scenario["shared_files"]
     base = scenario["baseline_system"]
@@ -592,10 +613,10 @@ def _build_deep_sections(
                 f"Shared benchmark repositories referenced at {unique_url} guarantee future reviewers can rerun exact comparative baselines without guesswork."
             ),
             (
-                f"Long-horizon monitoring pairs leading indicators of capacity saturation with lagging business impact metrics so comparative conclusions stay fresh. "
-                f"Whenever quarterly telemetry deviates more than 15% from baseline projections, owners trigger a structured reassessment rather than letting stale assumptions linger. "
-                f"Cross-training engineers across both legacy fallback paths and new operational runbooks protects continuity during team rotations. "
-                f"Clear sunset dates for temporary comparison harnesses ensure monitoring stays lean once the strategic path is firmly settled."
+                f"Long-horizon tracking for {domain} pairs saturation alerts in {f0} with actuals in {f1} so comparisons stay current. "
+                f"Whenever quarterly telemetry diverges over 15% on {cost}, owners rerun {probe} instead of trusting stale assumptions. "
+                f"Cross-training responders on both {base} fallbacks and {cand} runbooks protects continuity through team rotations. "
+                f"Clear sunset dates after {stage} keep temporary harnesses lean once the strategic path is settled."
             ),
         ]
     if slot_idx == 2:
@@ -861,6 +882,9 @@ def _run_stratum(stratum: dict[str, Any]) -> dict[str, Any]:
     variant_a_combined_words_all: list[int] = []
     lexical_ratios: list[float] = []
     total_duplicate_sentences = 0
+    seen_prose_paragraphs: set[str] = set()
+    total_prose_paragraphs = 0
+    cross_case_duplicate_paragraphs = 0
 
     variant_b_full_words_all: list[int] = []
     variant_b_digest_words_all: list[int] = []
@@ -890,6 +914,12 @@ def _run_stratum(stratum: dict[str, Any]) -> dict[str, Any]:
             for slot_idx, (sid, _, _, _) in enumerate(SLOT_SPECS):
                 memo_text, ledger = _build_slot_memo_and_ledger(scenario, case_idx, slot_idx, stratum_name)
                 total_duplicate_sentences += _count_duplicate_sentences(memo_text)
+                for para in _extract_prose_paragraphs(memo_text):
+                    total_prose_paragraphs += 1
+                    if para in seen_prose_paragraphs:
+                        cross_case_duplicate_paragraphs += 1
+                    else:
+                        seen_prose_paragraphs.add(para)
                 mpath = Path(state["slots"][sid]["memo_path"])
                 mpath.write_text(memo_text, encoding="utf-8")
                 council.record_run_update(rdir, slot_id=sid, status="succeeded")
@@ -1091,6 +1121,9 @@ def _run_stratum(stratum: dict[str, Any]) -> dict[str, Any]:
         "max_memo_words": max(variant_a_prose_words_all) if variant_a_prose_words_all else 0,
         "mean_lexical_ratio": round(sum(lexical_ratios) / max(1, len(lexical_ratios)), 3),
         "duplicate_sentence_count": total_duplicate_sentences,
+        "prose_paragraph_count": total_prose_paragraphs,
+        "distinct_prose_paragraphs": len(seen_prose_paragraphs),
+        "cross_case_duplicate_paragraphs": cross_case_duplicate_paragraphs,
         "variant_a_embedded_ledger": {
             "memos_evaluated": variant_a_total_memos,
             "nominal_ceiling_words": nominal_ceiling_words,
@@ -1130,7 +1163,15 @@ def _run_stratum(stratum: dict[str, Any]) -> dict[str, Any]:
             "mean_source_dedup_pct": mean_dedup,
             "parse_failures": variant_b_parse_failures,
             "parse_failure_rate_pct": b_parse_fail_pct,
-            "digest_recommended": mean_net_red > 0.0,
+            "digest_recommended": (
+                gate_passed
+                if gate_applicable
+                else (
+                    mean_net_red > 0.0
+                    and variant_b_missed_dissent == 0
+                    and b_parse_fail_pct < MAX_PARSE_FAILURE_GATE
+                )
+            ),
         },
         "ship_gate": {
             "applicable": gate_applicable,
@@ -1150,6 +1191,9 @@ def run_pilot() -> dict[str, Any]:
     for stratum in STRATA:
         strata_reports[str(stratum["name"])] = _run_stratum(stratum)
 
+    total_cases = len(SCENARIOS)
+    memos_per_case = len(SLOT_SPECS)
+
     short_rep = strata_reports["short_concise"]
     std_rep = strata_reports["standard"]
     deep_rep = strata_reports["deep"]
@@ -1158,13 +1202,77 @@ def run_pilot() -> dict[str, Any]:
     deep_passed = bool(deep_rep["ship_gate"]["passed"])
     overall_passed = std_passed and deep_passed
 
-    short_net = short_rep["variant_b_deterministic_digest"]["mean_net_reduction_pct"]
-    std_net = std_rep["variant_b_deterministic_digest"]["mean_net_reduction_pct"]
-    deep_net = deep_rep["variant_b_deterministic_digest"]["mean_net_reduction_pct"]
+    short_vb = short_rep["variant_b_deterministic_digest"]
+    std_vb = std_rep["variant_b_deterministic_digest"]
+    deep_vb = deep_rep["variant_b_deterministic_digest"]
+
+    short_net = short_vb["mean_net_reduction_pct"]
+    std_net = std_vb["mean_net_reduction_pct"]
+    deep_net = deep_vb["mean_net_reduction_pct"]
+
+    short_dissent = int(short_vb["minority_dissent_preserved_cases"])
+
+    recommended_strata: list[str] = []
+    use_digest_for: list[str] = []
+    read_directly_for: list[str] = []
+    stratum_use_notes = {
+        "standard": f"standard multi-memo runs (~800-1200w/memo; validated on {memos_per_case}-memo workloads as a conservative default)",
+        "deep": f"deep multi-memo runs (~1000-1500w/memo; validated on {memos_per_case}-memo workloads as a conservative default)",
+    }
+    if short_vb["digest_recommended"]:
+        recommended_strata.append("short_concise")
+        use_digest_for.append(
+            f"quick / short concise multi-memo runs (~350-450w/memo; validated on {memos_per_case}-memo workloads)"
+        )
+    else:
+        read_directly_for.append(
+            "quick / short concise memos (~350-450w/memo; negative net reduction because digest scaffolding outweighs savings)"
+        )
+
+    passed_clauses: list[str] = []
+    failed_clauses: list[str] = []
+    for sname, srep, svb in (
+        ("standard", std_rep, std_vb),
+        ("deep", deep_rep, deep_vb),
+    ):
+        clause = (
+            f"{sname} ({svb['mean_net_reduction_pct']}% mean net reduction, "
+            f"{int(svb['minority_dissent_preserved_cases'])}/{total_cases} minority dissent preserved, "
+            f"{int(svb['parse_failures'])}/{total_cases} parse failures)"
+        )
+        if bool(srep["ship_gate"]["passed"]):
+            recommended_strata.append(sname)
+            use_digest_for.append(stratum_use_notes[sname])
+            passed_clauses.append(clause)
+        else:
+            read_directly_for.append(f"{sname} runs (failed pilot ship gate)")
+            failed_clauses.append(clause)
+
+    short_clause = (
+        f"short_concise / quick memos showed {short_net}% mean net change "
+        f"({short_dissent}/{total_cases} minority dissent preserved)"
+    )
+    if passed_clauses and not failed_clauses:
+        guidance_summary = (
+            f"Use digest on {' and '.join(passed_clauses)} multi-memo runs "
+            f"(validated on {memos_per_case}-memo workloads as a conservative default); "
+            f"read short_concise / quick memos directly ({short_clause}, so digest scaffolding outweighs savings)."
+        )
+    elif passed_clauses and failed_clauses:
+        guidance_summary = (
+            f"Ship gate failed overall: do not recommend {' or '.join(failed_clauses)}; "
+            f"only {' and '.join(passed_clauses)} cleared the gate on tested {memos_per_case}-memo workloads; "
+            f"{short_clause}."
+        )
+    else:
+        guidance_summary = (
+            f"Ship gate failed: do not recommend digest for {' or '.join(failed_clauses)} "
+            f"on tested {memos_per_case}-memo workloads; {short_clause}."
+        )
 
     return {
-        "cases_evaluated": len(SCENARIOS),
-        "memos_per_case": len(SLOT_SPECS),
+        "cases_evaluated": total_cases,
+        "memos_per_case": memos_per_case,
         "strata_evaluated": [str(s["name"]) for s in STRATA],
         "assumptions": {
             "workload_kind": "multi_strata_synthetic_domain_regression",
@@ -1184,26 +1292,18 @@ def run_pilot() -> dict[str, Any]:
         },
         "strata": strata_reports,
         "variant_a_embedded_ledger": std_rep["variant_a_embedded_ledger"],
-        "variant_b_deterministic_digest": std_rep["variant_b_deterministic_digest"],
+        "variant_b_deterministic_digest": std_vb,
         "break_even_guidance": {
-            "use_digest_for": [
-                "standard 4+ memo runs (~800-1200w/memo)",
-                "deep 4+ memo runs (~1000-1500w/memo)",
-            ],
-            "read_directly_for": [
-                "quick / short concise memos (~350-450w/memo)",
-                "runs with fewer than 4 memos",
-            ],
+            "tested_memos_per_case": memos_per_case,
+            "recommended_strata": recommended_strata,
+            "use_digest_for": use_digest_for,
+            "read_directly_for": read_directly_for,
             "measured_net_reduction_pct": {
                 "short_concise": short_net,
                 "standard": std_net,
                 "deep": deep_net,
             },
-            "summary": (
-                f"Use digest on standard ({std_net}% mean net reduction, 10/10 minority dissent preserved) and "
-                f"deep ({deep_net}% mean net reduction, 10/10 minority dissent preserved) 4+ memo runs; "
-                f"read short_concise / quick memos directly ({short_net}% net change means digest adds structural overhead)."
-            ),
+            "summary": guidance_summary,
         },
         "ship_gate": {
             "passed": overall_passed,
@@ -1242,7 +1342,9 @@ def main(argv: list[str] | None = None) -> int:
             gate_lbl = "INFO (read directly)" if not sg["applicable"] else ("PASS" if sg["passed"] else "FAIL")
             print(
                 f"[{sname} | depth={srep['depth']} | mean {srep['mean_memo_words']}w/memo "
-                f"(range {srep['min_memo_words']}-{srep['max_memo_words']}w, dup_sentences={srep['duplicate_sentence_count']})]"
+                f"(range {srep['min_memo_words']}-{srep['max_memo_words']}w, "
+                f"dup_sentences={srep['duplicate_sentence_count']}, "
+                f"dup_paragraphs={srep['cross_case_duplicate_paragraphs']})]"
             )
             print(
                 f"  Variant A (embedded JSON ledger): mean {va['mean_prose_words']}w prose + {va['mean_ledger_words']}w ledger = "

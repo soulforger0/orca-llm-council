@@ -2,6 +2,7 @@
 """Unit tests for scripts/council.py (no network, no live Orca required)."""
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -6260,6 +6261,19 @@ class TestCouncil(unittest.TestCase):
                 with self.assertRaises(council.CouncilError):
                     council.record_run_update(rdir, chair_dispatch_id="d2", chair_status=st_val)
                 self.assertEqual(state_path.read_bytes(), chair_before)
+            for empty_did in ("", "   "):
+                for st_val in ("succeeded", "completed", "failed", "stopped", "dispatched", None):
+                    with self.assertRaises(council.CouncilError):
+                        council.record_run_update(rdir, chair_dispatch_id=empty_did, chair_status=st_val)
+                    self.assertEqual(state_path.read_bytes(), chair_before)
+            cli_chair_empty = subprocess.run(
+                [sys.executable, str(council.__file__), "run", "record", "--run-dir", str(rdir), "--chair-dispatch-id", ""],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(cli_chair_empty.returncode, 0)
+            self.assertEqual(state_path.read_bytes(), chair_before)
 
             (s4_rec / "chair.out").write_text(
                 json.dumps({
@@ -6328,6 +6342,19 @@ class TestCouncil(unittest.TestCase):
                 with self.assertRaises(council.CouncilError):
                     council.record_run_update(rdir, audit_dispatch_id="a2", audit_status=st_val)
                 self.assertEqual(state_path.read_bytes(), audit_before)
+            for empty_did in ("", "   "):
+                for st_val in ("succeeded", "failed", "stopped", "dispatched", None):
+                    with self.assertRaises(council.CouncilError):
+                        council.record_run_update(rdir, audit_dispatch_id=empty_did, audit_status=st_val)
+                    self.assertEqual(state_path.read_bytes(), audit_before)
+            cli_audit_empty = subprocess.run(
+                [sys.executable, str(council.__file__), "run", "record", "--run-dir", str(rdir), "--audit-dispatch-id", ""],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(cli_audit_empty.returncode, 0)
+            self.assertEqual(state_path.read_bytes(), audit_before)
 
             (au_rec / "audit.out").write_text(
                 json.dumps({
@@ -6377,6 +6404,19 @@ class TestCouncil(unittest.TestCase):
                 with self.assertRaises(council.CouncilError):
                     council.record_run_update(rdir, challenge_dispatch_id="c2", challenge_status=st_val)
                 self.assertEqual(state_path.read_bytes(), challenge_before)
+            for empty_did in ("", "   "):
+                for st_val in ("succeeded", "failed", "stopped", "dispatched", None):
+                    with self.assertRaises(council.CouncilError):
+                        council.record_run_update(rdir, challenge_dispatch_id=empty_did, challenge_status=st_val)
+                    self.assertEqual(state_path.read_bytes(), challenge_before)
+            cli_ch_empty = subprocess.run(
+                [sys.executable, str(council.__file__), "run", "record", "--run-dir", str(rdir), "--challenge-dispatch-id", ""],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(cli_ch_empty.returncode, 0)
+            self.assertEqual(state_path.read_bytes(), challenge_before)
 
             c_rec.write_text(
                 json.dumps({
@@ -6419,14 +6459,22 @@ class TestCouncil(unittest.TestCase):
         self.assertEqual(report["strata_evaluated"], ["short_concise", "standard", "deep"])
         self.assertIn("break_even_guidance", report)
 
+        expected_paragraphs = {"short_concise": 40, "standard": 240, "deep": 400}
         for sname in ("short_concise", "standard", "deep"):
             srep = report["strata"][sname]
             self.assertEqual(srep["duplicate_sentence_count"], 0)
+            self.assertEqual(srep["cross_case_duplicate_paragraphs"], 0)
+            self.assertEqual(srep["prose_paragraph_count"], expected_paragraphs[sname])
+            self.assertEqual(srep["distinct_prose_paragraphs"], expected_paragraphs[sname])
             vb_s = srep["variant_b_deterministic_digest"]
             self.assertEqual(vb_s["missed_minority_dissent"], 0)
             self.assertEqual(vb_s["minority_dissent_preserved_cases"], 10)
             self.assertEqual(vb_s["parse_failures"], 0)
             self.assertLess(vb_s["parse_failure_rate_pct"], 5.0)
+
+        self.assertEqual(report["break_even_guidance"]["recommended_strata"], ["standard", "deep"])
+        self.assertEqual(report["break_even_guidance"]["tested_memos_per_case"], 4)
+        self.assertIn("10/10 minority dissent preserved", report["break_even_guidance"]["summary"])
 
         short_rep = report["strata"]["short_concise"]
         self.assertEqual(short_rep["depth"], "quick")
@@ -6457,6 +6505,39 @@ class TestCouncil(unittest.TestCase):
         self.assertTrue(report["ship_gate"]["passed"])
         self.assertTrue(report["ship_gate"]["standard_passed"])
         self.assertTrue(report["ship_gate"]["deep_passed"])
+
+    def test_eval_digest_pilot_summary_reflects_mocked_dissent_failure(self) -> None:
+        pilot_script = Path(__file__).resolve().parents[3] / "scripts" / "eval_digest_pilot.py"
+        spec = importlib.util.spec_from_file_location("eval_digest_pilot_testmod", pilot_script)
+        assert spec is not None and spec.loader is not None
+        pilot_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pilot_mod)
+
+        orig_build = pilot_mod.council.build_stage1_digest
+
+        def drop_one_standard_dissent(run_dir: Path, *args: object, **kwargs: object) -> dict[str, object]:
+            res = orig_build(run_dir, *args, **kwargs)
+            if run_dir.name == "standard-case-01-postgres-clickhouse":
+                res["dissent_and_falsifiers"] = []
+                Path(res["digest_md_path"]).write_text("# Digest without dissent\n", encoding="utf-8")
+            return res
+
+        with mock.patch.object(pilot_mod.council, "build_stage1_digest", side_effect=drop_one_standard_dissent):
+            report = pilot_mod.run_pilot()
+
+        self.assertFalse(report["ship_gate"]["passed"])
+        self.assertFalse(report["ship_gate"]["standard_passed"])
+        self.assertTrue(report["ship_gate"]["deep_passed"])
+        std_vb = report["strata"]["standard"]["variant_b_deterministic_digest"]
+        self.assertEqual(std_vb["minority_dissent_preserved_cases"], 9)
+        self.assertEqual(std_vb["missed_minority_dissent"], 1)
+        self.assertFalse(std_vb["digest_recommended"])
+        guidance = report["break_even_guidance"]
+        self.assertEqual(guidance["recommended_strata"], ["deep"])
+        self.assertFalse(any(item.startswith("standard ") for item in guidance["use_digest_for"]))
+        self.assertIn("9/10 minority dissent preserved", guidance["summary"])
+        self.assertIn("do not recommend standard", guidance["summary"])
+        self.assertNotIn("Use digest on standard", guidance["summary"])
 
 
 if __name__ == "__main__":
