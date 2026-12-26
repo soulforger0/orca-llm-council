@@ -3398,25 +3398,33 @@ def _assert_active_dispatch_identity(
     new_dispatch_id: str | None,
     *,
     label: str,
+    require_id: bool = False,
 ) -> None:
     if isinstance(entry, dict) and str(entry.get("status") or "").lower() == "dispatched":
         existing_did = str(entry.get("dispatch_id") or "").strip()
-        if existing_did and new_dispatch_id is not None:
-            new_did = str(new_dispatch_id).strip()
-            if not new_did:
-                raise CouncilError(
-                    f"Active {label} dispatch '{existing_did}' cannot be cleared with an empty dispatch ID while still dispatched; settle '{existing_did}' first."
-                )
-            if new_did != existing_did:
-                raise CouncilError(
-                    f"Active {label} dispatch '{existing_did}' cannot be replaced by '{new_did}' while still dispatched; settle '{existing_did}' first."
-                )
+        if existing_did:
+            if new_dispatch_id is None:
+                if require_id:
+                    raise CouncilError(
+                        f"Active {label} dispatch '{existing_did}' cannot be updated by a receipt without a matching dispatch ID; settle '{existing_did}' first."
+                    )
+            else:
+                new_did = str(new_dispatch_id).strip()
+                if not new_did:
+                    raise CouncilError(
+                        f"Active {label} dispatch '{existing_did}' cannot be cleared with an empty dispatch ID while still dispatched; settle '{existing_did}' first."
+                    )
+                if new_did != existing_did:
+                    raise CouncilError(
+                        f"Active {label} dispatch '{existing_did}' cannot be replaced by '{new_did}' while still dispatched; settle '{existing_did}' first."
+                    )
 
 
 def _assert_can_start_chair(
     state: dict[str, Any],
     *,
     new_dispatch_id: str | None = None,
+    require_id: bool = False,
 ) -> None:
     plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
     curr_rev = int(state.get("plan_revision") or 1)
@@ -3425,6 +3433,7 @@ def _assert_can_start_chair(
         _active_chair_dispatch(state),
         new_dispatch_id,
         label="Chair",
+        require_id=require_id,
     )
 
     if plan.get("critique_enabled"):
@@ -7689,6 +7698,29 @@ def ingest_receipts(
             state["chair_dispatch"] = {"status": "pending", "plan_revision": curr_rev}
         return state["chair_dispatch"]
 
+    def _assert_singleton_receipt_identity(kind: str, dispatch_id: Any) -> None:
+        if kind == "chair":
+            _assert_active_dispatch_identity(
+                _active_chair_dispatch(state),
+                dispatch_id,
+                label="Chair",
+                require_id=True,
+            )
+        elif kind == "audit":
+            _assert_active_dispatch_identity(
+                _active_audit(state),
+                dispatch_id,
+                label="audit",
+                require_id=True,
+            )
+        elif kind == "challenge":
+            _assert_active_dispatch_identity(
+                _active_crux_check(state),
+                dispatch_id,
+                label="challenge",
+                require_id=True,
+            )
+
     results: list[dict[str, Any]] = []
     warnings: list[str] = []
     observed_run_ids: set[str] = set()
@@ -7762,6 +7794,7 @@ def ingest_receipts(
         stderr_text = err_p.read_text(encoding="utf-8", errors="replace").strip() if err_p.is_file() else ""
 
         if not out_p.is_file():
+            _assert_singleton_receipt_identity(kind, None)
             any_problem = True
             target_entry["status"] = "dispatch_unknown"
             target_entry["note"] = "Missing receipt file; check `orca orchestration worker-list` before retrying."
@@ -7777,6 +7810,7 @@ def ingest_receipts(
             continue
         raw = out_p.read_text(encoding="utf-8", errors="replace").strip()
         if not raw:
+            _assert_singleton_receipt_identity(kind, None)
             any_problem = True
             target_entry["status"] = "dispatch_unknown"
             target_entry["receipt_path"] = str(out_p.resolve())
@@ -7794,6 +7828,7 @@ def ingest_receipts(
         try:
             payload = json.loads(raw)
         except ValueError:
+            _assert_singleton_receipt_identity(kind, None)
             any_problem = True
             target_entry["status"] = "dispatch_unknown"
             target_entry["receipt_path"] = str(out_p.resolve())
@@ -7821,7 +7856,13 @@ def ingest_receipts(
                 or (err_obj.get("requestId") if isinstance(err_obj, dict) else None)
             )
             partial_tid = (payload.get("taskId") if isinstance(payload, dict) else None) or res_partial.get("taskId")
-            partial_did = (payload.get("dispatchId") if isinstance(payload, dict) else None) or res_partial.get("dispatchId")
+            top_did = payload.get("dispatchId") if isinstance(payload, dict) else None
+            res_did = res_partial.get("dispatchId")
+            partial_did = (
+                top_did
+                if (top_did is not None and str(top_did).strip())
+                else (res_did if res_did is not None else top_did)
+            )
             err_run_id = (
                 (payload.get("runId") if isinstance(payload, dict) else None)
                 or res_partial.get("runId")
@@ -7843,12 +7884,7 @@ def ingest_receipts(
                     )
                     continue
 
-            if kind == "chair":
-                _assert_active_dispatch_identity(_active_chair_dispatch(state), partial_did, label="Chair")
-            elif kind == "audit":
-                _assert_active_dispatch_identity(_active_audit(state), partial_did, label="audit")
-            elif kind == "challenge":
-                _assert_active_dispatch_identity(_active_crux_check(state), partial_did, label="challenge")
+            _assert_singleton_receipt_identity(kind, partial_did)
 
             target_entry["status"] = "start_failed"
             target_entry["receipt_path"] = str(out_p.resolve())
@@ -7858,7 +7894,7 @@ def ingest_receipts(
             target_entry["next_action"] = next_act
             if partial_tid:
                 target_entry["task_id"] = partial_tid
-            if partial_did:
+            if partial_did is not None and str(partial_did).strip():
                 target_entry["dispatch_id"] = partial_did
             target_entry["note"] = (
                 f"Start failed at stage '{failed_stage}'; check worker-release/recovery before retrying."
@@ -7881,7 +7917,7 @@ def ingest_receipts(
             })
             continue
 
-        res = payload.get("result") or {}
+        res = payload.get("result") if isinstance(payload.get("result"), dict) else {}
         run_id_val = res.get("runId")
         task_id_val = res.get("taskId")
         dispatch_id_val = res.get("dispatchId")
@@ -7914,7 +7950,7 @@ def ingest_receipts(
                     f"Stale Chair receipt '{dispatch_id_val}' belongs to superseded plan_revision "
                     f"{target_entry.get('stale_plan_revision')}; launch a new Chair dispatch for plan_revision {curr_rev}."
                 )
-            _assert_can_start_chair(state, new_dispatch_id=dispatch_id_val)
+            _assert_can_start_chair(state, new_dispatch_id=dispatch_id_val, require_id=True)
         elif kind == "audit":
             archived_dids = {
                 str(a.get("dispatch_id") or "").strip()
@@ -7926,7 +7962,7 @@ def ingest_receipts(
                     f"Stale audit receipt '{dispatch_id_val}' belongs to a superseded audit revision/attempt; "
                     f"launch a new audit worker for plan_revision {curr_rev}."
                 )
-            _assert_active_dispatch_identity(_active_audit(state), dispatch_id_val, label="audit")
+            _assert_singleton_receipt_identity(kind, dispatch_id_val)
         elif kind == "critique":
             archived_dids = {
                 str(c.get("dispatch_id") or "").strip()
@@ -7945,7 +7981,7 @@ def ingest_receipts(
                     f"Stale challenge receipt '{dispatch_id_val}' belongs to a superseded revision/attempt; "
                     f"launch a new challenge worker for plan_revision {curr_rev}."
                 )
-            _assert_active_dispatch_identity(_active_crux_check(state), dispatch_id_val, label="challenge")
+            _assert_singleton_receipt_identity(kind, dispatch_id_val)
             if (
                 prev_status in ("succeeded", "completed")
                 and prev_dispatch_id
@@ -7969,7 +8005,8 @@ def ingest_receipts(
             target_entry["note"] = None
 
         target_entry["task_id"] = task_id_val
-        target_entry["dispatch_id"] = dispatch_id_val
+        if new_dispatch_id or not prev_dispatch_id:
+            target_entry["dispatch_id"] = dispatch_id_val
         target_entry["receipt_path"] = str(out_p.resolve())
         target_entry["last_error"] = None
         target_entry["failed_stage"] = None

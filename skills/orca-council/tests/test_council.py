@@ -6445,6 +6445,210 @@ class TestCouncil(unittest.TestCase):
             self.assertEqual(council.load_run_state(rdir)["crux_check"]["dispatch_id"], "c2")
             self.assertEqual(council.load_run_state(rdir)["crux_check"]["status"], "dispatched")
 
+    def test_idless_and_corrupt_receipts_cannot_displace_active_chair_audit_or_challenge(self) -> None:
+        cfg = {
+            "version": 2,
+            "roles": {
+                "chair": {"agent": "codex", "model": "gpt-6.3-astra", "effort": "high"},
+            },
+        }
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="standard",
+            stakes="high",
+            critique="off",
+            max_extra_dispatches=6,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="idless-receipt-guard",
+                plan=plan,
+                orca_run_id="run_idless",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            state_path = council.run_state_path(rdir)
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    f"Substantive memo for {sid} with grounded facts.\n",
+                    encoding="utf-8",
+                )
+                council.record_run_update(rdir, slot_id=sid, status="completed", attempt=1)
+
+            def verify_role(
+                *,
+                stage_name: str,
+                state_key: str,
+                receipt_path: Path,
+                first_tid: str,
+                first_did: str,
+                retry_tid: str,
+                retry_did: str,
+                record_d2_kwargs: dict[str, Any],
+            ) -> None:
+                receipt_path.parent.mkdir(parents=True, exist_ok=True)
+                if receipt_path.exists():
+                    receipt_path.unlink()
+
+                ing_missing = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertFalse(ing_missing["all_ok"])
+                self.assertEqual(ing_missing["receipts"][0]["receipt_status"], "missing")
+                self.assertEqual(council.load_run_state(rdir)[state_key]["status"], "dispatch_unknown")
+
+                receipt_path.write_text("", encoding="utf-8")
+                ing_empty = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertFalse(ing_empty["all_ok"])
+                self.assertEqual(ing_empty["receipts"][0]["receipt_status"], "cutoff_or_empty")
+                self.assertEqual(council.load_run_state(rdir)[state_key]["status"], "dispatch_unknown")
+
+                receipt_path.write_text("{truncated", encoding="utf-8")
+                ing_bad_json = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertFalse(ing_bad_json["all_ok"])
+                self.assertEqual(ing_bad_json["receipts"][0]["receipt_status"], "cutoff_or_invalid_json")
+                self.assertEqual(council.load_run_state(rdir)[state_key]["status"], "dispatch_unknown")
+
+                receipt_path.write_text(
+                    json.dumps({"ok": False, "runId": "run_idless", "error": {"message": "transient start error"}}),
+                    encoding="utf-8",
+                )
+                ing_pending_fail = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertFalse(ing_pending_fail["all_ok"])
+                self.assertEqual(council.load_run_state(rdir)[state_key]["status"], "start_failed")
+
+                receipt_path.write_text(
+                    json.dumps({
+                        "ok": True,
+                        "result": {"runId": "run_idless", "taskId": first_tid, "dispatchId": first_did},
+                    }),
+                    encoding="utf-8",
+                )
+                ing_active = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertTrue(ing_active["all_ok"])
+                active_entry = council.load_run_state(rdir)[state_key]
+                self.assertEqual(active_entry["dispatch_id"], first_did)
+                self.assertEqual(active_entry["status"], "dispatched")
+
+                before = state_path.read_bytes()
+
+                ok_idless_payloads = [
+                    {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid}},
+                    {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid, "dispatchId": None}},
+                    {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid, "dispatchId": ""}},
+                    {"ok": True, "result": {"runId": "run_idless", "taskId": retry_tid, "dispatchId": "   "}},
+                ]
+                for payload in ok_idless_payloads:
+                    receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+                    with self.assertRaises(council.CouncilError):
+                        council.ingest_receipts(rdir, stage=stage_name)
+                    self.assertEqual(state_path.read_bytes(), before)
+
+                with self.assertRaises(council.CouncilError):
+                    council.record_run_update(rdir, **record_d2_kwargs)
+                self.assertEqual(state_path.read_bytes(), before)
+
+                fail_idless_payloads = [
+                    {"ok": False, "runId": "run_idless", "error": {"message": "idless failure"}},
+                    {"ok": False, "runId": "run_idless", "dispatchId": None, "error": {"message": "none id failure"}},
+                    {"ok": False, "runId": "run_idless", "dispatchId": "", "error": {"message": "empty id failure"}},
+                    {"ok": False, "runId": "run_idless", "dispatchId": "   ", "error": {"message": "blank id failure"}},
+                    {"ok": False, "runId": "run_idless", "result": {"dispatchId": ""}, "error": {"message": "nested empty"}},
+                ]
+                for payload in fail_idless_payloads:
+                    receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+                    with self.assertRaises(council.CouncilError):
+                        council.ingest_receipts(rdir, stage=stage_name)
+                    self.assertEqual(state_path.read_bytes(), before)
+
+                receipt_path.unlink()
+                with self.assertRaises(council.CouncilError):
+                    council.ingest_receipts(rdir, stage=stage_name)
+                self.assertEqual(state_path.read_bytes(), before)
+
+                for raw_corrupt in ("", "   \n", "{malformed", "[]"):
+                    receipt_path.write_text(raw_corrupt, encoding="utf-8")
+                    with self.assertRaises(council.CouncilError):
+                        council.ingest_receipts(rdir, stage=stage_name)
+                    self.assertEqual(state_path.read_bytes(), before)
+
+                still_active = council.load_run_state(rdir)[state_key]
+                self.assertEqual(still_active["dispatch_id"], first_did)
+                self.assertEqual(still_active["status"], "dispatched")
+
+                receipt_path.write_text(
+                    json.dumps({
+                        "ok": False,
+                        "runId": "run_idless",
+                        "taskId": first_tid,
+                        "dispatchId": first_did,
+                        "error": {"message": f"{first_did} settled as start_failed"},
+                    }),
+                    encoding="utf-8",
+                )
+                ing_settled = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertFalse(ing_settled["all_ok"])
+                self.assertEqual(council.load_run_state(rdir)[state_key]["status"], "start_failed")
+
+                receipt_path.write_text(
+                    json.dumps({
+                        "ok": True,
+                        "result": {"runId": "run_idless", "taskId": retry_tid, "dispatchId": retry_did},
+                    }),
+                    encoding="utf-8",
+                )
+                ing_retry = council.ingest_receipts(rdir, stage=stage_name)
+                self.assertTrue(ing_retry["all_ok"])
+                retried = council.load_run_state(rdir)[state_key]
+                self.assertEqual(retried["dispatch_id"], retry_did)
+                self.assertEqual(retried["status"], "dispatched")
+
+            verify_role(
+                stage_name="stage4",
+                state_key="chair_dispatch",
+                receipt_path=rdir / "stage4" / "receipts" / "chair.out",
+                first_tid="tc1",
+                first_did="d1",
+                retry_tid="tc2",
+                retry_did="d2",
+                record_d2_kwargs={"chair_dispatch_id": "d2", "chair_status": "succeeded"},
+            )
+            council.record_run_update(rdir, chair_status="failed")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "failed")
+            council.record_run_update(rdir, chair_dispatch_id="d3", chair_status="succeeded")
+            self.assertEqual(council.load_run_state(rdir)["chair_dispatch"]["status"], "succeeded")
+
+            Path(state["decision_brief_path"]).write_text("# Brief\n\nVerdict.\n", encoding="utf-8")
+            council.prepare_brief_audit(rdir, catalog=self.catalog, orca_cli="orca")
+            verify_role(
+                stage_name="audit",
+                state_key="audit",
+                receipt_path=rdir / "audit" / "receipts" / "audit.out",
+                first_tid="ta1",
+                first_did="a1",
+                retry_tid="ta2",
+                retry_did="a2",
+                record_d2_kwargs={"audit_dispatch_id": "a2", "audit_status": "succeeded"},
+            )
+
+            prep_c = council.prepare_crux_challenge(
+                rdir,
+                claim="Disputed tail latency claim",
+                catalog=self.catalog,
+                orca_cli="orca",
+            )
+            verify_role(
+                stage_name="challenge",
+                state_key="crux_check",
+                receipt_path=Path(prep_c["receipt_out"]),
+                first_tid="tx1",
+                first_did="c1",
+                retry_tid="tx2",
+                retry_did="c2",
+                record_d2_kwargs={"challenge_dispatch_id": "c2", "challenge_status": "succeeded"},
+            )
+
     def test_eval_digest_pilot_clears_ship_gate(self) -> None:
         pilot_script = Path(__file__).resolve().parents[3] / "scripts" / "eval_digest_pilot.py"
         proc = subprocess.run(
