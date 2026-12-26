@@ -1892,6 +1892,24 @@ def _validate_non_negative_int(value: Any, name: str) -> int:
     return int(value)
 
 
+def _stage2_reviewer_target_key(seat: dict[str, Any] | None, family: str | None = None) -> str:
+    skey = _seat_key(seat)
+    if skey != "unknown":
+        return f"stage2:reviewer:{skey}"
+    fam = str(family or "unknown").strip() or "unknown"
+    return f"stage2:reviewer:{fam}"
+
+
+def _seat_worker_flags(seat: Any) -> list[str]:
+    if not isinstance(seat, dict):
+        return []
+    if seat.get("worker_flags"):
+        return list(seat["worker_flags"])
+    if seat.get("mode") == "host" or not seat.get("agent"):
+        return []
+    return format_worker_flags(seat)
+
+
 def _compute_plan_budget(
     slot_entries: list[dict[str, Any]],
     review_plan: list[dict[str, Any]],
@@ -1903,18 +1921,21 @@ def _compute_plan_budget(
 ) -> dict[str, Any]:
     optional_reserve = _validate_non_negative_int(max_extra_dispatches, "--max-extra-dispatches")
     planned_by_seat: dict[str, int] = {}
+    reserved_targets: list[str] = []
 
-    def add_seat(seat: dict[str, Any] | None) -> None:
+    def add_seat(seat: dict[str, Any] | None, fallback_key: str) -> None:
         key = _seat_key(seat)
-        if key != "unknown":
-            planned_by_seat[key] = planned_by_seat.get(key, 0) + 1
+        label = key if key != "unknown" else fallback_key
+        planned_by_seat[label] = planned_by_seat.get(label, 0) + 1
 
     stage1_cnt = 0
     for sl in slot_entries:
         if not isinstance(sl, dict) or sl.get("is_host"):
             continue
         stage1_cnt += 1
-        add_seat(sl.get("seat"))
+        sid = str(sl.get("slot_id") or f"slot-{stage1_cnt}")
+        reserved_targets.append(f"stage1:{sid}")
+        add_seat(sl.get("seat"), f"stage1:{sid}:unassigned")
 
     seen_reviewers: set[tuple[str, str, str]] = set()
     stage2_cnt = 0
@@ -1931,7 +1952,8 @@ def _compute_plan_budget(
             continue
         seen_reviewers.add(rkey)
         stage2_cnt += 1
-        add_seat(rseat)
+        reserved_targets.append(_stage2_reviewer_target_key(rseat, rfam))
+        add_seat(rseat, f"stage2:{rfam}:unassigned")
 
     chair_external = (
         isinstance(chair_seat, dict)
@@ -1940,11 +1962,16 @@ def _compute_plan_budget(
     )
     chair_cnt = 1 if chair_external else 0
     if chair_external:
-        add_seat(chair_seat)
+        reserved_targets.append("chair")
+        add_seat(chair_seat, "chair:unassigned")
 
     audit_cnt = 1 if recommend_brief_audit else 0
-    if audit_cnt and isinstance(audit_seat, dict) and audit_seat.get("mode") != "host":
-        add_seat(audit_seat)
+    if audit_cnt:
+        reserved_targets.append("audit")
+        if isinstance(audit_seat, dict) and audit_seat.get("mode") != "host":
+            add_seat(audit_seat, "audit:unassigned")
+        else:
+            planned_by_seat["audit:unassigned"] = planned_by_seat.get("audit:unassigned", 0) + 1
 
     reserved_by_stage = {
         "stage1": stage1_cnt,
@@ -1961,6 +1988,7 @@ def _compute_plan_budget(
     return {
         "max_concurrent_starts": MAX_CONCURRENT_STARTS,
         "reserved_by_stage": reserved_by_stage,
+        "reserved_targets": reserved_targets,
         "planned_total": planned_total,
         "projected_stage1_batches": projected_batches,
         "planned_by_seat": dict(sorted(planned_by_seat.items())),
@@ -1976,6 +2004,7 @@ def _empty_budget_spent() -> dict[str, Any]:
         "total_dispatches": 0,
         "optional_used": 0,
         "counted_dispatch_ids": [],
+        "consumed_reserved_targets": [],
     }
 
 
@@ -1986,10 +2015,23 @@ def _init_state_budget(
 ) -> dict[str, Any]:
     if isinstance(plan, dict) and isinstance(plan.get("budget"), dict):
         base = json.loads(json.dumps(plan["budget"]))
+        if "reserved_targets" not in base or not isinstance(base.get("reserved_targets"), list):
+            rigor = plan.get("rigor") if isinstance(plan.get("rigor"), dict) else {}
+            derived = _compute_plan_budget(
+                plan.get("slots") if isinstance(plan.get("slots"), list) else [],
+                plan.get("review_plan") if isinstance(plan.get("review_plan"), list) else [],
+                plan.get("chair") if isinstance(plan.get("chair"), dict) else {"mode": "host"},
+                recommend_brief_audit=bool(rigor.get("recommend_brief_audit")),
+                max_extra_dispatches=int(base.get("optional_reserve", DEFAULT_MAX_EXTRA_DISPATCHES)),
+            )
+            base["reserved_targets"] = derived["reserved_targets"]
         if max_extra_dispatches is not None:
             reserve = _validate_non_negative_int(max_extra_dispatches, "--max-extra-dispatches")
             base["optional_reserve"] = reserve
-            base["total_cap"] = int(base.get("planned_total") or 0) + reserve
+            base["total_cap"] = max(
+                int(base.get("planned_total") or 0),
+                len(base.get("reserved_targets") or []),
+            ) + reserve
     elif isinstance(plan, dict):
         rigor = plan.get("rigor") if isinstance(plan.get("rigor"), dict) else {}
         base = _compute_plan_budget(
@@ -2019,12 +2061,45 @@ def _init_state_budget(
     return base
 
 
+def _bind_stage2_reserved_target(
+    budget: dict[str, Any],
+    *,
+    target_key: str,
+    seat: dict[str, Any] | None = None,
+    seat_key: str | None = None,
+    reviewer_family: str | None = None,
+) -> None:
+    reserved_targets = budget.setdefault("reserved_targets", [])
+    consumed = budget.setdefault("spent", _empty_budget_spent()).setdefault("consumed_reserved_targets", [])
+    if target_key in reserved_targets:
+        return
+    skey = seat_key or _seat_key(seat)
+    candidates: list[str] = []
+    if skey and skey != "unknown":
+        candidates.append(f"stage2:reviewer:{skey}")
+    if reviewer_family:
+        candidates.append(f"stage2:reviewer:{reviewer_family}")
+    for placeholder in candidates:
+        if placeholder in reserved_targets and placeholder not in consumed:
+            idx = reserved_targets.index(placeholder)
+            reserved_targets[idx] = target_key
+            return
+    if skey == "unknown" and not reviewer_family:
+        for idx, val in enumerate(reserved_targets):
+            if val.startswith("stage2:reviewer:") and val not in consumed:
+                reserved_targets[idx] = target_key
+                return
+
+
 def _apply_budget_dispatch(
     budget: dict[str, Any],
     *,
     stage_key: str,
+    target_key: str,
     dispatch_id: str | None,
     seat: dict[str, Any] | None = None,
+    seat_key: str | None = None,
+    reviewer_family: str | None = None,
 ) -> bool:
     did = str(dispatch_id or "").strip()
     if not did:
@@ -2039,33 +2114,84 @@ def _apply_budget_dispatch(
         by_stage.setdefault(s, 0)
     by_stage[stage_key] = int(by_stage.get(stage_key) or 0) + 1
     spent["total_dispatches"] = int(spent.get("total_dispatches") or 0) + 1
-    skey = _seat_key(seat)
-    if skey != "unknown":
+    skey = seat_key or _seat_key(seat)
+    if skey and skey != "unknown":
         by_seat = spent.setdefault("by_seat", {})
         by_seat[skey] = int(by_seat.get(skey) or 0) + 1
-    reserved = budget.get("reserved_by_stage") or {}
-    if int(by_stage[stage_key]) > int(reserved.get(stage_key) or 0):
+    if stage_key == "stage2":
+        _bind_stage2_reserved_target(
+            budget,
+            target_key=target_key,
+            seat=seat,
+            seat_key=skey,
+            reviewer_family=reviewer_family,
+        )
+    reserved_targets = budget.setdefault("reserved_targets", [])
+    consumed = spent.setdefault("consumed_reserved_targets", [])
+    if target_key in reserved_targets and target_key not in consumed:
+        consumed.append(target_key)
+    else:
         spent["optional_used"] = int(spent.get("optional_used") or 0) + 1
     return True
 
 
+def _is_target_reserved_and_available(budget: dict[str, Any], target_key: str) -> bool:
+    reserved_targets = budget.get("reserved_targets") or []
+    consumed = (budget.get("spent") or {}).get("consumed_reserved_targets") or []
+    return target_key in reserved_targets and target_key not in consumed
+
+
 def _synthesize_legacy_budget(state: dict[str, Any]) -> dict[str, Any]:
     budget = _init_state_budget(state.get("plan"))
-    for entry in (state.get("slots") or {}).values():
-        if isinstance(entry, dict) and not entry.get("is_host"):
+    reserved_targets = budget.setdefault("reserved_targets", [])
+    for sid, entry in sorted((state.get("slots") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        tkey = f"stage1:{sid}"
+        attempts = entry.get("attempts") if isinstance(entry.get("attempts"), list) else []
+        if any(isinstance(att, dict) and str(att.get("dispatch_id") or "").strip() for att in attempts):
+            if tkey not in reserved_targets:
+                reserved_targets.append(tkey)
+        for att in attempts:
+            if isinstance(att, dict) and str(att.get("dispatch_id") or "").strip():
+                att_seat = att.get("seat") if isinstance(att.get("seat"), dict) else (
+                    entry.get("seat") if not entry.get("is_host") else None
+                )
+                _apply_budget_dispatch(
+                    budget,
+                    stage_key="stage1",
+                    target_key=tkey,
+                    dispatch_id=att.get("dispatch_id"),
+                    seat=att_seat if isinstance(att_seat, dict) else None,
+                )
+        if not entry.get("is_host"):
             _apply_budget_dispatch(
                 budget,
                 stage_key="stage1",
+                target_key=tkey,
                 dispatch_id=entry.get("dispatch_id"),
-                seat=entry.get("seat"),
+                seat=entry.get("seat") if isinstance(entry.get("seat"), dict) else None,
             )
-    for entry in (state.get("critiques") or {}).values():
+    for archived_c in (state.get("archived_critiques") or []):
+        if isinstance(archived_c, dict) and not archived_c.get("reviewer_is_host"):
+            cid = str(archived_c.get("critique_id") or "critique")
+            _apply_budget_dispatch(
+                budget,
+                stage_key="stage2",
+                target_key=f"stage2:{cid}",
+                dispatch_id=archived_c.get("dispatch_id"),
+                seat=archived_c.get("reviewer_seat") if isinstance(archived_c.get("reviewer_seat"), dict) else None,
+                reviewer_family=archived_c.get("reviewer_family"),
+            )
+    for cid, entry in sorted((state.get("critiques") or {}).items()):
         if isinstance(entry, dict) and not entry.get("reviewer_is_host"):
             _apply_budget_dispatch(
                 budget,
                 stage_key="stage2",
+                target_key=f"stage2:{cid}",
                 dispatch_id=entry.get("dispatch_id"),
-                seat=entry.get("reviewer_seat"),
+                seat=entry.get("reviewer_seat") if isinstance(entry.get("reviewer_seat"), dict) else None,
+                reviewer_family=entry.get("reviewer_family"),
             )
     ch = state.get("chair_dispatch")
     plan_chair = (state.get("plan") or {}).get("chair") if isinstance(state.get("plan"), dict) else None
@@ -2073,34 +2199,81 @@ def _synthesize_legacy_budget(state: dict[str, Any]) -> dict[str, Any]:
         _apply_budget_dispatch(
             budget,
             stage_key="chair",
+            target_key="chair",
             dispatch_id=ch.get("dispatch_id"),
             seat=plan_chair if isinstance(plan_chair, dict) else None,
         )
+    for archived_au in (state.get("archived_audits") or []):
+        if isinstance(archived_au, dict) and not archived_au.get("auditor_is_host"):
+            _apply_budget_dispatch(
+                budget,
+                stage_key="audit",
+                target_key="audit",
+                dispatch_id=archived_au.get("dispatch_id"),
+                seat=archived_au.get("auditor_seat") if isinstance(archived_au.get("auditor_seat"), dict) else None,
+            )
     au = state.get("audit")
     if isinstance(au, dict) and not au.get("auditor_is_host"):
         _apply_budget_dispatch(
             budget,
             stage_key="audit",
+            target_key="audit",
             dispatch_id=au.get("dispatch_id"),
-            seat=au.get("auditor_seat"),
+            seat=au.get("auditor_seat") if isinstance(au.get("auditor_seat"), dict) else None,
         )
+    for archived_cc in (state.get("archived_challenges") or []):
+        if isinstance(archived_cc, dict):
+            _apply_budget_dispatch(
+                budget,
+                stage_key="challenge",
+                target_key="challenge:crux",
+                dispatch_id=archived_cc.get("dispatch_id"),
+                seat=archived_cc.get("seat") if isinstance(archived_cc.get("seat"), dict) else None,
+            )
     cc = state.get("crux_check")
     if isinstance(cc, dict):
         _apply_budget_dispatch(
             budget,
             stage_key="challenge",
+            target_key="challenge:crux",
             dispatch_id=cc.get("dispatch_id"),
-            seat=cc.get("seat"),
+            seat=cc.get("seat") if isinstance(cc.get("seat"), dict) else None,
         )
+    budget["total_cap"] = max(
+        int(budget.get("planned_total") or 0),
+        len(reserved_targets),
+    ) + int(budget.get("optional_reserve") or 0)
     return budget
 
 
-def _normalize_budget_dict(raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize_budget_dict(raw: dict[str, Any], plan: dict[str, Any] | None = None) -> dict[str, Any]:
     out = json.loads(json.dumps(raw))
     out.setdefault("max_concurrent_starts", MAX_CONCURRENT_STARTS)
     reserved = out.setdefault("reserved_by_stage", {})
     for s in ("stage1", "stage2", "chair", "audit"):
         reserved.setdefault(s, 0)
+    if "reserved_targets" not in out or not isinstance(out.get("reserved_targets"), list):
+        if isinstance(plan, dict):
+            rigor = plan.get("rigor") if isinstance(plan.get("rigor"), dict) else {}
+            derived = _compute_plan_budget(
+                plan.get("slots") if isinstance(plan.get("slots"), list) else [],
+                plan.get("review_plan") if isinstance(plan.get("review_plan"), list) else [],
+                plan.get("chair") if isinstance(plan.get("chair"), dict) else {"mode": "host"},
+                recommend_brief_audit=bool(rigor.get("recommend_brief_audit")),
+                max_extra_dispatches=int(out.get("optional_reserve", DEFAULT_MAX_EXTRA_DISPATCHES)),
+            )
+            out["reserved_targets"] = derived["reserved_targets"]
+        else:
+            fallback_targets: list[str] = []
+            for idx in range(1, int(reserved.get("stage1") or 0) + 1):
+                fallback_targets.append(f"stage1:slot-{idx}")
+            for idx in range(1, int(reserved.get("stage2") or 0) + 1):
+                fallback_targets.append(f"stage2:reviewer:{idx}")
+            if int(reserved.get("chair") or 0) > 0:
+                fallback_targets.append("chair")
+            if int(reserved.get("audit") or 0) > 0:
+                fallback_targets.append("audit")
+            out["reserved_targets"] = fallback_targets
     planned_total = int(out.get("planned_total", sum(int(reserved[s]) for s in ("stage1", "stage2", "chair", "audit"))))
     out["planned_total"] = planned_total
     stage1_cnt = int(reserved.get("stage1") or 0)
@@ -2111,7 +2284,12 @@ def _normalize_budget_dict(raw: dict[str, Any]) -> dict[str, Any]:
     out.setdefault("planned_by_seat", {})
     optional_reserve = int(out.get("optional_reserve", DEFAULT_MAX_EXTRA_DISPATCHES))
     out["optional_reserve"] = optional_reserve
-    out["total_cap"] = int(out.get("total_cap", planned_total + optional_reserve))
+    out["total_cap"] = int(
+        out.get(
+            "total_cap",
+            max(planned_total, len(out["reserved_targets"])) + optional_reserve,
+        )
+    )
     spent = out.setdefault("spent", _empty_budget_spent())
     by_stage = spent.setdefault("by_stage", {})
     for s in BUDGET_STAGES:
@@ -2120,20 +2298,47 @@ def _normalize_budget_dict(raw: dict[str, Any]) -> dict[str, Any]:
     spent.setdefault("total_dispatches", 0)
     spent.setdefault("optional_used", 0)
     spent.setdefault("counted_dispatch_ids", [])
+    spent.setdefault("consumed_reserved_targets", [])
     return out
 
 
 def _effective_budget(state: dict[str, Any]) -> dict[str, Any]:
     raw = state.get("budget")
     if isinstance(raw, dict):
-        return _normalize_budget_dict(raw)
+        return _normalize_budget_dict(raw, state.get("plan") if isinstance(state.get("plan"), dict) else None)
     return _synthesize_legacy_budget(state)
 
 
-def _ensure_state_budget(state: dict[str, Any]) -> dict[str, Any]:
+def _materialize_budget(state: dict[str, Any]) -> dict[str, Any]:
     budget = _effective_budget(state)
     state["budget"] = budget
     return budget
+
+
+def _ensure_state_budget(state: dict[str, Any]) -> dict[str, Any]:
+    return _materialize_budget(state)
+
+
+def _record_budget_dispatch(
+    state: dict[str, Any],
+    *,
+    stage_key: str,
+    target_key: str,
+    dispatch_id: str | None,
+    seat: dict[str, Any] | None = None,
+    seat_key: str | None = None,
+    reviewer_family: str | None = None,
+) -> bool:
+    budget = _materialize_budget(state)
+    return _apply_budget_dispatch(
+        budget,
+        stage_key=stage_key,
+        target_key=target_key,
+        dispatch_id=dispatch_id,
+        seat=seat,
+        seat_key=seat_key,
+        reviewer_family=reviewer_family,
+    )
 
 
 def _budget_summary(state: dict[str, Any]) -> dict[str, Any]:
@@ -2643,7 +2848,10 @@ def init_run_dir(
     base_dir: Path | None = None,
     max_extra_dispatches: int | None = None,
 ) -> dict[str, Any]:
-    state_budget = _init_state_budget(plan, max_extra_dispatches=max_extra_dispatches)
+    plan_copy = json.loads(json.dumps(plan)) if isinstance(plan, dict) else None
+    state_budget = _init_state_budget(plan_copy, max_extra_dispatches=max_extra_dispatches)
+    if isinstance(plan_copy, dict):
+        plan_copy["budget"] = {k: v for k, v in state_budget.items() if k != "spent"}
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
     rid = run_id or f"{ts}-{slugify(topic)}-{uuid.uuid4().hex[:4]}"
     root = (base_dir or runs_dir()) / rid
@@ -2651,10 +2859,10 @@ def init_run_dir(
     (root / "stage2" / "receipts").mkdir(parents=True, exist_ok=True)
     (root / "audit" / "receipts").mkdir(parents=True, exist_ok=True)
 
-    stuck_budget = _default_stuck_after(plan)
+    stuck_budget = _default_stuck_after(plan_copy)
     slots_state: dict[str, Any] = {}
-    if isinstance(plan, dict) and isinstance(plan.get("slots"), list):
-        for sl in plan["slots"]:
+    if isinstance(plan_copy, dict) and isinstance(plan_copy.get("slots"), list):
+        for sl in plan_copy["slots"]:
             sid = str(sl["slot_id"])
             rel = str(sl.get("memo_relpath") or f"stage1/{sid}.md")
             slots_state[sid] = {
@@ -2684,13 +2892,13 @@ def init_run_dir(
 
     plan_path_str: str | None = None
     brief_spec_path_str: str | None = None
-    if isinstance(plan, dict):
+    if isinstance(plan_copy, dict):
         plan_file = root / "plan.json"
-        save_json_atomic(plan_file, plan)
+        save_json_atomic(plan_file, plan_copy)
         plan_path_str = str(plan_file.resolve())
-        if isinstance(plan.get("brief_spec"), dict):
+        if isinstance(plan_copy.get("brief_spec"), dict):
             bs_file = root / "stage0-brief.json"
-            save_json_atomic(bs_file, plan["brief_spec"])
+            save_json_atomic(bs_file, plan_copy["brief_spec"])
             brief_spec_path_str = str(bs_file.resolve())
 
     decision_brief_str = str((root / "decision-brief.md").resolve())
@@ -2713,7 +2921,7 @@ def init_run_dir(
         "decision_brief_path": decision_brief_str,
         "decisions_log_path": log_path_str,
         "epistemic_verdict": None,
-        "plan": plan,
+        "plan": plan_copy,
         "budget": state_budget,
         "slots": slots_state,
         "critiques": {},
@@ -2729,13 +2937,13 @@ def init_run_dir(
     }
     save_json_atomic(run_state_path(root), state)
 
-    topo = (plan or {}).get("topology") or "unknown"
-    depth = (plan or {}).get("depth") or "standard"
-    stakes = (plan or {}).get("stakes") or "medium"
+    topo = (plan_copy or {}).get("topology") or "unknown"
+    depth = (plan_copy or {}).get("depth") or "standard"
+    stakes = (plan_copy or {}).get("stakes") or "medium"
     fams = sorted({s.get("author_family") for s in slots_state.values() if s.get("author_family")})
     assumptions = (
-        ((plan or {}).get("brief_spec") or {}).get("assumptions")
-        if isinstance((plan or {}).get("brief_spec"), dict)
+        ((plan_copy or {}).get("brief_spec") or {}).get("assumptions")
+        if isinstance((plan_copy or {}).get("brief_spec"), dict)
         else None
     )
     assump_note = f"; {len(assumptions)} default assumption(s)" if isinstance(assumptions, list) and assumptions else ""
@@ -2745,7 +2953,7 @@ def init_run_dir(
         decision=f"Planned {len(slots_state)} slot(s) ({topo}, {depth}, stakes={stakes}) across {', '.join(fams) or 'unknown'}",
         why=f"Zero-input Stage 0 decomposition{assump_note}",
         evidence="state.json",
-        result=f"orca_run={orca_run_id or 'unbound'}, critique={'on' if (plan or {}).get('critique_enabled') else 'off'}",
+        result=f"orca_run={orca_run_id or 'unbound'}, critique={'on' if (plan_copy or {}).get('critique_enabled') else 'off'}",
     )
     return state
 
@@ -3024,17 +3232,6 @@ def record_run_update(
     if was_terminal and not allow_reopen:
         _assert_not_terminal(state, "run record")
 
-    if continuation:
-        budget_preview = _effective_budget(state)
-        opt_used = int(budget_preview["spent"]["optional_used"])
-        opt_reserve = int(budget_preview["optional_reserve"])
-        if opt_used >= opt_reserve:
-            raise CouncilError(
-                f"Optional dispatch reserve exhausted ({opt_used}/{opt_reserve}); "
-                "cannot record continuation without exceeding optional_reserve. "
-                "Reserved mandatory stages remain unaffected."
-            )
-
     curr_rev = int(state.get("plan_revision") or 1)
     if audit_status is not None and audit_status.strip().lower() == "validated":
         raise CouncilError(
@@ -3058,6 +3255,8 @@ def record_run_update(
             state,
             new_dispatch_id=chair_dispatch_id if chair_status_low in (None, "dispatched") else None,
         )
+
+    _materialize_budget(state)
 
     if stage:
         state["stage"] = stage
@@ -3128,6 +3327,15 @@ def record_run_update(
         entry["updated_at"] = now_iso()
         slots[slot_id] = entry
 
+        if dispatch_id is not None and not entry.get("is_host"):
+            _record_budget_dispatch(
+                state,
+                stage_key="stage1",
+                target_key=f"stage1:{slot_id}",
+                dispatch_id=dispatch_id,
+                seat=entry.get("seat") if isinstance(entry.get("seat"), dict) else None,
+            )
+
         if status and status.lower() in INELIGIBLE_SLOT_STATUSES:
             log_events.append((
                 "stage1",
@@ -3156,6 +3364,16 @@ def record_run_update(
             c_entry["note"] = note
         c_entry["updated_at"] = now_iso()
         critiques[critique_id] = c_entry
+
+        if dispatch_id is not None and not c_entry.get("reviewer_is_host"):
+            _record_budget_dispatch(
+                state,
+                stage_key="stage2",
+                target_key=f"stage2:{critique_id}",
+                dispatch_id=dispatch_id,
+                seat=c_entry.get("reviewer_seat") if isinstance(c_entry.get("reviewer_seat"), dict) else None,
+                reviewer_family=c_entry.get("reviewer_family"),
+            )
 
     if any(x is not None for x in (chair_task_id, chair_dispatch_id, chair_status, chair_brief_path)):
         ch = state.get("chair_dispatch")
@@ -3186,6 +3404,16 @@ def record_run_update(
         ch["updated_at"] = now_iso()
         state["chair_dispatch"] = ch
 
+        if chair_dispatch_id is not None:
+            plan_chair = (state.get("plan") or {}).get("chair") if isinstance(state.get("plan"), dict) else None
+            _record_budget_dispatch(
+                state,
+                stage_key="chair",
+                target_key="chair",
+                dispatch_id=chair_dispatch_id,
+                seat=plan_chair if isinstance(plan_chair, dict) else None,
+            )
+
     if any(x is not None for x in (audit_task_id, audit_dispatch_id, audit_status, audit_path)):
         au = state.get("audit") or {"status": "pending", "plan_revision": curr_rev}
         au.setdefault("plan_revision", curr_rev)
@@ -3204,12 +3432,62 @@ def record_run_update(
         au["updated_at"] = now_iso()
         state["audit"] = au
 
+        if audit_dispatch_id is not None and not au.get("auditor_is_host"):
+            _record_budget_dispatch(
+                state,
+                stage_key="audit",
+                target_key="audit",
+                dispatch_id=audit_dispatch_id,
+                seat=au.get("auditor_seat") if isinstance(au.get("auditor_seat"), dict) else None,
+            )
+
     if any(x is not None for x in (challenge_task_id, challenge_dispatch_id, challenge_status, challenge_path)):
+        archived_challenge_dids = {
+            str(a.get("dispatch_id") or "").strip()
+            for a in (state.get("archived_challenges") or [])
+            if isinstance(a, dict) and a.get("dispatch_id")
+        }
         cc = state.get("crux_check")
-        if not isinstance(cc, dict) or str(cc.get("status") or "").lower() == "stale":
-            cc = {"status": "pending", "plan_revision": curr_rev, "attempt": 1}
-        else:
-            cc.setdefault("plan_revision", curr_rev)
+        if not isinstance(cc, dict):
+            raise CouncilError(
+                f"No active crux_check prepared for plan_revision {curr_rev}. "
+                "Run `council.py challenge prepare` first."
+            )
+        cc_rev = cc.get("plan_revision")
+        if str(cc.get("status") or "").lower() == "stale" or (
+            cc_rev is not None and int(cc_rev) != curr_rev
+        ):
+            raise CouncilError(
+                f"Cannot record challenge update against stale crux_check from plan_revision {cc_rev} "
+                f"(current: {curr_rev}). Run `council.py challenge prepare` for plan_revision {curr_rev} first."
+            )
+        if challenge_dispatch_id is not None:
+            ch_did_clean = str(challenge_dispatch_id).strip()
+            if ch_did_clean and ch_did_clean in archived_challenge_dids:
+                raise CouncilError(
+                    f"Stale challenge dispatch_id '{ch_did_clean}' belongs to a superseded challenge revision/attempt."
+                )
+            prev_cc_status = str(cc.get("status") or "").lower()
+            prev_cc_did = str(cc.get("dispatch_id") or "").strip()
+            if (
+                prev_cc_status in ("dispatched", "succeeded", "completed")
+                and prev_cc_did
+                and ch_did_clean
+                and ch_did_clean != prev_cc_did
+            ):
+                raise CouncilError(
+                    f"Duplicate challenge dispatch blocked: active challenge dispatch '{prev_cc_did}' "
+                    f"is already '{prev_cc_status}' (attempted '{ch_did_clean}')."
+                )
+        if challenge_path is not None:
+            resolved_ch_path = str(Path(challenge_path).expanduser().resolve())
+            bound_ch_path = cc.get("output_path")
+            if bound_ch_path and resolved_ch_path != str(Path(str(bound_ch_path)).expanduser().resolve()):
+                raise CouncilError(
+                    f"Challenge path '{resolved_ch_path}' does not match bound crux_check output_path "
+                    f"'{bound_ch_path}' for plan_revision {curr_rev}."
+                )
+            cc["output_path"] = resolved_ch_path
         if challenge_task_id is not None:
             cc["task_id"] = challenge_task_id
         if challenge_dispatch_id is not None:
@@ -3218,14 +3496,22 @@ def record_run_update(
             cc["status"] = challenge_status
             if challenge_status.strip().lower() == "dispatched" and not cc.get("dispatched_at"):
                 cc["dispatched_at"] = now_iso()
-        if challenge_path is not None:
-            cc["output_path"] = str(Path(challenge_path).expanduser().resolve())
         if receipt_path is not None and not slot_id and not critique_id and not chair_status and not audit_status:
             cc["receipt_path"] = str(Path(receipt_path).expanduser().resolve())
         if note is not None and not slot_id and not critique_id and not chair_status and not audit_status:
             cc["note"] = note
         cc["updated_at"] = now_iso()
         state["crux_check"] = cc
+
+        if challenge_dispatch_id is not None:
+            _record_budget_dispatch(
+                state,
+                stage_key="challenge",
+                target_key="challenge:crux",
+                dispatch_id=challenge_dispatch_id,
+                seat=cc.get("seat") if isinstance(cc.get("seat"), dict) else None,
+            )
+
         if challenge_status is not None:
             log_events.append((
                 "challenge",
@@ -3236,11 +3522,19 @@ def record_run_update(
             ))
 
     if continuation:
-        budget = _ensure_state_budget(state)
+        budget = _materialize_budget(state)
         spent = budget["spent"]
+        opt_used = int(spent.get("optional_used") or 0)
+        opt_reserve = int(budget.get("optional_reserve") or 0)
+        if opt_used >= opt_reserve:
+            raise CouncilError(
+                f"Optional dispatch reserve exhausted ({opt_used}/{opt_reserve}); "
+                "cannot record continuation without exceeding optional_reserve. "
+                "Reserved mandatory stages remain unaffected."
+            )
         spent["by_stage"]["continuations"] = int(spent["by_stage"].get("continuations") or 0) + 1
         spent["total_dispatches"] = int(spent.get("total_dispatches") or 0) + 1
-        spent["optional_used"] = int(spent.get("optional_used") or 0) + 1
+        spent["optional_used"] = opt_used + 1
         if slot_id and isinstance((state.get("slots") or {}).get(slot_id), dict):
             s_entry = state["slots"][slot_id]
             if not s_entry.get("is_host"):
@@ -3260,6 +3554,15 @@ def record_run_update(
         _freeze_accepted_stage1(state)
 
     if stage == "completed":
+        active_cc = _active_crux_check(state)
+        if active_cc is not None:
+            cc_st = str(active_cc.get("status") or "").lower()
+            if cc_st in ("pending", "dispatched", "dispatch_unknown", "start_failed"):
+                raise CouncilError(
+                    f"Cannot mark run completed while active crux_check status is '{cc_st}' "
+                    f"(plan_revision={active_cc.get('plan_revision')}, current={curr_rev}). "
+                    "Resolve or record the challenge outcome before completing."
+                )
         ch_state = state.get("chair_dispatch")
         if isinstance(ch_state, dict):
             ch_rev = ch_state.get("plan_revision")
@@ -4173,6 +4476,19 @@ def compute_next_action(
                 allowed_transitions=["audit_running", "completed", "stopped", "aborted"],
             )
         if au_status == "pending" or (not au_status and stage_now == "audit_prepared"):
+            budget_now = _effective_budget(state)
+            opt_used = int(budget_now["spent"]["optional_used"])
+            opt_reserve = int(budget_now["optional_reserve"])
+            if not _is_target_reserved_and_available(budget_now, "audit") and opt_used >= opt_reserve:
+                return make(
+                    "optional_budget_exhausted",
+                    reason=(
+                        f"Prepared unreserved audit cannot launch because optional_reserve is exhausted "
+                        f"({opt_used}/{opt_reserve}). Waive audit or proceed without launching."
+                    ),
+                    blockers=["audit:optional_budget_exhausted"],
+                    allowed_transitions=["completed", "stopped", "aborted"],
+                )
             return make(
                 "launch_prepared_audit",
                 reason="Audit packet is prepared and awaiting worker launch.",
@@ -4224,6 +4540,19 @@ def compute_next_action(
                 allowed_transitions=["stage1_running", "stage2_prepared", "synthesizing", "stopped", "aborted"],
             )
         if cc_status == "pending":
+            budget_now = _effective_budget(state)
+            opt_used = int(budget_now["spent"]["optional_used"])
+            opt_reserve = int(budget_now["optional_reserve"])
+            if opt_used >= opt_reserve:
+                return make(
+                    "optional_budget_exhausted",
+                    reason=(
+                        f"Prepared crux challenge cannot launch because optional_reserve is exhausted "
+                        f"({opt_used}/{opt_reserve}). Proceed without launching challenge."
+                    ),
+                    blockers=["challenge:optional_budget_exhausted"],
+                    allowed_transitions=["stage1_running", "stage2_prepared", "synthesizing", "stopped", "aborted"],
+                )
             return make(
                 "launch_prepared_challenge",
                 reason="Bounded single-crux challenge brief is prepared and awaiting worker launch.",
@@ -4749,6 +5078,8 @@ def replan_run(
     if not isinstance(plan, dict):
         raise CouncilError("Cannot replan a run without a persisted Stage 0 plan.")
 
+    _materialize_budget(state)
+
     slots_map = state.setdefault("slots", {})
     host_seat = plan.get("host") or {}
     host_effort = host_seat.get("effort")
@@ -4886,9 +5217,10 @@ def replan_run(
     plan["overlaps"] = overlaps
     plan["warnings"] = warnings
 
-    existing_budget = _effective_budget(state)
+    existing_budget = _materialize_budget(state)
     prev_spent = existing_budget["spent"]
     prev_optional_reserve = int(existing_budget["optional_reserve"])
+    consumed_targets = list(prev_spent.get("consumed_reserved_targets") or [])
     recommend_audit = bool((plan.get("rigor") or {}).get("recommend_brief_audit"))
     prev_audit_seat = (
         state["audit"].get("auditor_seat")
@@ -4904,8 +5236,20 @@ def replan_run(
         max_extra_dispatches=prev_optional_reserve,
         audit_seat=prev_audit_seat,
     )
+    merged_reserved_targets: list[str] = list(consumed_targets)
+    for tkey in refreshed_plan_budget["reserved_targets"]:
+        if tkey not in merged_reserved_targets:
+            merged_reserved_targets.append(tkey)
     plan["budget"] = refreshed_plan_budget
-    state["budget"] = {**refreshed_plan_budget, "spent": prev_spent}
+    state["budget"] = {
+        **refreshed_plan_budget,
+        "reserved_targets": merged_reserved_targets,
+        "total_cap": max(
+            int(refreshed_plan_budget["planned_total"]),
+            len(merged_reserved_targets),
+        ) + prev_optional_reserve,
+        "spent": prev_spent,
+    }
 
     prev_plan_rev = int(state.get("plan_revision") or 1)
     new_plan_rev = prev_plan_rev + 1
@@ -4937,6 +5281,17 @@ def replan_run(
             cc["stale_plan_revision"] = cc_rev
             cc["status"] = "stale"
             cc["updated_at"] = now_iso()
+        archived_cc = dict(cc)
+        archived_cc.setdefault("archived_at", now_iso())
+        archived_list = state.setdefault("archived_challenges", [])
+        if not any(
+            isinstance(a, dict)
+            and a.get("plan_revision") == archived_cc.get("plan_revision")
+            and a.get("attempt") == archived_cc.get("attempt")
+            and a.get("dispatch_id") == archived_cc.get("dispatch_id")
+            for a in archived_list
+        ):
+            archived_list.append(archived_cc)
     if state.get("stage") in DOWNSTREAM_REPLAN_STAGES:
         has_stage1_progress = any(
             str(entry.get("status") or "").lower() in ("dispatched", "succeeded", "completed")
@@ -5131,6 +5486,57 @@ def _render_stage1_brief_text(
     return "\n".join(lines), lens_id, memo_path
 
 
+def _challenge_receipt_paths(run_dir: Path, plan_rev: int, attempt: int = 1) -> tuple[str, str]:
+    challenge_dir = (run_dir / "challenge" / "receipts").resolve()
+    suffix = _revision_attempt_suffix(plan_rev, attempt)
+    return (
+        str((challenge_dir / f"crux{suffix}.out").resolve()),
+        str((challenge_dir / f"crux{suffix}.err").resolve()),
+    )
+
+
+def _receipt_belongs_to_archived_dispatch(receipt_path: Path, archived_dids: set[str]) -> bool:
+    if not archived_dids:
+        return False
+    try:
+        raw = receipt_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            return False
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    res = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    did = str(res.get("dispatchId") or payload.get("dispatchId") or "").strip()
+    return bool(did) and did in archived_dids
+
+
+def _check_pending_disk_blocker(
+    *,
+    receipt_out: Path,
+    output_path: Path | None,
+    stage: str,
+    target_label: str,
+    archived_dids: set[str] | None = None,
+) -> tuple[str, str] | None:
+    if receipt_out.exists() and not _receipt_belongs_to_archived_dispatch(receipt_out, archived_dids or set()):
+        ingest_hint = (
+            f"council.py run ingest-receipts --run-dir <run_dir> --stage {stage}"
+            + (f" --slots {target_label}" if stage == "stage1" else "")
+        )
+        return (
+            "unrecorded_receipt",
+            f"existing receipt on disk ({receipt_out.name}); run `{ingest_hint}` or inspect receipt before relaunching",
+        )
+    if output_path is not None and _path_nonempty(str(output_path)):
+        return (
+            "unrecorded_artifact",
+            f"existing output artifact on disk ({output_path.name}); inspect and record/validate before relaunching",
+        )
+    return None
+
+
 def _stage1_slot_command_item(
     *,
     stage1_dir: Path,
@@ -5144,8 +5550,8 @@ def _stage1_slot_command_item(
     keep_open: bool,
 ) -> dict[str, Any]:
     is_host = bool(entry.get("is_host"))
-    seat = entry.get("seat") or {}
-    wflags = list(seat.get("worker_flags") or format_worker_flags(seat))
+    seat = entry.get("seat")
+    wflags = _seat_worker_flags(seat)
     item: dict[str, Any] = {
         "kind": "stage1",
         "id": sid,
@@ -5302,9 +5708,20 @@ def resume_run(
     orca_run_id = state.get("orca_run_id")
     stage1_dir = (run_dir / "stage1").resolve()
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    stage_now = str(state.get("stage") or "stage0_planned")
+    curr_rev = int(state.get("plan_revision") or 1)
+    stage1_frozen = (
+        (bool(state.get("frozen_stage1")) and state.get("frozen_stage1_plan_revision") in (None, curr_rev))
+        or STAGE_ORDER.get(stage_now, 0) >= STAGE_ORDER["stage2_prepared"]
+    )
+    budget_now = _effective_budget(state)
+    opt_used = int(budget_now["spent"]["optional_used"])
+    opt_reserve = int(budget_now["optional_reserve"])
+    planned_optional_commits = 0
 
     reused_slots: list[str] = []
     blocked_slots: list[dict[str, str]] = []
+    blocked_downstream: list[dict[str, str]] = []
     host_pending_slots: list[str] = []
     pending_external_slots: list[str] = []
     created_briefs: list[str] = []
@@ -5351,9 +5768,60 @@ def resume_run(
                 "required_action": BLOCKED_SLOT_ACTIONS.get(st, "inspect slot status before relaunching"),
             })
             continue
+        if stage1_frozen:
+            blocked_slots.append({
+                "slot_id": sid,
+                "status": "stage1_frozen",
+                "required_action": "Stage 1 is already frozen for downstream synthesis/critique; replan to reopen Stage 1",
+            })
+            continue
         if entry.get("is_host"):
             host_pending_slots.append(sid)
             continue
+
+        seat = entry.get("seat")
+        if not (isinstance(seat, dict) and seat.get("agent")):
+            blocked_slots.append({
+                "slot_id": sid,
+                "status": "missing_seat",
+                "required_action": f"assign a seat via `council.py run replan --reassign {sid}=<host|agent/model>` before launching",
+            })
+            continue
+
+        attempt_dids = {
+            str(a.get("dispatch_id") or "").strip()
+            for a in (entry.get("attempts") or [])
+            if isinstance(a, dict) and a.get("dispatch_id")
+        }
+        out_rec_path = (stage1_dir / "receipts" / f"{sid}.out").resolve()
+        disk_blocker = _check_pending_disk_blocker(
+            receipt_out=out_rec_path,
+            output_path=mpath.resolve() if mpath else None,
+            stage="stage1",
+            target_label=sid,
+            archived_dids=attempt_dids,
+        )
+        if disk_blocker is not None:
+            b_status, b_action = disk_blocker
+            blocked_slots.append({
+                "slot_id": sid,
+                "status": b_status,
+                "required_action": b_action,
+            })
+            continue
+
+        if not _is_target_reserved_and_available(budget_now, f"stage1:{sid}"):
+            if opt_used + planned_optional_commits >= opt_reserve:
+                blocked_slots.append({
+                    "slot_id": sid,
+                    "status": "optional_budget_exhausted",
+                    "required_action": (
+                        f"optional_reserve exhausted ({opt_used}/{opt_reserve}); "
+                        f"cannot launch non-reserved retry/replan for {sid}"
+                    ),
+                })
+                continue
+            planned_optional_commits += 1
 
         pending_external_slots.append(sid)
         brief_path = (
@@ -5416,16 +5884,46 @@ def resume_run(
             ppath_raw = c_entry.get("packet_path")
             if not _path_nonempty(ppath_raw):
                 continue
-            rseat = c_entry.get("reviewer_seat") or {}
-            wflags = list(rseat.get("worker_flags") or format_worker_flags(rseat))
+            rseat = c_entry.get("reviewer_seat")
+            if not (isinstance(rseat, dict) and rseat.get("agent")):
+                blocked_downstream.append({
+                    "kind": "stage2",
+                    "id": cid,
+                    "status": "missing_seat",
+                    "required_action": f"stage2 critique '{cid}' is missing reviewer seat metadata",
+                })
+                continue
             out_rec = str((stage2_dir / "receipts" / f"{cid}.out").resolve())
             err_rec = str((stage2_dir / "receipts" / f"{cid}.err").resolve())
+            c_out_raw = c_entry.get("output_path") or c_entry.get("path")
+            archived_c_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_critiques") or [])
+                if isinstance(a, dict) and a.get("dispatch_id") and a.get("critique_id") == cid
+            }
+            c_blocker = _check_pending_disk_blocker(
+                receipt_out=Path(out_rec),
+                output_path=Path(str(c_out_raw)).resolve() if c_out_raw else None,
+                stage="stage2",
+                target_label=cid,
+                archived_dids=archived_c_dids,
+            )
+            if c_blocker is not None:
+                b_status, b_action = c_blocker
+                blocked_downstream.append({
+                    "kind": "stage2",
+                    "id": cid,
+                    "status": b_status,
+                    "required_action": b_action,
+                })
+                continue
+            wflags = _seat_worker_flags(rseat)
             downstream_commands.append({
                 "kind": "stage2",
                 "id": cid,
                 "critique_id": cid,
                 "packet_path": str(Path(str(ppath_raw)).resolve()),
-                "output_path": c_entry.get("output_path") or c_entry.get("path"),
+                "output_path": c_out_raw,
                 "worker_flags": wflags,
                 "receipt_out": out_rec,
                 "receipt_err": err_rec,
@@ -5449,30 +5947,72 @@ def resume_run(
             and _path_nonempty(au.get("packet_path"))
         ):
             audit_dir = (run_dir / "audit").resolve()
-            aseat = au.get("auditor_seat") or {}
-            wflags = list(aseat.get("worker_flags") or format_worker_flags(aseat))
+            aseat = au.get("auditor_seat")
             out_rec = str((audit_dir / "receipts" / "audit.out").resolve())
             err_rec = str((audit_dir / "receipts" / "audit.err").resolve())
-            ppath = Path(str(au["packet_path"])).resolve()
-            downstream_commands.append({
-                "kind": "audit",
-                "id": "audit",
-                "packet_path": str(ppath),
-                "output_path": au.get("output_path"),
-                "worker_flags": wflags,
-                "receipt_out": out_rec,
-                "receipt_err": err_rec,
-                "command": _build_worker_start_cmd(
-                    orca_bin=orca_bin,
-                    orca_run_id=orca_run_id,
-                    spec_file=ppath,
-                    task_title=f"Council Brief Audit: {state.get('topic') or state.get('run_id')}",
-                    worker_flags=wflags,
-                    out_file=out_rec,
-                    err_file=err_rec,
-                    keep_open=keep_open,
-                ),
-            })
+            archived_au_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_audits") or [])
+                if isinstance(a, dict) and a.get("dispatch_id")
+            }
+            au_blocker = _check_pending_disk_blocker(
+                receipt_out=Path(out_rec),
+                output_path=Path(str(au["output_path"])).resolve() if au.get("output_path") else None,
+                stage="audit",
+                target_label="audit",
+                archived_dids=archived_au_dids,
+            )
+            if not (isinstance(aseat, dict) and aseat.get("agent")):
+                blocked_downstream.append({
+                    "kind": "audit",
+                    "id": "audit",
+                    "status": "missing_seat",
+                    "required_action": "prepared audit is missing auditor seat metadata",
+                })
+            elif au_blocker is not None:
+                b_status, b_action = au_blocker
+                blocked_downstream.append({
+                    "kind": "audit",
+                    "id": "audit",
+                    "status": b_status,
+                    "required_action": b_action,
+                })
+            elif not _is_target_reserved_and_available(budget_now, "audit") and (
+                opt_used + planned_optional_commits >= opt_reserve
+            ):
+                blocked_downstream.append({
+                    "kind": "audit",
+                    "id": "audit",
+                    "status": "optional_budget_exhausted",
+                    "required_action": (
+                        f"optional_reserve exhausted ({opt_used}/{opt_reserve}); "
+                        "do not launch unreserved audit (waive or proceed)"
+                    ),
+                })
+            else:
+                if not _is_target_reserved_and_available(budget_now, "audit"):
+                    planned_optional_commits += 1
+                wflags = _seat_worker_flags(aseat)
+                ppath = Path(str(au["packet_path"])).resolve()
+                downstream_commands.append({
+                    "kind": "audit",
+                    "id": "audit",
+                    "packet_path": str(ppath),
+                    "output_path": au.get("output_path"),
+                    "worker_flags": wflags,
+                    "receipt_out": out_rec,
+                    "receipt_err": err_rec,
+                    "command": _build_worker_start_cmd(
+                        orca_bin=orca_bin,
+                        orca_run_id=orca_run_id,
+                        spec_file=ppath,
+                        task_title=f"Council Brief Audit: {state.get('topic') or state.get('run_id')}",
+                        worker_flags=wflags,
+                        out_file=out_rec,
+                        err_file=err_rec,
+                        keep_open=keep_open,
+                    ),
+                })
 
         cc = _active_crux_check(state)
         if (
@@ -5480,31 +6020,72 @@ def resume_run(
             and str(cc.get("status") or "").lower() == "pending"
             and _path_nonempty(cc.get("brief_path"))
         ):
-            challenge_dir = (run_dir / "challenge").resolve()
-            cseat = cc.get("seat") or {}
-            wflags = list(cseat.get("worker_flags") or format_worker_flags(cseat))
-            out_rec = str((challenge_dir / "receipts" / "crux.out").resolve())
-            err_rec = str((challenge_dir / "receipts" / "crux.err").resolve())
-            bpath = Path(str(cc["brief_path"])).resolve()
-            downstream_commands.append({
-                "kind": "challenge",
-                "id": "crux",
-                "brief_path": str(bpath),
-                "output_path": cc.get("output_path"),
-                "worker_flags": wflags,
-                "receipt_out": out_rec,
-                "receipt_err": err_rec,
-                "command": _build_worker_start_cmd(
-                    orca_bin=orca_bin,
-                    orca_run_id=orca_run_id,
-                    spec_file=bpath,
-                    task_title=f"Council Crux Challenge: {state.get('topic') or state.get('run_id')}",
-                    worker_flags=wflags,
-                    out_file=out_rec,
-                    err_file=err_rec,
-                    keep_open=keep_open,
-                ),
-            })
+            cseat = cc.get("seat")
+            cc_rev = int(cc.get("plan_revision") or curr_rev)
+            cc_attempt = int(cc.get("attempt") or 1)
+            default_out_rec, default_err_rec = _challenge_receipt_paths(run_dir, cc_rev, cc_attempt)
+            out_rec = str(cc.get("receipt_out") or default_out_rec)
+            err_rec = str(cc.get("receipt_err") or default_err_rec)
+            archived_cc_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_challenges") or [])
+                if isinstance(a, dict) and a.get("dispatch_id")
+            }
+            cc_blocker = _check_pending_disk_blocker(
+                receipt_out=Path(out_rec),
+                output_path=Path(str(cc["output_path"])).resolve() if cc.get("output_path") else None,
+                stage="challenge",
+                target_label="crux",
+                archived_dids=archived_cc_dids,
+            )
+            if not (isinstance(cseat, dict) and cseat.get("agent")):
+                blocked_downstream.append({
+                    "kind": "challenge",
+                    "id": "crux",
+                    "status": "missing_seat",
+                    "required_action": "prepared challenge is missing challenger seat metadata",
+                })
+            elif cc_blocker is not None:
+                b_status, b_action = cc_blocker
+                blocked_downstream.append({
+                    "kind": "challenge",
+                    "id": "crux",
+                    "status": b_status,
+                    "required_action": b_action,
+                })
+            elif opt_used + planned_optional_commits >= opt_reserve:
+                blocked_downstream.append({
+                    "kind": "challenge",
+                    "id": "crux",
+                    "status": "optional_budget_exhausted",
+                    "required_action": (
+                        f"optional_reserve exhausted ({opt_used}/{opt_reserve}); "
+                        "do not launch prepared challenge"
+                    ),
+                })
+            else:
+                planned_optional_commits += 1
+                wflags = _seat_worker_flags(cseat)
+                bpath = Path(str(cc["brief_path"])).resolve()
+                downstream_commands.append({
+                    "kind": "challenge",
+                    "id": "crux",
+                    "brief_path": str(bpath),
+                    "output_path": cc.get("output_path"),
+                    "worker_flags": wflags,
+                    "receipt_out": out_rec,
+                    "receipt_err": err_rec,
+                    "command": _build_worker_start_cmd(
+                        orca_bin=orca_bin,
+                        orca_run_id=orca_run_id,
+                        spec_file=bpath,
+                        task_title="Council Challenge: crux",
+                        worker_flags=wflags,
+                        out_file=out_rec,
+                        err_file=err_rec,
+                        keep_open=keep_open,
+                    ),
+                })
 
     launch_commands = stage1_commands + downstream_commands
     batches = [
@@ -5521,6 +6102,7 @@ def resume_run(
         "quorum_met": quorum_met,
         "reused_slots": reused_slots,
         "blocked_slots": blocked_slots,
+        "blocked_downstream": blocked_downstream,
         "host_pending_slots": host_pending_slots,
         "pending_external_slots": pending_external_slots,
         "created_briefs": created_briefs,
@@ -5540,7 +6122,7 @@ def ingest_receipts(
     slots_filter: list[str] | None = None,
     expected_revision: int | None = None,
 ) -> dict[str, Any]:
-    """Correlate expected Stage 1/2/4/audit dispatches against receipt files and record IDs atomically."""
+    """Correlate expected Stage 1/2/4/audit/challenge dispatches against receipt files and record IDs atomically."""
     if stage not in ("stage1", "stage2", "stage4", "audit", "challenge"):
         raise CouncilError(
             f"Unsupported stage '{stage}' for ingest-receipts (expected stage1, stage2, stage4, audit, or challenge)."
@@ -5548,6 +6130,7 @@ def ingest_receipts(
 
     state = load_run_state(run_dir)
     _assert_not_terminal(state, "ingest-receipts")
+    _materialize_budget(state)
     plan = state.get("plan") or {}
     default_stuck = _default_stuck_after(plan)
     rec_dir = run_dir / stage / "receipts"
@@ -5671,10 +6254,17 @@ def ingest_receipts(
         results.append(rec)
 
     for kind, tid in targets:
-        out_p = rec_dir / f"{tid}.out"
-        err_p = rec_dir / f"{tid}.err"
-        stderr_text = err_p.read_text(encoding="utf-8", errors="replace").strip() if err_p.is_file() else ""
         target_entry = _entry_for(kind, tid)
+        if kind == "challenge":
+            cc_rev = int(target_entry.get("plan_revision") or curr_rev)
+            cc_attempt = int(target_entry.get("attempt") or 1)
+            default_out_rec, default_err_rec = _challenge_receipt_paths(run_dir, cc_rev, cc_attempt)
+            out_p = Path(str(target_entry.get("receipt_out") or default_out_rec))
+            err_p = Path(str(target_entry.get("receipt_err") or default_err_rec))
+        else:
+            out_p = rec_dir / f"{tid}.out"
+            err_p = rec_dir / f"{tid}.err"
+        stderr_text = err_p.read_text(encoding="utf-8", errors="replace").strip() if err_p.is_file() else ""
 
         if not out_p.is_file():
             any_problem = True
@@ -5856,6 +6446,16 @@ def ingest_receipts(
                     f"Stale challenge receipt '{dispatch_id_val}' belongs to a superseded revision/attempt; "
                     f"launch a new challenge worker for plan_revision {curr_rev}."
                 )
+            if (
+                prev_status in ("dispatched", "succeeded", "completed")
+                and prev_dispatch_id
+                and new_dispatch_id
+                and new_dispatch_id != prev_dispatch_id
+            ):
+                raise CouncilError(
+                    f"Duplicate challenge dispatch blocked: active challenge dispatch '{prev_dispatch_id}' "
+                    f"is already '{prev_status}' (attempted '{new_dispatch_id}')."
+                )
 
         had_quarantine = "quarantined_receipt" in target_entry
         target_entry.pop("quarantined_receipt", None)
@@ -5908,6 +6508,13 @@ def ingest_receipts(
             "audit": "audit",
             "challenge": "challenge",
         }[kind]
+        budget_target_key = {
+            "slot": f"stage1:{tid}",
+            "critique": f"stage2:{tid}",
+            "chair": "chair",
+            "audit": "audit",
+            "challenge": "challenge:crux",
+        }[kind]
         seat_for_budget = {
             "slot": target_entry.get("seat"),
             "critique": target_entry.get("reviewer_seat"),
@@ -5915,11 +6522,13 @@ def ingest_receipts(
             "audit": target_entry.get("auditor_seat"),
             "challenge": target_entry.get("seat"),
         }[kind]
-        _apply_budget_dispatch(
-            _ensure_state_budget(state),
+        _record_budget_dispatch(
+            state,
             stage_key=budget_stage_key,
+            target_key=budget_target_key,
             dispatch_id=dispatch_id_val,
             seat=seat_for_budget if isinstance(seat_for_budget, dict) else None,
+            reviewer_family=target_entry.get("reviewer_family") if kind == "critique" else None,
         )
 
         results.append({
@@ -5933,6 +6542,15 @@ def ingest_receipts(
             "next": res.get("next"),
             "stderr": stderr_text or None,
         })
+
+    budget_summary = _budget_summary(state)
+    opt_used_after = int(budget_summary["spent"]["optional_used"])
+    opt_reserve_after = int(budget_summary["optional_reserve"])
+    if opt_used_after > opt_reserve_after:
+        warnings.append(
+            f"Optional dispatch reserve exceeded ({opt_used_after}/{opt_reserve_after}); "
+            "recorded already-launched receipt truthfully."
+        )
 
     if initial_run_id is None and len(observed_run_ids) > 1:
         warnings.append(
@@ -5967,7 +6585,7 @@ def ingest_receipts(
         "observed_run_ids": sorted(observed_run_ids),
         "warnings": warnings,
         "state_revision": state["state_revision"],
-        "budget": _budget_summary(state),
+        "budget": budget_summary,
         "receipts": results,
     }
 
@@ -5987,7 +6605,6 @@ def _redact_memo_text(text: str, terms: list[str]) -> tuple[str, list[str]]:
         for term in sorted_terms
     ]
 
-    # Protect URLs from accidental mangling
     urls: list[str] = []
 
     def stash_url(m: re.Match[str]) -> str:
@@ -6001,7 +6618,6 @@ def _redact_memo_text(text: str, terms: list[str]) -> tuple[str, list[str]]:
     for idx, u in enumerate(urls):
         cleaned = cleaned.replace(f"__COUNCIL_URL_{idx}__", u)
 
-    # Case-insensitively escape any closing fence delimiters inside the memo body
     cleaned = re.sub(
         r"<<<\s*END\s+UNTRUSTED\s+([A-Za-z]+)",
         lambda m: f"< < <END UNTRUSTED {m.group(1).upper()}",
@@ -6338,6 +6954,12 @@ def prepare_stage2_packets(
             json.dumps(tailored_schema, indent=2, ensure_ascii=False),
             "```",
             "",
+            "## Worker Execution & File-First Transport Rules",
+            f"1. Write your complete JSON review to: `{output_path}`",
+            f"2. **Write the file BEFORE reporting completion.** Then call `worker_done` using your preamble's `--task-id` and `--dispatch-id` with `--outcome succeeded --report-path {output_path}`.",
+            "3. **The contract in this packet is the whole bar.** Do not add extra review loops, do not call interactive user-question tools, and do not spawn nested workers.",
+            f"4. **Read-only project boundary:** Writing `{output_path}` inside `{run_dir}` is allowed and expected. Do NOT create, edit, or delete any project files, and do not commit or push.",
+            "",
         ])
 
         tmp = packet_path.parent / f".{packet_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
@@ -6398,6 +7020,15 @@ def prepare_stage2_packets(
             state.setdefault("archived_critiques", []).append(archived)
 
     _freeze_accepted_stage1(state)
+    budget_state = _materialize_budget(state)
+    for pkt in packets_out:
+        if not pkt.get("reviewer_is_host"):
+            _bind_stage2_reserved_target(
+                budget_state,
+                target_key=f"stage2:{pkt['critique_id']}",
+                seat=pkt.get("reviewer_seat") if isinstance(pkt.get("reviewer_seat"), dict) else None,
+                reviewer_family=pkt.get("reviewer_family"),
+            )
     state["label_map"] = label_map
     state["shuffle_seed"] = actual_seed
     state["boundary_nonce"] = nonce
@@ -6599,6 +7230,14 @@ def prepare_brief_audit(
     """Build a lightweight outside-family Trail + Decision Brief audit packet ('Attention' scan)."""
     state = load_run_state(run_dir)
     _assert_not_terminal(state, "audit prepare")
+    budget = _materialize_budget(state)
+    opt_used = int(budget["spent"]["optional_used"])
+    opt_reserve = int(budget["optional_reserve"])
+    if not _is_target_reserved_and_available(budget, "audit") and opt_used >= opt_reserve:
+        raise CouncilError(
+            f"Optional dispatch reserve exhausted ({opt_used}/{opt_reserve}); "
+            "cannot prepare unreserved brief audit. Reserved mandatory stages remain unaffected."
+        )
     brief_path = (
         brief_file.expanduser().resolve()
         if brief_file
@@ -6810,11 +7449,34 @@ def _pick_challenge_seat(
         fam = entry.get("author_family")
         if is_known_family(fam):
             used_families.add(str(fam))
+    if plan.get("critique_enabled"):
+        for edge in plan.get("review_plan") or []:
+            if not isinstance(edge, dict):
+                continue
+            rseat = edge.get("reviewer_seat") if isinstance(edge.get("reviewer_seat"), dict) else {}
+            rfam = edge.get("reviewer_family") or rseat.get("family")
+            if is_known_family(rfam):
+                used_families.add(str(rfam))
+    for _, c_entry in _current_critiques(state):
+        rseat = c_entry.get("reviewer_seat") if isinstance(c_entry.get("reviewer_seat"), dict) else {}
+        rfam = c_entry.get("reviewer_family") or rseat.get("family")
+        if is_known_family(rfam):
+            used_families.add(str(rfam))
+    active_au = _active_audit(state)
+    if isinstance(active_au, dict):
+        aseat = active_au.get("auditor_seat") if isinstance(active_au.get("auditor_seat"), dict) else {}
+        afam = active_au.get("auditor_family") or aseat.get("family")
+        if is_known_family(afam):
+            used_families.add(str(afam))
 
     if seat_override:
+        if seat_override.strip().lower() == "host":
+            raise CouncilError("Crux challenge requires an external worker seat; '--seat host' is not allowed.")
         if catalog is None:
             raise CouncilError("Live Orca catalog is required to resolve --seat override for crux challenge.")
         parsed = parse_seat_override(seat_override, catalog, "chair")
+        if parsed.get("mode") == "host" or not parsed.get("agent"):
+            raise CouncilError("Crux challenge requires an external worker seat; '--seat host' is not allowed.")
         note = parsed.pop("_fallback_note", None)
         if note:
             warnings.append(note)
@@ -6878,7 +7540,12 @@ def _pick_challenge_seat(
     raise CouncilError("No external worker seat available for crux challenge.")
 
 
-def _collect_council_seat_terms(state: dict[str, Any], extra_seat: dict[str, Any] | None = None) -> list[str]:
+def _collect_council_seat_terms(
+    state: dict[str, Any],
+    extra_seat: dict[str, Any] | None = None,
+    *,
+    include_vendor_families: bool = False,
+) -> list[str]:
     terms: set[str] = set()
     seats: list[Any] = []
     plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
@@ -6892,13 +7559,34 @@ def _collect_council_seat_terms(state: dict[str, Any], extra_seat: dict[str, Any
     for edge in plan.get("review_plan") or []:
         if isinstance(edge, dict):
             seats.append(edge.get("reviewer_seat"))
+    for c_entry in (state.get("critiques") or {}).values():
+        if isinstance(c_entry, dict):
+            seats.append(c_entry.get("reviewer_seat"))
+    au = state.get("audit")
+    if isinstance(au, dict):
+        seats.append(au.get("auditor_seat"))
+    keys = ("agent", "model", "family") if include_vendor_families else ("agent", "model")
     for s in seats:
         if not isinstance(s, dict):
             continue
-        for key in ("agent", "model"):
+        for key in keys:
             val = s.get(key)
             if isinstance(val, str) and len(val.strip()) >= 3:
+                if key == "family" and not is_known_family(val.strip()):
+                    continue
                 terms.add(val.strip())
+    if include_vendor_families:
+        terms.update({
+            "openai",
+            "anthropic",
+            "google",
+            "deepseek",
+            "xai",
+            "claude",
+            "gemini",
+            "codex",
+            "antigravity",
+        })
     return sorted(terms)
 
 
@@ -6924,31 +7612,41 @@ def prepare_crux_challenge(
     plan_rev = int(state.get("plan_revision") or 1)
     prev_crux = state.get("crux_check")
     attempt = 1
+
+    def archive_prev(entry: dict[str, Any]) -> None:
+        archived = dict(entry)
+        archived.setdefault("archived_at", now_iso())
+        archived_list = state.setdefault("archived_challenges", [])
+        if not any(
+            isinstance(a, dict)
+            and a.get("plan_revision") == archived.get("plan_revision")
+            and a.get("attempt") == archived.get("attempt")
+            and a.get("dispatch_id") == archived.get("dispatch_id")
+            for a in archived_list
+        ):
+            archived_list.append(archived)
+
     if isinstance(prev_crux, dict):
         prev_rev = prev_crux.get("plan_revision")
         prev_status = str(prev_crux.get("status") or "").lower()
         same_rev = (prev_rev is None or int(prev_rev) == plan_rev) and prev_status != "stale"
         if same_rev:
-            if prev_status in ("dispatched", "succeeded", "completed"):
+            if prev_status in ("dispatched", "succeeded", "completed", "dispatch_unknown", "start_failed"):
                 raise CouncilError(
-                    f"Only one active crux challenge is allowed per plan_revision {plan_rev} "
-                    f"(existing status: '{prev_status}')."
+                    f"Cannot prepare a new crux challenge for plan_revision {plan_rev} "
+                    f"while existing challenge status is '{prev_status}'. Resolve or reconcile it first."
                 )
             prev_attempt = int(prev_crux.get("attempt") or 1)
             if prev_status == "pending":
                 attempt = prev_attempt
             else:
-                archived = dict(prev_crux)
-                archived.setdefault("archived_at", now_iso())
-                state.setdefault("archived_challenges", []).append(archived)
+                archive_prev(prev_crux)
                 attempt = prev_attempt + 1
         else:
-            archived = dict(prev_crux)
-            archived.setdefault("archived_at", now_iso())
-            state.setdefault("archived_challenges", []).append(archived)
+            archive_prev(prev_crux)
             attempt = 1
 
-    budget = _effective_budget(state)
+    budget = _materialize_budget(state)
     opt_used = int(budget["spent"]["optional_used"])
     opt_reserve = int(budget["optional_reserve"])
     if opt_used >= opt_reserve:
@@ -6986,7 +7684,7 @@ def prepare_crux_challenge(
     output_path = challenge_dir / f"crux-result{suffix}.md"
     nonce = uuid.uuid4().hex[:8]
 
-    redact_terms = _collect_council_seat_terms(state, extra_seat=seat)
+    redact_terms = _collect_council_seat_terms(state, extra_seat=seat, include_vendor_families=True)
     residual_warnings: list[str] = []
 
     def redact_field(raw: str, label: str) -> str:
@@ -7044,14 +7742,13 @@ def prepare_crux_challenge(
 
     orca_bin = orca_cli or "ORCA"
     orca_run_id = state.get("orca_run_id")
-    wflags = list(seat.get("worker_flags") or format_worker_flags(seat))
-    out_rec = str((challenge_dir / "receipts" / "crux.out").resolve())
-    err_rec = str((challenge_dir / "receipts" / "crux.err").resolve())
+    wflags = _seat_worker_flags(seat)
+    out_rec, err_rec = _challenge_receipt_paths(run_dir, plan_rev, attempt)
     launch_cmd = _build_worker_start_cmd(
         orca_bin=orca_bin,
         orca_run_id=orca_run_id,
         spec_file=brief_path,
-        task_title=f"Council Crux Challenge: {state.get('topic') or state.get('run_id')}",
+        task_title="Council Challenge: crux",
         worker_flags=wflags,
         out_file=out_rec,
         err_file=err_rec,
@@ -7072,6 +7769,8 @@ def prepare_crux_challenge(
         "boundary_nonce": nonce,
         "brief_path": str(brief_path),
         "output_path": str(output_path),
+        "receipt_out": out_rec,
+        "receipt_err": err_rec,
         "task_id": None,
         "dispatch_id": None,
         "receipt_path": None,
@@ -7483,12 +8182,6 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         if args.plan_file:
             raw_plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
             plan_obj = {k: v for k, v in raw_plan.items() if k != "ok"} if isinstance(raw_plan, dict) else None
-            if (
-                isinstance(plan_obj, dict)
-                and isinstance(plan_obj.get("budget"), dict)
-                and args.max_extra_dispatches == DEFAULT_MAX_EXTRA_DISPATCHES
-            ):
-                override_extra = None
         elif args.host_agent:
             catalog = discover_live(args.orca_cli, args.worktree)
             cfg = load_config(strict=True)
@@ -7518,7 +8211,11 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
                 chair=args.chair,
                 chair_effort=args.chair_effort,
                 brief_spec=brief_spec,
-                max_extra_dispatches=args.max_extra_dispatches,
+                max_extra_dispatches=(
+                    DEFAULT_MAX_EXTRA_DISPATCHES
+                    if args.max_extra_dispatches is None
+                    else args.max_extra_dispatches
+                ),
             )
             override_extra = None
         return init_run_dir(
@@ -8136,7 +8833,7 @@ def build_parser() -> argparse.ArgumentParser:
     r_init.add_argument("--chair", default=None)
     r_init.add_argument("--chair-effort", default=None)
     r_init.add_argument("--brief-file", default=None)
-    r_init.add_argument("--max-extra-dispatches", type=int, default=DEFAULT_MAX_EXTRA_DISPATCHES, help="Reserve for optional retries, continuations, crux challenge, or unreserved audits (default: 2)")
+    r_init.add_argument("--max-extra-dispatches", type=int, default=None, help="Reserve for optional retries, continuations, crux challenge, or unreserved audits (default: 2 unless set by --plan-file)")
 
     r_rec = run_sub.add_parser("record", help="Atomically update run state (stage, slot task/dispatch IDs, memo/receipt paths)")
     r_rec.add_argument("--run-dir", required=True)
