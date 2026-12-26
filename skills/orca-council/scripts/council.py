@@ -1900,6 +1900,11 @@ def _stage2_reviewer_target_key(seat: dict[str, Any] | None, family: str | None 
     return f"stage2:reviewer:{fam}"
 
 
+def _stage2_budget_target_key(cid: str, plan_rev: int | None) -> str:
+    rev = int(plan_rev or 1)
+    return f"stage2:{cid}" if rev <= 1 else f"stage2:{cid}@r{rev}"
+
+
 def _seat_worker_flags(seat: Any) -> list[str]:
     if not isinstance(seat, dict):
         return []
@@ -2178,7 +2183,7 @@ def _synthesize_legacy_budget(state: dict[str, Any]) -> dict[str, Any]:
             _apply_budget_dispatch(
                 budget,
                 stage_key="stage2",
-                target_key=f"stage2:{cid}",
+                target_key=_stage2_budget_target_key(cid, archived_c.get("plan_revision")),
                 dispatch_id=archived_c.get("dispatch_id"),
                 seat=archived_c.get("reviewer_seat") if isinstance(archived_c.get("reviewer_seat"), dict) else None,
                 reviewer_family=archived_c.get("reviewer_family"),
@@ -2188,7 +2193,7 @@ def _synthesize_legacy_budget(state: dict[str, Any]) -> dict[str, Any]:
             _apply_budget_dispatch(
                 budget,
                 stage_key="stage2",
-                target_key=f"stage2:{cid}",
+                target_key=_stage2_budget_target_key(cid, entry.get("plan_revision")),
                 dispatch_id=entry.get("dispatch_id"),
                 seat=entry.get("reviewer_seat") if isinstance(entry.get("reviewer_seat"), dict) else None,
                 reviewer_family=entry.get("reviewer_family"),
@@ -2305,8 +2310,24 @@ def _normalize_budget_dict(raw: dict[str, Any], plan: dict[str, Any] | None = No
 def _effective_budget(state: dict[str, Any]) -> dict[str, Any]:
     raw = state.get("budget")
     if isinstance(raw, dict):
-        return _normalize_budget_dict(raw, state.get("plan") if isinstance(state.get("plan"), dict) else None)
-    return _synthesize_legacy_budget(state)
+        budget = _normalize_budget_dict(raw, state.get("plan") if isinstance(state.get("plan"), dict) else None)
+    else:
+        budget = _synthesize_legacy_budget(state)
+    curr_rev = int(state.get("plan_revision") or 1)
+    for cid, entry in sorted((state.get("critiques") or {}).items()):
+        if not isinstance(entry, dict) or entry.get("reviewer_is_host"):
+            continue
+        if str(entry.get("status") or "").lower() == "stale":
+            continue
+        if entry.get("plan_revision") not in (None, curr_rev):
+            continue
+        _bind_stage2_reserved_target(
+            budget,
+            target_key=_stage2_budget_target_key(cid, entry.get("plan_revision") or curr_rev),
+            seat=entry.get("reviewer_seat") if isinstance(entry.get("reviewer_seat"), dict) else None,
+            reviewer_family=entry.get("reviewer_family"),
+        )
+    return budget
 
 
 def _materialize_budget(state: dict[str, Any]) -> dict[str, Any]:
@@ -3369,7 +3390,7 @@ def record_run_update(
             _record_budget_dispatch(
                 state,
                 stage_key="stage2",
-                target_key=f"stage2:{critique_id}",
+                target_key=_stage2_budget_target_key(critique_id, c_entry.get("plan_revision") or curr_rev),
                 dispatch_id=dispatch_id,
                 seat=c_entry.get("reviewer_seat") if isinstance(c_entry.get("reviewer_seat"), dict) else None,
                 reviewer_family=c_entry.get("reviewer_family"),
@@ -3442,11 +3463,7 @@ def record_run_update(
             )
 
     if any(x is not None for x in (challenge_task_id, challenge_dispatch_id, challenge_status, challenge_path)):
-        archived_challenge_dids = {
-            str(a.get("dispatch_id") or "").strip()
-            for a in (state.get("archived_challenges") or [])
-            if isinstance(a, dict) and a.get("dispatch_id")
-        }
+        archived_challenge_dids = _collect_archived_challenge_dispatch_ids(state, run_dir)
         cc = state.get("crux_check")
         if not isinstance(cc, dict):
             raise CouncilError(
@@ -3479,6 +3496,7 @@ def record_run_update(
                     f"Duplicate challenge dispatch blocked: active challenge dispatch '{prev_cc_did}' "
                     f"is already '{prev_cc_status}' (attempted '{ch_did_clean}')."
                 )
+        resolved_ch_path: str | None = None
         if challenge_path is not None:
             resolved_ch_path = str(Path(challenge_path).expanduser().resolve())
             bound_ch_path = cc.get("output_path")
@@ -3487,6 +3505,21 @@ def record_run_update(
                     f"Challenge path '{resolved_ch_path}' does not match bound crux_check output_path "
                     f"'{bound_ch_path}' for plan_revision {curr_rev}."
                 )
+        resolved_rec_path: str | None = None
+        if receipt_path is not None and not slot_id and not critique_id and not chair_status and not audit_status:
+            resolved_rec_path = str(Path(receipt_path).expanduser().resolve())
+            bound_rec_out = cc.get("receipt_out")
+            if bound_rec_out and resolved_rec_path != str(Path(str(bound_rec_out)).expanduser().resolve()):
+                raise CouncilError(
+                    f"Challenge receipt path '{resolved_rec_path}' does not match bound crux_check receipt_out "
+                    f"'{bound_rec_out}' for plan_revision {curr_rev}."
+                )
+            rec_did = _extract_receipt_dispatch_id(Path(resolved_rec_path))
+            if rec_did and rec_did in archived_challenge_dids:
+                raise CouncilError(
+                    f"Stale challenge receipt '{resolved_rec_path}' carries archived dispatch_id '{rec_did}'."
+                )
+        if resolved_ch_path is not None:
             cc["output_path"] = resolved_ch_path
         if challenge_task_id is not None:
             cc["task_id"] = challenge_task_id
@@ -3496,8 +3529,8 @@ def record_run_update(
             cc["status"] = challenge_status
             if challenge_status.strip().lower() == "dispatched" and not cc.get("dispatched_at"):
                 cc["dispatched_at"] = now_iso()
-        if receipt_path is not None and not slot_id and not critique_id and not chair_status and not audit_status:
-            cc["receipt_path"] = str(Path(receipt_path).expanduser().resolve())
+        if resolved_rec_path is not None:
+            cc["receipt_path"] = resolved_rec_path
         if note is not None and not slot_id and not critique_id and not chair_status and not audit_status:
             cc["note"] = note
         cc["updated_at"] = now_iso()
@@ -4357,7 +4390,21 @@ def _slot_is_quorum_eligible(
     )
 
 
-def _collect_file_flags(state: dict[str, Any]) -> dict[str, bool]:
+def _has_pending_receipt(
+    file_flags: dict[str, bool] | None,
+    flag_key: str,
+    receipt_path: str | None = None,
+) -> bool:
+    if file_flags is not None:
+        if flag_key in file_flags:
+            return bool(file_flags[flag_key])
+        if receipt_path and receipt_path in file_flags:
+            return bool(file_flags[receipt_path])
+        return False
+    return bool(receipt_path and Path(receipt_path).exists())
+
+
+def _collect_file_flags(state: dict[str, Any], run_dir: Path | None = None) -> dict[str, bool]:
     paths: set[str] = set()
     db = state.get("decision_brief_path")
     if isinstance(db, str) and db:
@@ -4380,7 +4427,63 @@ def _collect_file_flags(state: dict[str, Any]) -> dict[str, bool]:
                 val = c.get(key)
                 if isinstance(val, str) and val:
                     paths.add(val)
-    return {p: _path_nonempty(p) for p in paths}
+    flags = {p: _path_nonempty(p) for p in paths}
+
+    rdir = run_dir or (Path(str(state["run_dir"])) if state.get("run_dir") else None)
+    curr_rev = int(state.get("plan_revision") or 1)
+
+    active_au = _active_audit(state)
+    if (
+        isinstance(active_au, dict)
+        and not active_au.get("auditor_is_host")
+        and str(active_au.get("status") or "").lower() == "pending"
+    ):
+        au_rec = active_au.get("receipt_out") or (
+            str((rdir / "audit" / "receipts" / "audit.out").resolve()) if rdir is not None else None
+        )
+        if au_rec:
+            archived_au_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_audits") or [])
+                if isinstance(a, dict) and a.get("dispatch_id")
+            }
+            au_p = Path(str(au_rec))
+            flags["pending_receipt:audit"] = (
+                au_p.exists() and not _receipt_belongs_to_archived_dispatch(au_p, archived_au_dids)
+            )
+
+    active_cc = _active_crux_check(state)
+    if isinstance(active_cc, dict) and str(active_cc.get("status") or "").lower() == "pending":
+        cc_rev = int(active_cc.get("plan_revision") or curr_rev)
+        cc_attempt = int(active_cc.get("attempt") or 1)
+        cc_rec = active_cc.get("receipt_out") or (
+            _challenge_receipt_paths(rdir, cc_rev, cc_attempt)[0] if rdir is not None else None
+        )
+        if cc_rec:
+            archived_cc_dids = _collect_archived_challenge_dispatch_ids(state, rdir)
+            cc_p = Path(str(cc_rec))
+            flags["pending_receipt:challenge"] = (
+                cc_p.exists() and not _receipt_belongs_to_archived_dispatch(cc_p, archived_cc_dids)
+            )
+
+    for cid, c_entry in _current_critiques(state):
+        if c_entry.get("reviewer_is_host") or str(c_entry.get("status") or "").lower() != "pending":
+            continue
+        c_rec = c_entry.get("receipt_out") or (
+            str((rdir / "stage2" / "receipts" / f"{cid}.out").resolve()) if rdir is not None else None
+        )
+        if c_rec:
+            archived_c_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_critiques") or [])
+                if isinstance(a, dict) and a.get("dispatch_id") and a.get("critique_id") == cid
+            }
+            c_p = Path(str(c_rec))
+            flags[f"pending_receipt:critique:{cid}"] = (
+                c_p.exists() and not _receipt_belongs_to_archived_dispatch(c_p, archived_c_dids)
+            )
+
+    return flags
 
 
 def compute_next_action(
@@ -4476,6 +4579,15 @@ def compute_next_action(
                 allowed_transitions=["audit_running", "completed", "stopped", "aborted"],
             )
         if au_status == "pending" or (not au_status and stage_now == "audit_prepared"):
+            if not au.get("auditor_is_host") and _has_pending_receipt(
+                file_flags, "pending_receipt:audit", au.get("receipt_out")
+            ):
+                return make(
+                    "ingest_pending_receipts",
+                    reason="Un-ingested audit receipt exists on disk; run ingest-receipts --stage audit before relaunching.",
+                    blockers=["audit:unrecorded_receipt"],
+                    allowed_transitions=["audit_running", "stopped", "aborted"],
+                )
             budget_now = _effective_budget(state)
             opt_used = int(budget_now["spent"]["optional_used"])
             opt_reserve = int(budget_now["optional_reserve"])
@@ -4540,6 +4652,13 @@ def compute_next_action(
                 allowed_transitions=["stage1_running", "stage2_prepared", "synthesizing", "stopped", "aborted"],
             )
         if cc_status == "pending":
+            if _has_pending_receipt(file_flags, "pending_receipt:challenge", crux.get("receipt_out")):
+                return make(
+                    "ingest_pending_receipts",
+                    reason="Un-ingested crux challenge receipt exists on disk; run ingest-receipts --stage challenge before relaunching.",
+                    blockers=["challenge:unrecorded_receipt"],
+                    allowed_transitions=["stage1_running", "stage2_prepared", "synthesizing", "stopped", "aborted"],
+                )
             budget_now = _effective_budget(state)
             opt_used = int(budget_now["spent"]["optional_used"])
             opt_reserve = int(budget_now["optional_reserve"])
@@ -4693,15 +4812,33 @@ def compute_next_action(
                         allowed_transitions=["synthesizing", "stage4_running", "stopped", "aborted"],
                     )
                 pending_external = [
-                    cid
+                    (cid, c)
                     for cid, c in unvalidated
                     if (not c.get("reviewer_is_host")) and str(c.get("status") or "").lower() == "pending"
                 ]
                 if pending_external:
+                    pending_with_receipt = [
+                        cid
+                        for cid, c in pending_external
+                        if _has_pending_receipt(
+                            file_flags, f"pending_receipt:critique:{cid}", c.get("receipt_out")
+                        )
+                    ]
+                    if pending_with_receipt:
+                        return make(
+                            "ingest_pending_receipts",
+                            reason=(
+                                f"Un-ingested Stage 2 receipt(s) exist on disk for {', '.join(pending_with_receipt)}; "
+                                "run ingest-receipts --stage stage2 before relaunching."
+                            ),
+                            blockers=[f"critique:{cid}:unrecorded_receipt" for cid in pending_with_receipt],
+                            allowed_transitions=["stage2_running", "stopped", "aborted"],
+                        )
+                    pending_ids = [cid for cid, _ in pending_external]
                     return make(
                         "launch_prepared_stage2",
-                        reason=f"Prepared Stage 2 critique(s) awaiting worker launch: {', '.join(pending_external)}.",
-                        blockers=[f"critique:{cid}:pending" for cid in pending_external],
+                        reason=f"Prepared Stage 2 critique(s) awaiting worker launch: {', '.join(pending_ids)}.",
+                        blockers=[f"critique:{cid}:pending" for cid in pending_ids],
                         allowed_transitions=["stage2_running", "stopped", "aborted"],
                     )
                 ready_to_validate = [
@@ -4925,7 +5062,7 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
         "slots": slots_out,
         "overdue_slots": overdue_slots,
         "quorum_met": quorum_met,
-        "_file_flags": _collect_file_flags(state),
+        "_file_flags": _collect_file_flags(state, run_dir),
     }
     next_info = compute_next_action(state, snapshot_for_next)
     next_rec = next_info["action"]
@@ -5282,6 +5419,10 @@ def replan_run(
             cc["status"] = "stale"
             cc["updated_at"] = now_iso()
         archived_cc = dict(cc)
+        if not archived_cc.get("dispatch_id") and archived_cc.get("receipt_out"):
+            disk_did = _extract_receipt_dispatch_id(Path(str(archived_cc["receipt_out"])))
+            if disk_did:
+                archived_cc["dispatch_id"] = disk_did
         archived_cc.setdefault("archived_at", now_iso())
         archived_list = state.setdefault("archived_challenges", [])
         if not any(
@@ -5495,20 +5636,60 @@ def _challenge_receipt_paths(run_dir: Path, plan_rev: int, attempt: int = 1) -> 
     )
 
 
+def _extract_receipt_dispatch_id(path: Path) -> str | None:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    res = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    did = str(res.get("dispatchId") or payload.get("dispatchId") or "").strip()
+    return did or None
+
+
+def _collect_archived_challenge_dispatch_ids(
+    state: dict[str, Any],
+    run_dir: Path | None = None,
+) -> set[str]:
+    archived_dids: set[str] = set()
+    for entry in (state.get("archived_challenges") or []):
+        if not isinstance(entry, dict):
+            continue
+        did = str(entry.get("dispatch_id") or "").strip()
+        if did:
+            archived_dids.add(did)
+        for pkey in ("receipt_out", "receipt_path"):
+            raw_p = entry.get(pkey)
+            if raw_p:
+                disk_did = _extract_receipt_dispatch_id(Path(str(raw_p)))
+                if disk_did:
+                    archived_dids.add(disk_did)
+    curr_rev = int(state.get("plan_revision") or 1)
+    if curr_rev > 1:
+        rdir = run_dir or (Path(str(state["run_dir"])) if state.get("run_dir") else None)
+        if rdir is not None:
+            rev1_out = (rdir / "challenge" / "receipts" / "crux.out").resolve()
+            active_cc = state.get("crux_check")
+            active_out = (
+                Path(str(active_cc["receipt_out"])).expanduser().resolve()
+                if isinstance(active_cc, dict) and active_cc.get("receipt_out")
+                else None
+            )
+            if active_out is None or rev1_out != active_out:
+                disk_did = _extract_receipt_dispatch_id(rev1_out)
+                if disk_did:
+                    archived_dids.add(disk_did)
+    return archived_dids
+
+
 def _receipt_belongs_to_archived_dispatch(receipt_path: Path, archived_dids: set[str]) -> bool:
     if not archived_dids:
         return False
-    try:
-        raw = receipt_path.read_text(encoding="utf-8", errors="replace").strip()
-        if not raw:
-            return False
-        payload = json.loads(raw)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(payload, dict):
-        return False
-    res = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-    did = str(res.get("dispatchId") or payload.get("dispatchId") or "").strip()
+    did = _extract_receipt_dispatch_id(receipt_path)
     return bool(did) and did in archived_dids
 
 
@@ -5609,6 +5790,7 @@ def prepare_stage1_briefs(
     briefs_out: list[dict[str, Any]] = []
     worker_cmds: list[dict[str, Any]] = []
     reused_slots: list[str] = []
+    blocked_slots: list[dict[str, str]] = []
 
     for sid, entry in sorted((state.get("slots") or {}).items()):
         st = str(entry.get("status") or "pending").lower()
@@ -5636,6 +5818,29 @@ def prepare_stage1_briefs(
                 continue
             if st != "pending":
                 continue
+            if not entry.get("is_host"):
+                attempt_dids = {
+                    str(a.get("dispatch_id") or "").strip()
+                    for a in (entry.get("attempts") or [])
+                    if isinstance(a, dict) and a.get("dispatch_id")
+                }
+                out_rec_path = (stage1_dir / "receipts" / f"{sid}.out").resolve()
+                disk_blocker = _check_pending_disk_blocker(
+                    receipt_out=out_rec_path,
+                    output_path=mpath.resolve() if mpath else None,
+                    stage="stage1",
+                    target_label=sid,
+                    archived_dids=attempt_dids,
+                )
+                if disk_blocker is not None:
+                    b_status, b_action = disk_blocker
+                    blocked_slots.append({
+                        "slot_id": sid,
+                        "reason": "unrecorded_memo" if b_status == "unrecorded_artifact" else b_status,
+                        "status": b_status,
+                        "required_action": b_action,
+                    })
+                    continue
 
         brief_path = (
             Path(entry["brief_path"]).resolve()
@@ -5688,6 +5893,7 @@ def prepare_stage1_briefs(
     }
     if only_pending:
         out["reused_slots"] = reused_slots
+        out["blocked_slots"] = blocked_slots
     return out
 
 
@@ -5917,6 +6123,20 @@ def resume_run(
                     "required_action": b_action,
                 })
                 continue
+            c_tkey = _stage2_budget_target_key(cid, c_entry.get("plan_revision") or curr_rev)
+            if not _is_target_reserved_and_available(budget_now, c_tkey):
+                if opt_used + planned_optional_commits >= opt_reserve:
+                    blocked_downstream.append({
+                        "kind": "stage2",
+                        "id": cid,
+                        "status": "optional_budget_exhausted",
+                        "required_action": (
+                            f"optional_reserve exhausted ({opt_used}/{opt_reserve}); "
+                            f"cannot launch non-reserved retry for stage2 critique '{cid}'"
+                        ),
+                    })
+                    continue
+                planned_optional_commits += 1
             wflags = _seat_worker_flags(rseat)
             downstream_commands.append({
                 "kind": "stage2",
@@ -6026,11 +6246,7 @@ def resume_run(
             default_out_rec, default_err_rec = _challenge_receipt_paths(run_dir, cc_rev, cc_attempt)
             out_rec = str(cc.get("receipt_out") or default_out_rec)
             err_rec = str(cc.get("receipt_err") or default_err_rec)
-            archived_cc_dids = {
-                str(a.get("dispatch_id") or "").strip()
-                for a in (state.get("archived_challenges") or [])
-                if isinstance(a, dict) and a.get("dispatch_id")
-            }
+            archived_cc_dids = _collect_archived_challenge_dispatch_ids(state, run_dir)
             cc_blocker = _check_pending_disk_blocker(
                 receipt_out=Path(out_rec),
                 output_path=Path(str(cc["output_path"])).resolve() if cc.get("output_path") else None,
@@ -6436,11 +6652,7 @@ def ingest_receipts(
                     f"launch a new Stage 2 worker for plan_revision {curr_rev}."
                 )
         elif kind == "challenge":
-            archived_dids = {
-                str(c.get("dispatch_id") or "").strip()
-                for c in (state.get("archived_challenges") or [])
-                if isinstance(c, dict) and c.get("dispatch_id")
-            }
+            archived_dids = _collect_archived_challenge_dispatch_ids(state, run_dir)
             if new_dispatch_id and new_dispatch_id in archived_dids:
                 raise CouncilError(
                     f"Stale challenge receipt '{dispatch_id_val}' belongs to a superseded revision/attempt; "
@@ -6510,7 +6722,7 @@ def ingest_receipts(
         }[kind]
         budget_target_key = {
             "slot": f"stage1:{tid}",
-            "critique": f"stage2:{tid}",
+            "critique": _stage2_budget_target_key(tid, target_entry.get("plan_revision") or curr_rev),
             "chair": "chair",
             "audit": "audit",
             "challenge": "challenge:crux",
@@ -7025,7 +7237,7 @@ def prepare_stage2_packets(
         if not pkt.get("reviewer_is_host"):
             _bind_stage2_reserved_target(
                 budget_state,
-                target_key=f"stage2:{pkt['critique_id']}",
+                target_key=_stage2_budget_target_key(pkt["critique_id"], plan_rev),
                 seat=pkt.get("reviewer_seat") if isinstance(pkt.get("reviewer_seat"), dict) else None,
                 reviewer_family=pkt.get("reviewer_family"),
             )
@@ -7615,6 +7827,10 @@ def prepare_crux_challenge(
 
     def archive_prev(entry: dict[str, Any]) -> None:
         archived = dict(entry)
+        if not archived.get("dispatch_id") and archived.get("receipt_out"):
+            disk_did = _extract_receipt_dispatch_id(Path(str(archived["receipt_out"])))
+            if disk_did:
+                archived["dispatch_id"] = disk_did
         archived.setdefault("archived_at", now_iso())
         archived_list = state.setdefault("archived_challenges", [])
         if not any(
@@ -7638,6 +7854,26 @@ def prepare_crux_challenge(
                 )
             prev_attempt = int(prev_crux.get("attempt") or 1)
             if prev_status == "pending":
+                default_out_rec, _ = _challenge_receipt_paths(run_dir, plan_rev, prev_attempt)
+                prev_rec_out = Path(str(prev_crux.get("receipt_out") or default_out_rec))
+                prev_out_path = (
+                    Path(str(prev_crux["output_path"])).resolve()
+                    if prev_crux.get("output_path")
+                    else None
+                )
+                archived_cc_dids = _collect_archived_challenge_dispatch_ids(state, run_dir)
+                cc_blocker = _check_pending_disk_blocker(
+                    receipt_out=prev_rec_out,
+                    output_path=prev_out_path,
+                    stage="challenge",
+                    target_label="crux",
+                    archived_dids=archived_cc_dids,
+                )
+                if cc_blocker is not None:
+                    b_status, b_action = cc_blocker
+                    raise CouncilError(
+                        f"Cannot re-prepare pending crux challenge for plan_revision {plan_rev} ({b_status}): {b_action}"
+                    )
                 attempt = prev_attempt
             else:
                 archive_prev(prev_crux)

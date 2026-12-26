@@ -5097,6 +5097,270 @@ class TestCouncil(unittest.TestCase):
                 self.assertEqual(blocked_map["new-slot"]["status"], "missing_seat")
                 self.assertNotIn("new-slot", [c["slot_id"] for c in res["launch_commands"]])
 
+    def test_un_ingested_rev1_challenge_receipt_cannot_complete_rev2_via_run_record(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=2,
+            critique="on",
+            reserved_critic=True,
+            max_extra_dispatches=3,
+            brief_spec={"shared_questions": ["Q1: Net real return?", "Q2: Downside catalyst?"]},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="rev1-uningested-crux",
+                plan=plan,
+                orca_run_id="run_crux_rev",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    self._sample_complete_memo(f"Rev1 {sid}"), encoding="utf-8"
+                )
+                council.record_run_update(rdir, slot_id=sid, status="succeeded")
+
+            ch1 = council.prepare_crux_challenge(rdir, claim="crux", catalog=self.catalog, config=cfg)
+            rev1_rec = Path(ch1["receipt_out"])
+            self.assertEqual(rev1_rec.name, "crux.out")
+            rev1_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_crux_rev", "taskId": "tc1", "dispatchId": "v1"}}),
+                encoding="utf-8",
+            )
+
+            council.replan_run(rdir, reassign=["slot-1=host"], reason="testing")
+            st_r2 = council.load_run_state(rdir)
+            self.assertEqual(st_r2["archived_challenges"][0]["dispatch_id"], "v1")
+            Path(st_r2["slots"]["slot-1"]["memo_path"]).write_text(
+                self._sample_complete_memo("Rev2 slot-1"), encoding="utf-8"
+            )
+            council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+
+            ch2 = council.prepare_crux_challenge(rdir, claim="crux", catalog=self.catalog, config=cfg)
+            rev2_rec = Path(ch2["receipt_out"])
+            self.assertEqual(rev2_rec.name, "crux-r2.out")
+
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(
+                    rdir,
+                    challenge_status="succeeded",
+                    challenge_dispatch_id="v1",
+                    receipt_path=str(rev1_rec),
+                )
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(
+                    rdir,
+                    challenge_status="dispatched",
+                    challenge_dispatch_id="v1",
+                )
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(
+                    rdir,
+                    challenge_status="succeeded",
+                    receipt_path=str(rev1_rec),
+                )
+
+            raw_late = council.load_run_state(rdir)
+            raw_late["archived_challenges"][0]["dispatch_id"] = None
+            council.save_json_atomic(council.run_state_path(rdir), raw_late)
+            with self.assertRaises(council.CouncilError):
+                council.record_run_update(
+                    rdir,
+                    challenge_status="dispatched",
+                    challenge_dispatch_id="v1",
+                )
+
+            rev2_rec.write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_crux_rev", "taskId": "tc2", "dispatchId": "v2"}}),
+                encoding="utf-8",
+            )
+            rec_ok = council.record_run_update(
+                rdir,
+                challenge_status="succeeded",
+                challenge_dispatch_id="v2",
+                receipt_path=str(rev2_rec),
+            )
+            self.assertEqual(rec_ok["crux_check"]["status"], "succeeded")
+            self.assertEqual(rec_ok["crux_check"]["dispatch_id"], "v2")
+            self.assertEqual(Path(rec_ok["crux_check"]["receipt_path"]).resolve(), rev2_rec.resolve())
+
+    def test_replan_repeating_stage2_critique_id_uses_revision_aware_budget_target(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        for extra in (0, 1):
+            plan = council.build_research_plan(
+                self.catalog,
+                cfg,
+                host_agent="antigravity",
+                host_model="gemini-4-neon",
+                depth="quick",
+                slots=2,
+                critique="on",
+                reserved_critic=True,
+                max_extra_dispatches=extra,
+                brief_spec={"shared_questions": ["Q1: Net real return?", "Q2: Downside catalyst?"]},
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                state = council.init_run_dir(
+                    topic=f"stage2-replan-extra-{extra}",
+                    plan=plan,
+                    orca_run_id=f"run_s2_r_{extra}",
+                    base_dir=Path(tmp),
+                )
+                rdir = Path(state["run_dir"])
+                s1_prep = council.prepare_stage1_briefs(rdir, orca_cli="orca")
+                s1_ext = [b for b in s1_prep["briefs"] if not b["is_host"]]
+                self.assertEqual(len(s1_ext), 1)
+                Path(s1_ext[0]["receipt_out"]).write_text(
+                    json.dumps({"ok": True, "result": {"runId": f"run_s2_r_{extra}", "taskId": "ts1", "dispatchId": "s1-disp"}}),
+                    encoding="utf-8",
+                )
+                ing_s1 = council.ingest_receipts(rdir, stage="stage1")
+                self.assertTrue(ing_s1["all_ok"])
+
+                for sid in ("slot-1", "slot-2"):
+                    Path(state["slots"][sid]["memo_path"]).write_text(
+                        self._sample_complete_memo(f"Rev1 {sid}"), encoding="utf-8"
+                    )
+                    council.record_run_update(rdir, slot_id=sid, status="succeeded")
+
+                prep1 = council.prepare_stage2_packets(rdir, seed=9)
+                cid1 = prep1["packets"][0]["critique_id"]
+                res1 = council.resume_run(rdir, orca_cli="orca")
+                self.assertEqual(len(res1["downstream_commands"]), 1)
+                Path(res1["downstream_commands"][0]["receipt_out"]).write_text(
+                    json.dumps({"ok": True, "result": {"runId": f"run_s2_r_{extra}", "taskId": "tr1", "dispatchId": "review-1"}}),
+                    encoding="utf-8",
+                )
+                ing_r1 = council.ingest_receipts(rdir, stage="stage2")
+                self.assertTrue(ing_r1["all_ok"])
+                self.assertEqual(ing_r1["warnings"], [])
+                self.assertEqual(ing_r1["budget"]["spent"]["total_dispatches"], 2)
+                self.assertEqual(ing_r1["budget"]["spent"]["optional_used"], 0)
+
+                council.replan_run(rdir, reassign=["slot-1=host"], reason="Reassign slot-1 to host")
+                st_r2 = council.load_run_state(rdir)
+                Path(st_r2["slots"]["slot-1"]["memo_path"]).write_text(
+                    self._sample_complete_memo("Rev2 slot-1"), encoding="utf-8"
+                )
+                council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+
+                prep2 = council.prepare_stage2_packets(rdir, seed=9)
+                cid2 = prep2["packets"][0]["critique_id"]
+                self.assertEqual(cid2, cid1)
+                self.assertIn("-r2-out.md", prep2["packets"][0]["output_path"])
+
+                nxt_r2 = council.inspect_run_next(rdir)
+                self.assertEqual(nxt_r2["action"], "launch_prepared_stage2")
+
+                res2 = council.resume_run(rdir, orca_cli="orca")
+                self.assertEqual(len(res2["downstream_commands"]), 1)
+                self.assertEqual(res2["blocked_downstream"], [])
+                Path(res2["downstream_commands"][0]["receipt_out"]).write_text(
+                    json.dumps({"ok": True, "result": {"runId": f"run_s2_r_{extra}", "taskId": "tr2", "dispatchId": "review-2"}}),
+                    encoding="utf-8",
+                )
+                ing_r2 = council.ingest_receipts(rdir, stage="stage2")
+                self.assertTrue(ing_r2["all_ok"])
+                self.assertEqual(ing_r2["warnings"], [])
+                self.assertEqual(ing_r2["budget"]["spent"]["total_dispatches"], 3)
+                self.assertEqual(ing_r2["budget"]["spent"]["optional_used"], 0)
+                self.assertEqual(ing_r2["budget"]["total_cap"], 3 + extra)
+                self.assertIn(f"stage2:{cid2}@r2", ing_r2["budget"]["reserved_targets"])
+                self.assertIn(f"stage2:{cid2}@r2", ing_r2["budget"]["spent"]["consumed_reserved_targets"])
+                self.assertFalse(
+                    any(t.startswith("stage2:reviewer:") for t in ing_r2["budget"]["reserved_targets"])
+                )
+
+                if extra == 1:
+                    ch = council.prepare_crux_challenge(rdir, claim="crux", catalog=self.catalog, config=cfg)
+                    self.assertEqual(ch["plan_revision"], 2)
+
+    def test_pending_disk_guards_in_stage1_only_pending_next_and_challenge_prepare(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            depth="quick",
+            slots=3,
+            critique="on",
+            reserved_critic=True,
+            max_extra_dispatches=1,
+            brief_spec={"shared_questions": ["Q1: Net real return?", "Q2: Downside catalyst?"]},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="pending-disk-guards",
+                plan=plan,
+                orca_run_id="run_pdg",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            prep_all = council.prepare_stage1_briefs(rdir, orca_cli="orca")
+            by_slot = {b["slot_id"]: b for b in prep_all["briefs"]}
+            ext_slots = [sid for sid, b in sorted(by_slot.items()) if not b["is_host"]]
+            self.assertGreaterEqual(len(ext_slots), 2)
+            first_ext, second_ext = ext_slots[0], ext_slots[1]
+
+            Path(by_slot[first_ext]["receipt_out"]).write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_pdg", "taskId": "t1", "dispatchId": "d1"}}),
+                encoding="utf-8",
+            )
+            prep_pending = council.prepare_stage1_briefs(rdir, only_pending=True, orca_cli="orca")
+            emitted_ids = [b["slot_id"] for b in prep_pending["briefs"]]
+            self.assertNotIn(first_ext, emitted_ids)
+            self.assertIn(second_ext, emitted_ids)
+            blocked_by_slot = {b["slot_id"]: b for b in prep_pending["blocked_slots"]}
+            self.assertIn(first_ext, blocked_by_slot)
+            self.assertEqual(blocked_by_slot[first_ext]["reason"], "unrecorded_receipt")
+            self.assertIn("ingest-receipts", blocked_by_slot[first_ext]["required_action"])
+
+            Path(by_slot[second_ext]["memo_path"]).write_text("partial memo draft without contract", encoding="utf-8")
+            prep_pending2 = council.prepare_stage1_briefs(rdir, only_pending=True, orca_cli="orca")
+            blocked_by_slot2 = {b["slot_id"]: b for b in prep_pending2["blocked_slots"]}
+            self.assertEqual(blocked_by_slot2[second_ext]["reason"], "unrecorded_memo")
+            self.assertNotIn(second_ext, [b["slot_id"] for b in prep_pending2["briefs"]])
+
+            for sid in sorted(state["slots"].keys()):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    self._sample_complete_memo(f"Memo {sid}"), encoding="utf-8"
+                )
+                council.record_run_update(rdir, slot_id=sid, status="succeeded")
+
+            ch = council.prepare_crux_challenge(rdir, claim="crux", catalog=self.catalog, config=cfg)
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_challenge")
+            Path(ch["receipt_out"]).write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_pdg", "taskId": "tc", "dispatchId": "dc"}}),
+                encoding="utf-8",
+            )
+            nxt_ch = council.inspect_run_next(rdir)
+            self.assertEqual(nxt_ch["action"], "ingest_pending_receipts")
+            self.assertIn("challenge:unrecorded_receipt", nxt_ch["blockers"])
+            with self.assertRaises(council.CouncilError):
+                council.prepare_crux_challenge(rdir, claim="crux", catalog=self.catalog, config=cfg)
+
+            ing_ch = council.ingest_receipts(rdir, stage="challenge")
+            self.assertTrue(ing_ch["all_ok"])
+            Path(ch["output_path"]).write_text("Challenge result text.", encoding="utf-8")
+            council.record_run_update(rdir, challenge_status="succeeded")
+
+            prep_s2 = council.prepare_stage2_packets(rdir, seed=9)
+            s2_cid = prep_s2["packets"][0]["critique_id"]
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_stage2")
+            (rdir / "stage2" / "receipts" / f"{s2_cid}.out").write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_pdg", "taskId": "ts2", "dispatchId": "ds2"}}),
+                encoding="utf-8",
+            )
+            nxt_s2 = council.inspect_run_next(rdir)
+            self.assertEqual(nxt_s2["action"], "ingest_pending_receipts")
+            self.assertIn(f"critique:{s2_cid}:unrecorded_receipt", nxt_s2["blockers"])
+
 
 if __name__ == "__main__":
     unittest.main()
