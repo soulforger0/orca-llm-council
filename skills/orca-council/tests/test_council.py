@@ -3953,18 +3953,18 @@ class TestCouncil(unittest.TestCase):
             host_model="gemini-4-neon",
             depth="deep",
             stakes="high",
-            slots=6,
+            slots=8,
             chair="codex/gpt-6.3-astra",
             max_extra_dispatches=2,
         )
         budget = plan["budget"]
-        self.assertEqual(budget["max_concurrent_starts"], 4)
-        self.assertEqual(budget["reserved_by_stage"], {"stage1": 5, "stage2": 0, "chair": 1, "audit": 1})
-        self.assertEqual(budget["planned_total"], 7)
+        self.assertEqual(budget["max_concurrent_starts"], 6)
+        self.assertEqual(budget["reserved_by_stage"], {"stage1": 7, "stage2": 0, "chair": 1, "audit": 1})
+        self.assertEqual(budget["planned_total"], 9)
         self.assertEqual(budget["projected_stage1_batches"], 2)
         self.assertEqual(budget["optional_reserve"], 2)
-        self.assertEqual(budget["total_cap"], 9)
-        self.assertEqual(sum(budget["planned_by_seat"].values()), 7)
+        self.assertEqual(budget["total_cap"], 11)
+        self.assertEqual(sum(budget["planned_by_seat"].values()), 9)
 
         critique_plan = council.build_research_plan(
             self.catalog,
@@ -7220,16 +7220,19 @@ class TestCouncil(unittest.TestCase):
         parser = council.build_parser()
         with mock.patch.object(council, "discover_live", return_value=cat), \
              mock.patch.object(council, "load_config", return_value=cfg_2fam):
-            # CLI default (--decompose auto) activates distributed + lower-tier when 2+ families exist
+            # CLI default (--decompose auto) activates distributed + lower-tier with 3 slots/family (6 concurrent slots across 2 families)
             plan = council.cmd_plan(parser.parse_args([
                 "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--host-effort", "high",
             ]))
             self.assertEqual(plan["decomposition"]["mode"], "distributed")
             self.assertEqual(plan["decomposition"]["research_tier"], "lower")
-            self.assertEqual(plan["decomposition"]["slots_per_family"], 2)
-            self.assertEqual(len(plan["slots"]), 4)
+            self.assertEqual(plan["decomposition"]["slots_per_family"], 3)
+            self.assertEqual(len(plan["slots"]), 6)
             # Interleaved round-robin across families; ALL Stage 1 slots are lower-tier external workers
-            self.assertEqual([s["author_family"] for s in plan["slots"]], ["openai", "google", "openai", "google"])
+            self.assertEqual(
+                [s["author_family"] for s in plan["slots"]],
+                ["openai", "google", "openai", "google", "openai", "google"],
+            )
             self.assertTrue(all(not s["is_host"] for s in plan["slots"]))
             self.assertNotIn("host_chair_author_overlap", plan["overlaps"])
             self.assertEqual(plan["slots"][0]["seat"]["model"], "gpt-6.2-sol")
@@ -7239,23 +7242,25 @@ class TestCouncil(unittest.TestCase):
             self.assertEqual(planners_by_fam["openai"]["seat"]["model"], "gpt-6.3-astra")
             self.assertFalse(planners_by_fam["openai"]["is_host"])
             self.assertIn("--model", planners_by_fam["openai"]["seat"]["worker_flags"])
-            self.assertEqual(planners_by_fam["openai"]["slot_ids"], ["slot-1", "slot-3"])
+            self.assertEqual(planners_by_fam["openai"]["slot_ids"], ["slot-1", "slot-3", "slot-5"])
             self.assertEqual(planners_by_fam["google"]["seat"]["model"], "gemini-4-neon")
             self.assertFalse(planners_by_fam["google"]["is_host"])
             self.assertIn("--model", planners_by_fam["google"]["seat"]["worker_flags"])
             self.assertIn("gemini-4-neon", planners_by_fam["google"]["seat"]["worker_flags"])
-            self.assertEqual(planners_by_fam["google"]["slot_ids"], ["slot-2", "slot-4"])
-            # Budget reserves BOTH flagship decompose planners + 4 lower-tier Stage 1 workers
+            self.assertEqual(planners_by_fam["google"]["slot_ids"], ["slot-2", "slot-4", "slot-6"])
+            # Budget reserves BOTH flagship decompose planners + 6 lower-tier Stage 1 workers in 1 concurrent batch
+            self.assertEqual(plan["budget"]["max_concurrent_starts"], 6)
+            self.assertEqual(plan["budget"]["projected_stage1_batches"], 1)
             self.assertEqual(plan["budget"]["reserved_by_stage"]["decompose"], 2)
-            self.assertEqual(plan["budget"]["reserved_by_stage"]["stage1"], 4)
+            self.assertEqual(plan["budget"]["reserved_by_stage"]["stage1"], 6)
             self.assertIn("decompose:planner-openai", plan["budget"]["reserved_targets"])
             self.assertIn("decompose:planner-google", plan["budget"]["reserved_targets"])
 
-            # --slots-per-family 3 across 2 families -> 6 slots; 5 -> exceeds cap of 8
-            plan6 = council.cmd_plan(parser.parse_args([
-                "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--slots-per-family", "3",
+            # --slots-per-family 2 across 2 families -> 4 slots; 5 -> exceeds cap of 8
+            plan4 = council.cmd_plan(parser.parse_args([
+                "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--slots-per-family", "2",
             ]))
-            self.assertEqual(len(plan6["slots"]), 6)
+            self.assertEqual(len(plan4["slots"]), 4)
             with self.assertRaises(council.CouncilError):
                 council.cmd_plan(parser.parse_args([
                     "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--slots-per-family", "5",

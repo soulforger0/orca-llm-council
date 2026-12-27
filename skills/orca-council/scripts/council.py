@@ -84,11 +84,11 @@ DEPTH_PROFILES: dict[str, dict[str, Any]] = {
 }
 DECISION_LOG_HEADER = "ts\tphase\tdecision\twhy\tevidence\tresult\n"
 MAX_RESEARCH_SLOTS = 8
-MAX_CONCURRENT_STARTS = 4
+MAX_CONCURRENT_STARTS = 6
 DEFAULT_MAX_EXTRA_DISPATCHES = 2
 DECOMPOSE_MODES = ("auto", "distributed", "host")
 RESEARCH_TIERS = ("lower", "flagship")
-DEFAULT_SLOTS_PER_FAMILY = 2
+DEFAULT_SLOTS_PER_FAMILY = 3
 BUDGET_STAGES = ("decompose", "stage1", "stage2", "chair", "audit", "challenge", "continuations")
 BLOCKED_SLOT_ACTIONS: dict[str, str] = {
     "quota_blocked": "replan or user choice",
@@ -3274,7 +3274,7 @@ def build_research_plan(
                 "topic_count": cnt,
             })
 
-        # Interleave Stage 1 slots round-robin across participating families so Batch 1 (<=4)
+        # Interleave Stage 1 slots round-robin across participating families so Batch 1 (<=6)
         # immediately spans all families and balances provider rate limits.
         remaining = [p["topic_count"] for p in active_planners]
         slot_idx = 1
