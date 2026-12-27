@@ -7326,30 +7326,48 @@ class TestCouncil(unittest.TestCase):
             )
             rdir = Path(state["run_dir"])
 
+            # Stage 0 always writes immutable stage0-brief.json with question and framing (no lenses)
+            stage0_file = rdir / "stage0-brief.json"
+            self.assertTrue(stage0_file.is_file())
+            stage0_data = json.loads(stage0_file.read_text(encoding="utf-8"))
+            self.assertIn("allocate 5% to gold", stage0_data["question"])
+            self.assertNotIn("lenses", stage0_data)
+
             # Before decompose prepare -> run next recommends decompose prepare; stage1 prepare is blocked
             self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_decompose_prepare")
             with self.assertRaises(council.CouncilError):
                 council.prepare_stage1_briefs(rdir)
 
-            # Decompose prepare renders clean-question briefs and emits fresh flagship worker commands for EVERY family
+            # Decompose prepare writes minimal launch specs feeding stage0-brief.json into EVERY family's flagship planner,
+            # and does NOT pre-create brief-planner-*.md (the flagship planners author those themselves!)
             prep = council.prepare_decompose_briefs(rdir, as_of="2026-12-27")
             self.assertEqual(prep["stage"], "decompose_prepared")
+            self.assertEqual(prep["stage0_brief_path"], str(stage0_file.resolve()))
             ext_cmds = [b for b in prep["briefs"] if not b["is_host"]]
             self.assertEqual(len(ext_cmds), 2)
             cmds_by_id = {b["planner_id"]: b for b in ext_cmds}
             self.assertEqual(sorted(cmds_by_id.keys()), ["planner-google", "planner-openai"])
             self.assertIn("gpt-6.3-astra", cmds_by_id["planner-openai"]["command"])
             self.assertIn("gemini-4-neon", cmds_by_id["planner-google"]["command"])
-            # Ensure brief renders actual run_dir path (never literal '{run_dir}')
-            brief_txt = Path(cmds_by_id["planner-google"]["brief_path"]).read_text(encoding="utf-8")
-            self.assertIn(str(rdir), brief_txt)
-            self.assertNotIn("{run_dir}", brief_txt)
+            self.assertIn("launch-planner-openai.md", cmds_by_id["planner-openai"]["command"])
+            self.assertIn("launch-planner-google.md", cmds_by_id["planner-google"]["command"])
+            self.assertFalse(Path(cmds_by_id["planner-openai"]["brief_path"]).exists())
+            self.assertFalse(Path(cmds_by_id["planner-google"]["brief_path"]).exists())
+            # Launch spec points directly to stage0-brief.json, brief-planner-*.md, and topics-planner-*.json
+            launch_txt = Path(cmds_by_id["planner-google"]["launch_spec_path"]).read_text(encoding="utf-8")
+            self.assertIn(str(stage0_file.resolve()), launch_txt)
+            self.assertIn(cmds_by_id["planner-google"]["brief_path"], launch_txt)
+            self.assertIn(cmds_by_id["planner-google"]["output_path"], launch_txt)
+            self.assertIn(str(rdir), launch_txt)
+            self.assertNotIn("{run_dir}", launch_txt)
             self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_decompose")
 
-            # run resume surfaces both decompose_commands and puts all 4 slots in awaiting_planner_slots
+            # run resume surfaces both decompose_commands without creating brief-planner-*.md
             res0 = council.resume_run(rdir)
             self.assertEqual([c["id"] for c in res0["decompose_commands"]], ["planner-google", "planner-openai"])
             self.assertEqual(res0["stage1_commands"], [])
+            self.assertFalse(Path(cmds_by_id["planner-openai"]["brief_path"]).exists())
+            self.assertFalse(Path(cmds_by_id["planner-google"]["brief_path"]).exists())
             self.assertEqual(sorted(a["slot_id"] for a in res0["awaiting_planner_slots"]), ["slot-1", "slot-2", "slot-3", "slot-4"])
 
             # Un-ingested planner receipt triggers ingest_pending_receipts
@@ -7370,7 +7388,11 @@ class TestCouncil(unittest.TestCase):
             self.assertEqual(ing["budget"]["spent"]["optional_used"], 0)
             self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_decompose_planners")
 
-            # OpenAI writes its 2 topics (including duplicate slug 'macro-risks' and xhigh effort to clamp down)
+            # OpenAI flagship planner authors BOTH its decomposition brief AND its 2 topics JSON
+            Path(state["planners"]["planner-openai"]["brief_path"]).write_text(
+                "# OpenAI Decomposition Brief\nSplit into real-yield macro regime vs drawdown crowding.\n",
+                encoding="utf-8",
+            )
             openai_out = Path(state["planners"]["planner-openai"]["output_path"])
             openai_out.write_text(
                 json.dumps({
@@ -7397,7 +7419,11 @@ class TestCouncil(unittest.TestCase):
             # Even with only OpenAI finished, no global Stage 0.5 barrier -> immediately ready_for_decompose_apply!
             self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_decompose_apply")
 
-            # Google fresh planner worker also writes its 2 topics blind (same slug 'macro-risks')
+            # Google fresh flagship planner authors BOTH its decomposition brief AND its 2 topics JSON
+            Path(state["planners"]["planner-google"]["brief_path"]).write_text(
+                "# Google Decomposition Brief\nSplit into sovereign reserve demand vs portfolio opportunity cost.\n",
+                encoding="utf-8",
+            )
             google_out = Path(state["planners"]["planner-google"]["output_path"])
             google_out.write_text(
                 json.dumps({
@@ -7422,11 +7448,15 @@ class TestCouncil(unittest.TestCase):
             )
             self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_decompose_apply")
 
-            # Apply validates both, disambiguates duplicate slug without rewriting questions, clamps effort
+            # Apply validates both, confirms both planner-authored briefs exist, keeps stage0-brief.json immutable!
             applied = council.apply_decompose_topics(rdir)
             self.assertEqual(applied["stage"], "decompose_done")
             self.assertTrue(applied["all_planners_applied"])
             self.assertEqual(applied["pending_planners"], [])
+            self.assertTrue(applied["planner_briefs"]["planner-openai"]["brief_exists"])
+            self.assertTrue(applied["planner_briefs"]["planner-google"]["brief_exists"])
+            self.assertFalse(any("did not author" in w for w in applied["warnings"]))
+            self.assertNotIn("lenses", json.loads(stage0_file.read_text(encoding="utf-8")))
             self.assertEqual(len(applied["bound_slots"]), 4)
             by_slot = {b["slot_id"]: b for b in applied["bound_slots"]}
             self.assertEqual(by_slot["slot-1"]["lens_id"], "openai-macro-risks")
@@ -7586,12 +7616,16 @@ class TestCouncil(unittest.TestCase):
             self.assertIn("planner-openai", nxt1["reason"])
             self.assertIn("planner-google", nxt1["reason"])
 
-            # Apply immediately binds ONLY openai slots without failing on still-running google planner
+            # Apply immediately binds ONLY openai slots without failing on still-running google planner,
+            # keeps stage0-brief.json strictly immutable (no lenses leaked to google planner!), and warns if brief omitted
             app1 = council.apply_decompose_topics(rdir)
             self.assertEqual(app1["applied_planners"], ["planner-openai"])
             self.assertEqual(app1["pending_planners"], ["planner-google"])
             self.assertFalse(app1["all_planners_applied"])
             self.assertEqual(app1["stage"], "decompose_running")
+            self.assertFalse(app1["planner_briefs"]["planner-openai"]["brief_exists"])
+            self.assertTrue(any("did not author" in w for w in app1["warnings"]))
+            self.assertNotIn("lenses", json.loads((rdir / "stage0-brief.json").read_text(encoding="utf-8")))
             self.assertEqual(app1["ready_stage1_slots"], ["slot-1", "slot-3"])
             self.assertEqual([b["lens_id"] for b in app1["bound_slots"]], ["macro-risks", "drawdown-crowding"])
 
@@ -7745,7 +7779,15 @@ class TestCouncil(unittest.TestCase):
                 )
             council.ingest_receipts(rdir, stage="decompose")
 
-            # OpenAI finishes and applies via CLI --planner openai; Stage 1 prepares via CLI --family openai
+            # OpenAI finishes via CLI --planner openai after run init WITHOUT --brief-file:
+            # verify stage0-brief.json was still auto-created with the Stage 0 question!
+            s0_auto = json.loads((rdir / "stage0-brief.json").read_text(encoding="utf-8"))
+            self.assertEqual(s0_auto["question"], "Evaluate database migration risk.")
+            self.assertNotIn("lenses", s0_auto)
+            Path(state["planners"]["planner-openai"]["brief_path"]).write_text(
+                "# OpenAI DB Migration Decomposition\nDowntime vs SQL compatibility.\n",
+                encoding="utf-8",
+            )
             Path(state["planners"]["planner-openai"]["output_path"]).write_text(
                 json.dumps({
                     "topics": [

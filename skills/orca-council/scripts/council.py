@@ -3741,9 +3741,12 @@ def init_run_dir(
                 "task_id": None,
                 "dispatch_id": None,
                 "dispatched_at": None,
+                "stage0_brief_path": str((root / "stage0-brief.json").resolve()),
+                "launch_spec_path": str((root / "decompose" / f"launch-{pid}.md").resolve()),
                 "brief_path": str((root / "decompose" / f"brief-{pid}.md").resolve()),
                 "output_path": str((root / "decompose" / f"topics-{pid}.json").resolve()),
                 "receipt_path": None,
+                "brief_exists": False,
                 "validated": False,
                 "topics": [],
                 "last_error": None,
@@ -3792,10 +3795,25 @@ def init_run_dir(
         plan_file = root / "plan.json"
         save_json_atomic(plan_file, plan_copy)
         plan_path_str = str(plan_file.resolve())
-        if isinstance(plan_copy.get("brief_spec"), dict):
-            bs_file = root / "stage0-brief.json"
-            save_json_atomic(bs_file, plan_copy["brief_spec"])
-            brief_spec_path_str = str(bs_file.resolve())
+        existing_bs = plan_copy.get("brief_spec") if isinstance(plan_copy.get("brief_spec"), dict) else {}
+        stage0_payload: dict[str, Any] = {
+            "topic": topic,
+            "question": str(question or existing_bs.get("question") or topic or "").strip(),
+            "as_of": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            "topology": str(plan_copy.get("topology") or "hybrid"),
+            "depth": str(plan_copy.get("depth") or "standard"),
+            "stakes": str(plan_copy.get("stakes") or "medium"),
+            "freshness": str(plan_copy.get("freshness") or "recent"),
+        }
+        for key, val in existing_bs.items():
+            if key == "lenses" and decomp_plan.get("mode") == "distributed":
+                continue
+            if key == "question" and stage0_payload["question"]:
+                continue
+            stage0_payload[key] = val
+        bs_file = root / "stage0-brief.json"
+        save_json_atomic(bs_file, stage0_payload)
+        brief_spec_path_str = str(bs_file.resolve())
 
     decision_brief_str = str((root / "decision-brief.md").resolve())
     log_path_str = str(decisions_log_path(root).resolve())
@@ -6385,7 +6403,7 @@ def _collect_file_flags(state: dict[str, Any], run_dir: Path | None = None) -> d
                     paths.add(val)
     for p_entry in (state.get("planners") or {}).values():
         if isinstance(p_entry, dict):
-            for key in ("brief_path", "output_path"):
+            for key in ("stage0_brief_path", "launch_spec_path", "brief_path", "output_path"):
                 val = p_entry.get(key)
                 if isinstance(val, str) and val:
                     paths.add(val)
@@ -7325,6 +7343,7 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
         if not isinstance(p_entry, dict):
             continue
         out_exists = _path_nonempty(p_entry.get("output_path"), file_flags)
+        brief_exists = _path_nonempty(p_entry.get("brief_path"), file_flags)
         p_status_low = str(p_entry.get("status") or "pending").lower()
         p_disp_dt = _parse_iso_utc(p_entry.get("dispatched_at"))
         p_elapsed = max(0, int((clock - p_disp_dt).total_seconds())) if p_disp_dt else None
@@ -7347,7 +7366,10 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
             "dispatched_at": p_entry.get("dispatched_at"),
             "elapsed_sec": p_elapsed,
             "overdue": p_overdue,
+            "stage0_brief_path": p_entry.get("stage0_brief_path") or state.get("brief_spec_path"),
+            "launch_spec_path": p_entry.get("launch_spec_path"),
             "brief_path": p_entry.get("brief_path"),
+            "brief_exists": brief_exists,
             "output_path": p_entry.get("output_path"),
             "output_exists": out_exists,
             "validated": bool(p_entry.get("validated")),
@@ -8151,6 +8173,42 @@ def _resolve_planner_filter(
     return matched
 
 
+def _ensure_stage0_brief_file(
+    run_dir: Path,
+    state: dict[str, Any],
+    *,
+    date_str: str,
+) -> Path:
+    """Ensure immutable `<run_dir>/stage0-brief.json` exists with complete Stage 0 framing."""
+    raw_path = state.get("brief_spec_path")
+    bs_path = Path(str(raw_path)).resolve() if raw_path else (run_dir / "stage0-brief.json").resolve()
+    if bs_path.is_file() and bs_path.stat().st_size > 0:
+        state["brief_spec_path"] = str(bs_path)
+        return bs_path
+
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    brief_spec = plan.get("brief_spec") if isinstance(plan.get("brief_spec"), dict) else {}
+    distributed = _is_distributed_run(state)
+    payload: dict[str, Any] = {
+        "topic": state.get("topic"),
+        "question": str(state.get("question") or brief_spec.get("question") or state.get("topic") or "").strip(),
+        "as_of": date_str,
+        "topology": str(plan.get("topology") or "hybrid"),
+        "depth": str(plan.get("depth") or "standard"),
+        "stakes": str(plan.get("stakes") or "medium"),
+        "freshness": str(plan.get("freshness") or "recent"),
+    }
+    for key, val in brief_spec.items():
+        if key == "lenses" and distributed:
+            continue
+        if key == "question" and payload["question"]:
+            continue
+        payload[key] = val
+    save_json_atomic(bs_path, payload)
+    state["brief_spec_path"] = str(bs_path)
+    return bs_path
+
+
 def _render_decompose_brief_text(
     run_dir: Path,
     state: dict[str, Any],
@@ -8158,81 +8216,60 @@ def _render_decompose_brief_text(
     entry: dict[str, Any],
     *,
     date_str: str,
-) -> tuple[str, str]:
-    plan = state.get("plan") or {}
-    rigor = plan.get("rigor") or {}
-    depth = str(plan.get("depth") or "standard")
-    topology = str(plan.get("topology") or "hybrid")
-    freshness = str(plan.get("freshness") or "recent")
-    brief_spec = plan.get("brief_spec") if isinstance(plan.get("brief_spec"), dict) else {}
-    question = str(state.get("question") or brief_spec.get("question") or state.get("topic") or "").strip()
-    constraints = brief_spec.get("constraints") if isinstance(brief_spec.get("constraints"), list) else []
-    assumptions = brief_spec.get("assumptions") if isinstance(brief_spec.get("assumptions"), list) else []
-    shared_questions = brief_spec.get("shared_questions") if isinstance(brief_spec.get("shared_questions"), list) else []
-    predicate = brief_spec.get("decision_predicate") or rigor.get("decision_predicate")
+) -> tuple[str, str, str, str]:
+    """Render minimal neutral launcher spec pointing a flagship planner directly to `stage0-brief.json`.
+
+    The flagship planner reads `<run_dir>/stage0-brief.json`, runs its own independent decomposition,
+    and authors BOTH `<run_dir>/decompose/brief-<pid>.md` AND `<run_dir>/decompose/topics-<pid>.json`.
+    """
+    stage0_brief_path = str(_ensure_stage0_brief_file(run_dir, state, date_str=date_str))
+    decompose_dir = (run_dir / "decompose").resolve()
+    fam = str(entry.get("family") or pid)
     topic_count = int(entry.get("topic_count") or len(entry.get("slot_ids") or []) or 1)
     slot_ids = list(entry.get("slot_ids") or [])
-    output_path = str(Path(entry["output_path"]).resolve())
+    brief_path = str(
+        Path(entry["brief_path"]).resolve()
+        if entry.get("brief_path")
+        else (decompose_dir / f"brief-{pid}.md").resolve()
+    )
+    output_path = str(
+        Path(entry["output_path"]).resolve()
+        if entry.get("output_path")
+        else (decompose_dir / f"topics-{pid}.json").resolve()
+    )
     schema_json = json.dumps(schema_template("planner-topics"), indent=2, ensure_ascii=False)
 
     lines: list[str] = [
-        f"# Council Research Topic Decomposition Brief ({pid})",
+        f"# Stage 0.5 Flagship Topic Planner Launch Spec ({pid})",
         "",
         f"- **As-of date:** {date_str}",
-        f"- **Topology / Depth / Freshness:** `{topology}` / `{depth}` / `{freshness}`",
+        f"- **Model family:** `{fam}`",
+        f"- **Stage 0 input file (read-only):** `{stage0_brief_path}`",
         f"- **Topics required:** exactly **{topic_count}** distinct research topic(s) for slot(s): {', '.join(slot_ids) or 'assigned slots'}",
         "",
-        "## Clean Research Question",
-        question,
+        "## Step 1: Read Stage 0 Input Directly",
+        f"Read `{stage0_brief_path}` verbatim. That JSON file is the complete Stage 0 framing produced by the host (neutral question, topology/depth/freshness, constraints, working assumptions, Decision Predicate, and any shared questions).",
         "",
-    ]
-    if constraints:
-        lines.append("## Constraints")
-        lines.extend(f"- {c}" for c in constraints)
-        lines.append("")
-    if assumptions:
-        lines.append("## Working Assumptions (Default Context)")
-        lines.extend(f"- {a}" for a in assumptions)
-        lines.append("")
-    if predicate:
-        lines.append("## Decision Predicate")
-        if isinstance(predicate, dict):
-            for k, v in predicate.items():
-                lines.append(f"- **{k}:** {v}")
-        else:
-            lines.append(str(predicate))
-        lines.append("")
-    if shared_questions:
-        lines.append("## Shared Decision Questions (Context -- Researchers Will Answer All of These)")
-        for idx, sq in enumerate(shared_questions, start=1):
-            sq_text = str(sq).strip()
-            if not re.match(r"^Q\d+\b", sq_text, flags=re.IGNORECASE):
-                sq_text = f"Q{idx}: {sq_text}"
-            lines.append(f"- {sq_text}")
-        lines.append("")
-
-    lines.extend([
-        "## Your Task (Blind Topic Planning)",
-        f"Independently break the clean question above into **exactly {topic_count} mutually distinct, high-leverage research topics** that will drive your model family's independent Stage 1 research workers immediately once you finish.",
-        "1. Think from first principles -- you are intentionally blind to other families' decompositions so the council gets genuinely diverse framing.",
-        "2. Apply the **Deletion Test** across your own topics: each topic must uncover a decision-changing angle that none of your other topics covers.",
-        "3. Scope each topic concretely (clear `question`, `sources`, `method`, and `exclusions`) so a focused, fast lower-tier researcher can investigate it thoroughly without drifting.",
-        "4. Use short, unique kebab-case `id` slugs (for example `real-yield-regime`, `sovereign-demand-risk`).",
-        "5. Do NOT answer the research question yourself; only generate the structured research topics JSON.",
+        "## Step 2: Author Your Family's Own Decomposition Brief (`brief-" + pid + ".md`)",
+        f"Independently decompose the Stage 0 question from first principles and write your family's decomposition brief to `{brief_path}`:",
+        "1. Stay strictly blind -- do NOT read any sibling family's files under `" + str(decompose_dir) + "`.",
+        f"2. Break the Stage 0 question into **exactly {topic_count} mutually distinct, high-leverage research topics** that will drive your `{fam}` family's independent lower-tier Stage 1 research workers immediately once you finish.",
+        "3. Apply the **Deletion Test** across your own topics: explain in `" + brief_path + "` why each angle is decision-changing, what would disappear if it were dropped, and how you partitioned scope, primary sources, evidence method, and exclusions.",
+        "4. Do NOT answer the research question yourself; only decompose and scope the research topics.",
         "",
-        "## Required JSON Output Schema",
+        "## Step 3: Write Your Family's Topic Planner JSON (`topics-" + pid + ".json`)",
+        f"From your decomposition brief above, write ONLY valid JSON matching the schema below (with **exactly {topic_count}** item(s) in `topics`, short unique kebab-case `id` slugs, and concrete `question`, `sources`, `method`, and `exclusions`) to `{output_path}`:",
         "```json",
         schema_json,
         "```",
         "",
         "## Worker Execution & File-First Transport Rules",
-        f"1. Write ONLY valid JSON matching the schema above (with **exactly {topic_count}** item(s) in `topics`) to the exact path: `{output_path}`",
-        "2. **Write the file BEFORE reporting completion.** Then send `worker_done` using your preamble's `--task-id` and `--dispatch-id` with `--outcome succeeded --report-path "
-        + f"{output_path}`.",
-        f"3. Do NOT call interactive user-question tools, do NOT spawn nested workers, and do NOT modify any project files outside `{run_dir}`.",
+        f"1. Write **both** `{brief_path}` (your family's decomposition brief) and `{output_path}` (your validated topics JSON) **BEFORE** reporting completion.",
+        f"2. Send `worker_done` using your preamble's `--task-id` and `--dispatch-id` with `--outcome succeeded --report-path {output_path}`.",
+        f"3. Do NOT call interactive user-question tools, do NOT spawn nested workers, do NOT inspect sibling planner files, and do NOT modify any project files outside `{run_dir}`.",
         "",
-    ])
-    return "\n".join(lines), output_path
+    ]
+    return "\n".join(lines), stage0_brief_path, brief_path, output_path
 
 
 def _decompose_planner_command_item(
@@ -8240,7 +8277,9 @@ def _decompose_planner_command_item(
     decompose_dir: Path,
     pid: str,
     entry: dict[str, Any],
-    brief_path: Path,
+    stage0_brief_path: str,
+    launch_spec_path: Path,
+    brief_path: str,
     output_path: str,
     orca_bin: str,
     orca_run_id: str | None,
@@ -8257,7 +8296,9 @@ def _decompose_planner_command_item(
         "is_host": is_host,
         "slot_ids": list(entry.get("slot_ids") or []),
         "topic_count": int(entry.get("topic_count") or len(entry.get("slot_ids") or [])),
-        "brief_path": str(brief_path),
+        "stage0_brief_path": stage0_brief_path,
+        "launch_spec_path": str(launch_spec_path),
+        "brief_path": brief_path,
         "output_path": output_path,
         "worker_flags": wflags,
     }
@@ -8267,7 +8308,7 @@ def _decompose_planner_command_item(
         item["command"] = _build_worker_start_cmd(
             orca_bin=orca_bin,
             orca_run_id=orca_run_id,
-            spec_file=brief_path,
+            spec_file=launch_spec_path,
             task_title=f"Council Topic Decompose ({entry.get('family') or pid})",
             worker_flags=wflags,
             out_file=out_file,
@@ -8287,7 +8328,11 @@ def prepare_decompose_briefs(
     orca_cli: str | None = None,
     only_pending: bool = False,
 ) -> dict[str, Any]:
-    """Render blind clean-question decomposition briefs for every active family planner."""
+    """Prepare minimal neutral launch specs feeding `stage0-brief.json` into each family's flagship planner.
+
+    Each family's flagship planner worker reads `<run_dir>/stage0-brief.json` directly and authors
+    BOTH its own `<run_dir>/decompose/brief-<planner_id>.md` AND `<run_dir>/decompose/topics-<planner_id>.json`.
+    """
     state = load_run_state(run_dir)
     _assert_not_terminal(state, "decompose prepare")
     if not _is_distributed_run(state):
@@ -8303,6 +8348,7 @@ def prepare_decompose_briefs(
     orca_run_id = state.get("orca_run_id")
     decompose_dir = (run_dir / "decompose").resolve()
     (decompose_dir / "receipts").mkdir(parents=True, exist_ok=True)
+    stage0_brief_file = str(_ensure_stage0_brief_file(run_dir, state, date_str=date_str))
 
     briefs_out: list[dict[str, Any]] = []
     worker_cmds: list[dict[str, Any]] = []
@@ -8339,16 +8385,18 @@ def prepare_decompose_briefs(
                     })
                     continue
 
-        brief_path = (
-            Path(entry["brief_path"]).resolve()
-            if entry.get("brief_path")
-            else (decompose_dir / f"brief-{pid}.md").resolve()
+        launch_spec_path = (
+            Path(entry["launch_spec_path"]).resolve()
+            if entry.get("launch_spec_path")
+            else (decompose_dir / f"launch-{pid}.md").resolve()
         )
-        rendered, output_path = _render_decompose_brief_text(
+        rendered, s0_path, brief_path, output_path = _render_decompose_brief_text(
             run_dir, state, pid, entry, date_str=date_str
         )
-        _write_text_atomic(brief_path, rendered)
-        entry["brief_path"] = str(brief_path)
+        _write_text_atomic(launch_spec_path, rendered)
+        entry["stage0_brief_path"] = s0_path
+        entry["launch_spec_path"] = str(launch_spec_path)
+        entry["brief_path"] = brief_path
         entry["output_path"] = output_path
         entry["updated_at"] = now_iso()
 
@@ -8356,6 +8404,8 @@ def prepare_decompose_briefs(
             decompose_dir=decompose_dir,
             pid=pid,
             entry=entry,
+            stage0_brief_path=s0_path,
+            launch_spec_path=launch_spec_path,
             brief_path=brief_path,
             output_path=output_path,
             orca_bin=orca_bin,
@@ -8376,9 +8426,9 @@ def prepare_decompose_briefs(
     append_decision_log(
         run_dir,
         phase="decompose_prepare",
-        decision=f"Prepared {len(briefs_out)} family topic decomposition brief(s) ({len(worker_cmds)} external worker(s))",
-        why="Each family's flagship model independently generates research topics from the host's clean question",
-        evidence="decompose/",
+        decision=f"Prepared {len(briefs_out)} flagship planner launch spec(s) feeding stage0-brief.json ({len(worker_cmds)} external worker(s))",
+        why="Each family's flagship planner reads stage0-brief.json directly and authors its own brief-planner-*.md and topics-planner-*.json",
+        evidence="stage0-brief.json; decompose/",
         result="ready_to_launch",
     )
     out: dict[str, Any] = {
@@ -8386,6 +8436,7 @@ def prepare_decompose_briefs(
         "orca_run_id": orca_run_id,
         "stage": state["stage"],
         "state_revision": state["state_revision"],
+        "stage0_brief_path": stage0_brief_file,
         "briefs": briefs_out,
         "worker_batches": [[w["planner_id"] for w in b] for b in batches],
     }
@@ -8604,6 +8655,13 @@ def apply_decompose_topics(
                 "research_seat": _seat_key(sl_entry.get("seat")),
             })
 
+        p_brief_raw = str(p_entry.get("brief_path") or (run_dir / "decompose" / f"brief-{pid}.md"))
+        p_brief_exists = _path_nonempty(p_brief_raw)
+        p_entry["brief_exists"] = p_brief_exists
+        if not p_brief_exists:
+            warnings.append(
+                f"Planner '{pid}' wrote valid topics JSON but did not author its decomposition brief at '{p_brief_raw}'."
+            )
         p_entry["status"] = "succeeded"
         p_entry["validated"] = True
         p_entry["topics"] = bound_topics_for_planner
@@ -8646,7 +8704,8 @@ def apply_decompose_topics(
             plan["quorum"] = new_quorum
             warnings.extend(q_warns)
 
-    # Persist aggregated lenses into plan.brief_spec, plan.json, and stage0-brief.json
+    # Persist aggregated lenses into plan.brief_spec and plan.json ONLY;
+    # keep <run_dir>/stage0-brief.json strictly immutable so still-running sibling planners stay blind!
     ordered_lenses = [
         slots_state[sid]["lens"]
         for sid in sorted(slots_state.keys())
@@ -8664,9 +8723,6 @@ def apply_decompose_topics(
     plan_file = Path(str(state.get("plan_path") or (run_dir / "plan.json")))
     save_json_atomic(plan_file, plan)
     state["plan_path"] = str(plan_file.resolve())
-    bs_file = Path(str(state.get("brief_spec_path") or (run_dir / "stage0-brief.json")))
-    save_json_atomic(bs_file, brief_spec)
-    state["brief_spec_path"] = str(bs_file.resolve())
 
     remaining_unvalidated = [
         pid
@@ -8706,6 +8762,13 @@ def apply_decompose_topics(
         "stage": state["stage"],
         "state_revision": state["state_revision"],
         "applied_planners": sorted(validated_by_planner.keys()),
+        "planner_briefs": {
+            pid: {
+                "brief_path": planners[pid].get("brief_path"),
+                "brief_exists": bool(planners[pid].get("brief_exists")),
+            }
+            for pid in sorted(validated_by_planner.keys())
+        },
         "already_validated_planners": already_validated_planners,
         "pending_planners": remaining_unvalidated,
         "all_planners_applied": all_planners_applied,
@@ -9005,18 +9068,20 @@ def resume_run(
                     "required_action": b_action,
                 })
                 continue
-            brief_path = (
-                Path(p_entry["brief_path"]).resolve()
-                if p_entry.get("brief_path")
-                else (decompose_dir / f"brief-{pid}.md").resolve()
+            launch_spec_path = (
+                Path(p_entry["launch_spec_path"]).resolve()
+                if p_entry.get("launch_spec_path")
+                else (decompose_dir / f"launch-{pid}.md").resolve()
             )
-            rendered, output_path = _render_decompose_brief_text(
+            rendered, s0_path, brief_path, output_path = _render_decompose_brief_text(
                 run_dir, state, pid, p_entry, date_str=date_str
             )
-            if not brief_path.is_file() or brief_path.stat().st_size == 0:
+            if not launch_spec_path.is_file() or launch_spec_path.stat().st_size == 0:
                 (decompose_dir / "receipts").mkdir(parents=True, exist_ok=True)
-                _write_text_atomic(brief_path, rendered)
-                p_entry["brief_path"] = str(brief_path)
+                _write_text_atomic(launch_spec_path, rendered)
+                p_entry["stage0_brief_path"] = s0_path
+                p_entry["launch_spec_path"] = str(launch_spec_path)
+                p_entry["brief_path"] = brief_path
                 p_entry["output_path"] = output_path
                 p_entry["updated_at"] = now_iso()
                 created_briefs.append(pid)
@@ -9025,6 +9090,8 @@ def resume_run(
                     decompose_dir=decompose_dir,
                     pid=pid,
                     entry=p_entry,
+                    stage0_brief_path=s0_path,
+                    launch_spec_path=launch_spec_path,
                     brief_path=brief_path,
                     output_path=output_path,
                     orca_bin=orca_bin,

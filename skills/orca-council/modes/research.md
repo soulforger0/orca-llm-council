@@ -67,13 +67,13 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
 
 Skip Stage 0.5 only when `plan.decomposition.mode == "host"` (`--preset`, pre-defined `lenses`, `--decompose host`, or single-family setup).
 
-1. **Generate blind clean-question briefs for every active family's flagship planner worker:**
+1. **Generate minimal launch specs feeding immutable `stage0-brief.json` into every active family's flagship planner worker:**
 
    ```text
    python3 HELPER decompose prepare --run-dir <run_dir> [--only-pending] [--keep-open]
    ```
 
-   This writes `<run_dir>/decompose/brief-<planner_id>.md` for **every active model family** (including a fresh flagship worker for the host's own family -- the host session NEVER writes any topic planner JSON inline), containing ONLY the host's clean neutral question, constraints, working assumptions, Decision Predicate, shared questions (if provided), exact `topic_count` (`n` slots for that family), and the strict `planner-topics` JSON output schema.
+   `run init` always persists `<run_dir>/stage0-brief.json` as the immutable Stage 0 input (neutral question, topology/depth/stakes/freshness, constraints, working assumptions, Decision Predicate, and shared questions -- never overwritten with Stage 0.5 lenses). `decompose prepare` writes a minimal neutral launcher spec at `<run_dir>/decompose/launch-<planner_id>.md` pointing each family's flagship planner worker directly to `<run_dir>/stage0-brief.json` (including a fresh flagship worker for the host's own family -- the host session NEVER authors `brief-planner-*.md` or `topics-planner-*.json`). Each flagship planner reads `stage0-brief.json` directly, performs its own independent decomposition, and authors **both** `<run_dir>/decompose/brief-<planner_id>.md` (its family decomposition brief and Deletion Test rationale) **and** `<run_dir>/decompose/topics-<planner_id>.json` (matching `planner-topics`).
 
 2. **Launch ALL family planner workers in parallel and ingest receipts:**
    - Launch all family planner worker commands (<= 4 at once) in one shell command, saving stdout/stderr to `<run_dir>/decompose/receipts/<planner_id>.out` and `.err`, then immediately ingest receipts:
@@ -93,7 +93,7 @@ Skip Stage 0.5 only when `plan.decomposition.mode == "host"` (`--preset`, pre-de
    python3 HELPER stage1 prepare --run-dir <run_dir> --only-pending [--family <family>] [--keep-open]
    ```
 
-   - `decompose apply` strictly validates every newly completed family planner's JSON (`extract_json_payload` + exact `topic_count` + unique slugs + substantive questions), binds that family's topics directly to that family's Stage 1 slots (leaving still-running sibling planners untouched, and disambiguating any cross-family slug collisions without mutating already-launched slots), applies optional per-lens downward effort clamping on each lower-tier research seat, updates `plan.json` / `stage0-brief.json`, and advances to `decompose_done` once every active family is bound (never regressing `stage1_running`). Only use `--allow-partial` after user choice if a family planner failed or hit quota and you want to retire that planner, drop its un-planned slots, and proceed with the remaining families.
+   - `decompose apply` strictly validates every newly completed family planner's `topics-<planner_id>.json` (`extract_json_payload` + exact `topic_count` + unique slugs + substantive questions), records whether the planner authored its companion `decompose/brief-<planner_id>.md`, binds that family's topics directly to that family's Stage 1 slots (leaving still-running sibling planners untouched and keeping `stage0-brief.json` immutable so sibling planners stay blind, while disambiguating any cross-family slug collisions without mutating already-launched slots), applies optional per-lens downward effort clamping on each lower-tier research seat, updates `plan.json`, and advances to `decompose_done` once every active family is bound (never regressing `stage1_running`). Only use `--allow-partial` after user choice if a family planner failed or hit quota and you want to retire that planner, drop its un-planned slots, and proceed with the remaining families.
    - `stage1 prepare --only-pending` renders Stage 1 briefs and `worker-start` commands ONLY for newly bound pending slots whose family planner is already validated (reporting unready sibling slots under `awaiting_planner_slots` and skipping already-dispatched/completed slots). Launch that family's workers right away (keeping total concurrent launches <= 4) and ingest only those slots' receipts (`python3 HELPER run ingest-receipts --run-dir <run_dir> --stage stage1 --slots <ingest_slots>`).
    - Repeat on each subsequent planner wake until every family's pipeline is running; all family memos converge at Stage 2 Chair synthesis once Stage 1 quorum is met.
 
@@ -250,9 +250,9 @@ Orca Council intentionally excludes five patterns that conflict with cross-famil
 ## Worked example: `"should we buy gold under current economic climate"` (2 families, 2 slots/family = 4 slots)
 
 1. **Stage 0 (Host frames ONE clean question, isolates Run, and initializes -- zero-approval default):** Host writes one clean, neutral question plus 3 default assumptions (3-5y horizon, USD investor, hedge vs return goal), shared questions (`Q1..Q3`), and Decision Predicate into `<stage0-question.json>` (no `lenses`), creates an isolated Orca Run (`orca orchestration run-create`), and runs `council.py run init --topic gold-allocation --question "<clean question>" --orca-run-id <id> --topology hybrid --depth standard --stakes high --freshness live --slots-per-family 2 --brief-file <stage0-question.json>` (`decompose=auto -> distributed`, `research_tier=lower`, `critique_enabled: false`, 2 available families `openai` + `google`):
-   - **Stage 0.5 Flagship Planner Workers (ALL dispatched as fresh workers; host only coordinates):**
-     - `planner-openai` (`codex / gpt-6.3-astra / high`, `openai` worker): generates `topics-planner-openai.json` for `slot-1`, `slot-3`.
-     - `planner-google` (`antigravity / gemini-4-neon / high`, `google` fresh worker): generates `topics-planner-google.json` for `slot-2`, `slot-4`.
+   - **Stage 0.5 Flagship Planner Workers (ALL dispatched as fresh workers reading `stage0-brief.json`; host only coordinates):**
+     - `planner-openai` (`codex / gpt-6.3-astra / high`, `openai` worker): reads `stage0-brief.json`, authors `decompose/brief-planner-openai.md` and `decompose/topics-planner-openai.json` for `slot-1`, `slot-3`.
+     - `planner-google` (`antigravity / gemini-4-neon / high`, `google` fresh worker): reads `stage0-brief.json`, authors `decompose/brief-planner-google.md` and `decompose/topics-planner-google.json` for `slot-2`, `slot-4`.
    - **Stage 1 One-Level-Lower Researchers (each family launches immediately when its own planner finishes):**
      - `slot-1`, `slot-3` (`openai`): `codex / gpt-6.2-sol` (investigating `planner-openai`'s 2 topics).
      - `slot-2`, `slot-4` (`google`): `antigravity / gemini-helium` (investigating `planner-google`'s 2 topics).
