@@ -107,9 +107,19 @@ Skip Stage 0.5 only when `plan.decomposition.mode == "host"` (`--preset`, pre-de
 
    In distributed mode, `stage1 prepare` is pipelined per family: as soon as at least one family's topics have been bound via `decompose apply`, it renders briefs and launch commands for that family's ready slots while listing still-planning families' slots under `awaiting_planner_slots` (refusing only if zero families have been applied yet, or if an explicit `--family`/`--planner` filter targets an unapplied family). Pass `--only-pending` whenever launching newly ready families mid-run or after a replan so already-dispatched slots or valid `COMPLETE` memos are untouched. This renders `<run_dir>/stage1/brief-<slot>.md` for every ready slot with:
    - Neutral question, as-of date, constraints, working assumptions, and Decision Predicate (omitting host leaning and sibling conclusions).
-   - Disjoint angle/method/exclusions, `Q1..Qn`, depth word target, numbered claim IDs (`C1..`), claim types (`fact|estimate|assumption|judgment`), sources/dates, and rival explanation / falsifier.
+   - Assigned angle, method, exclusions, shared questions and depth word target. Follow the generated memo format for every investigator, including a host writing a blind memo.
    - **File-first transport & worker contract:** write the complete memo to exact `<memo_path>` before calling `worker_done --outcome succeeded --report-path <memo_path>`; report `--outcome succeeded` even when web access or a source is unavailable (documenting the gap in `## Gaps`, reserving `failed` only for inability to produce a memo); never call interactive user-question tools; treat the brief contract as the whole bar; never modify project files or spawn workers.
    - Exact parallel `worker-start` commands batched in groups of at most 6 (including `--environment local --run <orca_run_id> --worktree current <worker_flags>`).
+
+   Each memo answers one angle. The Chair owns the recommendation across angles.
+
+   | Memo section | What the Chair needs |
+   |---|---|
+   | Key finding | Start with `C1`. Put the finding and its practical implication in the first 18 words. Link supporting claim IDs and give one useful action or check if warranted. |
+   | Evidence | Rank the remaining claims by importance. Label each claim, including `C1`, as `fact`, `estimate`, `assumption` or `judgment`. Cite dated sources beside facts and show how estimates or judgments follow. |
+   | Shared answers | When questions are supplied, give one direct answer per ID, such as `- Q1: Switching costs more in year one (C2, C3).` Keep the answer and references within the first 35 words. Explain any unknown. |
+   | Counter-case | Give the strongest objection and the observable result that would change the finding. |
+   | Gaps | When evidence is missing, explain which conclusion it limits and the smallest check that could resolve it. |
 
 2. **Launch external workers in parallel and ingest receipts immediately:**
    - Launch each batch (<= 6 workers at once) in one shell command per `ORCA skills get orchestration --reference parallel-start`, saving stdout/stderr to `<run_dir>/stage1/receipts/<slot>.out` and `.err` (never `mktemp`, never heredocs `<<`).
@@ -175,12 +185,47 @@ python3 HELPER digest --run-dir <run_dir> [--allow-incomplete]
 
 `council.py digest` is strictly read-only on `state.json` (never mutating `stage` or `state_revision`). It always refuses `stopped` and `aborted` runs (including with `--allow-incomplete`), and refuses runs with an unwritten blind host slot or unmet quorum unless `--allow-incomplete` is passed. It writes `<run_dir>/stage1/digest.json` and `<run_dir>/stage1/digest.md` atomically (refusing symlinked Stage 1 directories or digest targets), joining all accepted memos across `Q1..Qn`, indexing `C1..` claims with `stage1/<slot>.md:<line>` pointers (merging strictly validated `<slot>.ledger.json` sidecars with explicit sidecar provenance when present and falling back cleanly to prose), deduplicating repeated URL and `file:line` citations, and preserving dedicated rival, counter-case, falsifier, and `## Gaps` sections plus labeled dissent bullets verbatim with line pointers. Use `digest.md` as the first-pass comparison map on `standard` and `deep` multi-memo runs and open the full Stage 1 memos at `stage1/<slot>.md:<line>` on decisive cruxes, contradictions, and dissenting passages; read `quick` or short memos directly.
 
-If `chair` is `host`, synthesize directly and **always write the full brief to `<run_dir>/decision-brief.md`**; if `chair` is a dedicated configured model, dispatch one final read-only synthesis worker (writing `<run_dir>/decision-brief.md` before `worker_done --report-path` and tracking via `HELPER run record --chair-task-id ... --chair-dispatch-id ... --chair-status ...`) with all accepted Stage 1 memos, plus `stage1/digest.md` when generated.
+The host writes `<run_dir>/decision-brief.md` when `chair` is `host`. For a dedicated Chair, dispatch one read-only synthesis worker with the Stage 0 question and decision criteria, all accepted memos, any digest and validated critiques, coverage gaps, and the **Chair synthesis rules** and **Decision Brief format** below. Require the worker to write the same file before `worker_done --report-path`. Track it via `HELPER run record --chair-task-id ... --chair-dispatch-id ... --chair-status ...`.
 
-Apply the **Chair Synthesis Rules**:
-- **Anti-majority & graft discipline:** never average opposing views or count votes; an evidence-backed point from one track overrides repeated unsupported claims. Build one coherent base mental model and graft proven insights rather than stitching fragments mechanically. If all tracks converge suspiciously easily, suspect shared framing or a shared blind spot; if they wildly diverge on fundamentals, diagnose the framing gap instead of averaging.
-- **Cross-track join & honest coverage accounting:** compare all accepted memos across `Q1..Qn`, call out direct contradictions or shared unverified assumptions, collapse duplicate citations of one primary source, and prominently disclose any dropped, failed, `PARTIAL`, or web-blocked angle (never hide a dropped slot even when `quorum_met` is true).
-- **Three-valued Epistemic Verdict:** label every brief `GROUNDED`, `CONDITIONAL` (depends on user risk appetite/goals), or `INCONCLUSIVE` (load-bearing or required `live` evidence unavailable or unresolvable). Inconclusive is an honest output, never a failure to hide. Under `freshness=live`, `HELPER run record` blocks `epistemic-verdict GROUNDED` whenever any accepted slot has live grounding gaps (access gaps, missing valid dates, missing source locators, or ungrounded `fact` claims), unless a passing `verification`, `spot_check`, or `audit` row citing external source locator evidence (not internal council artifacts like `state.json` or `decision-brief.md`) is logged in `decisions.tsv` first.
+### Chair synthesis rules
+
+1. **Decide what matters for this reader.** Apply the Stage 0 Decision Predicate to the reader's goal, constraints and time horizon. Identify the finding that most changes the answer. Use the reader's priorities to choose a course of action and name any assumption that drives that choice.
+2. **Weigh the evidence.** Compare each memo's key finding and shared answers across `Q1..Qn`. Follow the lead claim (`C1` in the new format) back to its evidence and counter-case before relying on it. Count a shared primary source once. Check apparent agreement for shared assumptions. Where accounts conflict, explain which evidence fits the situation better or why the conflict remains unresolved. One well-supported objection can overturn a consensus. Never vote or average opposing conclusions.
+3. **Match the strength of the advice to the evidence.** Label the brief once using the appropriate verdict.
+   - `GROUNDED` means the evidence supports a direct answer under the stated constraints.
+   - `CONDITIONAL` means the choice depends on the reader's priorities or risk tolerance. Recommend a default under the stated assumptions and say when the alternative wins.
+   - `INCONCLUSIVE` means decisive evidence is missing or conflicting. Name the unknown, what decision to defer, and the smallest check that could settle it.
+
+### Decision Brief format
+
+Use this reading order in the saved brief and the chat response. Keep the opening self-contained. A reader who stops after the first two lines should know the answer, why it fits, and what to do first.
+
+1. **Lead with the answer.** Bold the recommendation and follow it with a short reason tied to the reader's situation. For an informational question, lead with the main finding and explain its significance. Put any condition or uncertainty that limits the answer here.
+2. **Next step.** Give one specific action and the result to look for. If the opening already covers it, combine the two. For a purely factual answer, omit this line when no action follows.
+3. **Why this makes sense.** Usually give two to four findings, strongest first. Each bullet should connect a concrete observation to its effect on the decision, with the source or memo line alongside it. Group by what matters to the reader. Include the strongest counterargument and the cost or risk of the preferred option when relevant.
+4. **What would change the answer.** Pair an observable condition with the action it would justify. For choices the reader owns, show what each option gains and costs. Use a small table only when several scenarios need comparison. Mark missing facts as unknown and use only supported thresholds.
+
+Skip empty headings and repeated conclusions. A simple answer can fit in one paragraph. Keep model names, worker commands and research chronology out of the opening.
+
+End the saved brief with a compact **Evidence and coverage** note. Include the verdict, angles covered, `agent / model / effort / family`, family reuse, overlaps, lost blindness, and the path to `decisions.tsv`. Disclose every dropped, failed, `PARTIAL` or web-blocked angle even when quorum was met. Explain any gap that affects the advice beside the affected finding or in the opening. Include **Attention** when audited. In chat, retain the verdict and material caveats and link to `decision-brief.md` and `decisions.tsv` for detail.
+
+For example, a hypothetical vendor comparison could open like this.
+
+> **Stay with the current vendor at today's prices.** Switching would cost an estimated $6,000 more over your 12-month planning horizon.
+>
+> **Next step** Ask the new vendor for a fixed migration fee and written confirmation that it will match your current support terms.
+>
+> **Why this makes sense**
+>
+> - The new subscription would save $1,000 a month, or $12,000 in year one. (Vendor quote, pricing table)
+> - Migration would cost about $18,000 up front. It would take 18 months to recover that cost. (Implementation estimate, section 2)
+>
+> **When to switch** Switch if the total cost of moving falls below $12,000 and support terms match. You would then save money in year one.
+
+### Verification and delivery
+
+Under `freshness=live`, `HELPER run record` blocks `epistemic-verdict GROUNDED` whenever any accepted slot has live grounding gaps (access gaps, missing valid dates, missing source locators, or ungrounded `fact` claims), unless a passing `verification`, `spot_check`, or `audit` row citing external source locator evidence is logged in `decisions.tsv` first. Internal council artifacts alone do not qualify.
+
 - **Graduated verification (match rigor to stakes):**
   - **Tier 0 (`quick` / low stakes):** direct synthesis, no extra round.
   - **Tier 1 (`standard` / single load-bearing contradiction):** run a single targeted local/web spot-check or one bounded anonymous single-crux challenge via `council.py challenge prepare` (capped at 1 active crux challenge per `plan_revision` and drawn from `optional_reserve`):
@@ -193,22 +238,16 @@ Apply the **Chair Synthesis Rules**:
     Launch the returned `command`, ingest its receipt with `python3 HELPER run ingest-receipts --run-dir <run_dir> --stage challenge`, wait for `worker_done`, and record completion with `python3 HELPER run record --run-dir <run_dir> --challenge-status succeeded` (following `run next` across `launch_prepared_challenge`, `wait_for_challenge`, and `record_challenge_result`). When `critique=off`, the planner sets `plan.rigor.recommend_brief_audit` to `true` for `depth=deep`, `stakes=high`, or when `host_chair_author_overlap` or `chair_author_overlap` is flagged on `medium+` stakes (`stakes != low`). Run the lightweight outside-family **Trail + Brief Audit** (below) whenever `recommend_brief_audit` is `true` or the user explicitly requests `audit=on`.
   - **Tier 2 (explicit `critique=on`):** full cross-family Stage 2 critique (below).
 
-Log every post-Stage-1 verification check, spot-check, coverage decision, or synthesis choice into `decisions.tsv` so the Trail + Brief Audit and final operator ledger see the full record:
+Log every post-Stage-1 verification check, spot-check, coverage decision, or synthesis choice in `decisions.tsv`:
 
 ```text
 python3 HELPER run log --run-dir <run_dir> --phase synthesis \
   --decision "<what you chose>" --why "<reason>" --evidence "<memo or check pointer>" --result "<outcome>"
 ```
 
-Compare the Git snapshot (`HELPER snapshot --compare`) if in a Git repo, record completion with `HELPER run record --run-dir <run_dir> --stage completed --epistemic-verdict <GROUNDED|CONDITIONAL|INCONCLUSIVE>`, and deliver an **operator-first Decision Brief** (persisted at `<run_dir>/decision-brief.md`):
+After any audit, check that the opening recommendation follows from the cited findings and that the next step addresses the reader's decision. Compare the Git snapshot (`HELPER snapshot --compare`) if in a Git repo. Record completion with `HELPER run record --run-dir <run_dir> --stage completed --epistemic-verdict <GROUNDED|CONDITIONAL|INCONCLUSIVE>` using the final brief's verdict, then deliver the answer.
 
-1. **Verdict & Epistemic Status (`GROUNDED | CONDITIONAL | INCONCLUSIVE`):** direct answer tied to the Decision Predicate and working assumptions, in plain words.
-2. **Key Findings by Angle & Where Tracks Agree:** concise synthesis of what each distinct angle uncovered.
-3. **Cruxes, Trade-offs & User-Owned Calls:** real disagreements with the strongest evidence per side. For every decision between options the user owns, state what each option gets them, what it costs/risks, the evidence behind your pick, and `unknown` for any needed fact that was not established. Use a small diagram only when structure (decision tree or causal map) beats prose.
-4. **Risks, Coverage Gaps & Falsification Triggers:** dropped/partial/no-web angles, major unverified assumptions, and concrete observable conditions that flip the verdict.
-5. **Attention (when Trail+Brief Audit ran):** auditor model on its own line (`audited by <agent/model>`) followed by each flagged item (or `No flags`).
-6. **Next Steps & Post-Brief Drill-Downs:** bounded actions; note that any single finished investigator can be continued via `ORCA orchestration send --to dispatch:<id>` for a targeted deep follow-up without re-running the full council.
-7. **Workflow Ledger & Artifacts (compact footer):** tracks/angles covered, `(agent / model / effort / family)`, family reuse/overlaps, `<run_dir>/decision-brief.md`, and `<run_dir>/decisions.tsv`.
+For a targeted follow-up, continue a finished investigator via `ORCA orchestration send --to dispatch:<id>`.
 
 ## Optional Lightweight Audit: Trail + Brief Audit (`audit=on` or high stakes)
 
@@ -226,7 +265,7 @@ Cheaper than full Stage 2 peer critique: one outside-family model scans `<run_di
    python3 HELPER validate-review --schema audit --run-dir <run_dir> --file <audit_output_path>
    ```
 
-3. Surface the validated `attention` items under **Attention** in the final brief (or `No flags` when `CLEAN`).
+3. Under **Attention** in the saved brief, write `audited by <agent/model>` on its own line followed by each validated flag (or `No flags` when `CLEAN`). If a flag changes the advice, revise the opening, next step and verdict as needed before delivery.
 
 ## Optional Opt-In: Full Cross-Family Critique (`critique=on`)
 
@@ -257,4 +296,4 @@ Orca Council intentionally excludes five patterns that conflict with cross-famil
      - `slot-1`, `slot-3`, `slot-5` (`openai`): `codex / gpt-6.2-sol` (investigating `planner-openai`'s 3 topics).
      - `slot-2`, `slot-4`, `slot-6` (`google`): `antigravity / gemini-helium` (investigating `planner-google`'s 3 topics).
 2. **Stage 0.5 -> Stage 1 (Pipelined per-family execution -- zero global barrier):** Host runs `council.py decompose prepare`, launches BOTH `planner-openai` and `planner-google` in parallel, ingests receipts (`run ingest-receipts --stage decompose`), and waits for wakes. Whichever family planner finishes first (say `planner-openai`) immediately triggers `council.py decompose apply` -> `council.py stage1 prepare --only-pending` -> launch `slot-1, slot-3, slot-5` -> `run ingest-receipts --stage stage1 --slots slot-1,slot-3,slot-5` while `planner-google` is still running. When `planner-google` finishes, host runs `council.py decompose apply` -> `council.py stage1 prepare --only-pending` -> launch `slot-2, slot-4, slot-6` -> `run ingest-receipts --stage stage1 --slots slot-2,slot-4,slot-6` (all 6 concurrent slots fit inside `max_concurrent_starts: 6`).
-3. **Stage 2 (Digest, flagship Chair synthesis & optional Trail+Brief Audit):** Once Stage 1 quorum is met across both family pipelines, host runs `council.py run status` and `council.py digest`, synthesizes `<run_dir>/decision-brief.md` at flagship tier (highlighting both unique family-chosen angles and natural cross-family convergence, with zero `host_chair_author_overlap` when `chair` is `host`), runs 1 outside-family `audit prepare` pass (`stakes=high`), marks `--stage completed`, and delivers the operator-first Decision Brief with `<run_dir>/decisions.tsv` linked in the footer.
+3. **Stage 2 (Digest, flagship Chair synthesis & Trail+Brief Audit).** Once Stage 1 meets quorum, the host runs `council.py run status` and `council.py digest`. The Chair opens `<run_dir>/decision-brief.md` with the recommendation for the assumed investment goal and horizon, followed by the first action, supporting findings and conditions that would change the advice. The host runs one outside-family audit (`stakes=high`), incorporates the findings, marks `--stage completed` and links the brief and `decisions.tsv` in chat.

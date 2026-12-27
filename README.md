@@ -162,7 +162,8 @@ What happens dynamically:
 2. **Stage 0.5 -> Stage 1 (Pipelined per-family topic planning and lower-tier research -- no global barrier):** `stage0-brief.json` is fed into a fresh flagship planner worker for every active family (including a fresh worker for the host family; host never generates `brief-planner-*.md` or `topics-planner-*.json` inline):
    - `planner-openai` (`codex / gpt-6.3-astra` worker) -> reads `stage0-brief.json`, authors `decompose/brief-planner-openai.md` and `decompose/topics-planner-openai.json` for `slot-1`, `slot-3`, `slot-5`, which immediately launch on `codex / gpt-6.2-sol` as soon as `planner-openai` finishes.
    - `planner-google` (`antigravity / gemini-4-neon` fresh worker) -> reads `stage0-brief.json`, authors `decompose/brief-planner-google.md` and `decompose/topics-planner-google.json` for `slot-2`, `slot-4`, `slot-6`, which immediately launch on `antigravity / gemini-helium` as soon as `planner-google` finishes.
-3. **Stage 2 (Direct flagship Chair synthesis):** all family research pipelines converge into one structured Decision Brief with crux-based disagreements, conditional allocation rules, risks, and falsification triggers (no separate critique stage unless you explicitly pass `critique=on`).
+   - Each researcher opens their memo with the key finding from their angle and what it means for your decision. They back it with sourced claims, answer the shared questions, and explain what could change their finding or resolve a gap.
+3. **Stage 2 (Direct flagship Chair synthesis).** The Chair opens the Decision Brief with a recommendation for your situation and the best next step. The brief explains which findings support that choice, the main trade-off, and what would change the advice. If decisive evidence is missing, it identifies the check that could settle the question. Full peer critique is opt-in via `critique=on`.
 
 ### 4. Multi-round Debate or formal critique
 

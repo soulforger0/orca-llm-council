@@ -7946,12 +7946,39 @@ def _render_stage1_brief_text(
         lines.append("")
 
     lines.extend([
-        "## Investigator Prompt Contract",
-        f"1. Keep your memo within **{word_target} words**.",
-        "2. Number every key claim (`C1`, `C2`, ...), label its type (`fact | estimate | assumption | judgment`), give a concrete source/file:line and date, and state what would change your conclusion.",
-        "3. Name the **strongest rival explanation or counter-case** and what observable evidence would distinguish or falsify your view.",
-        "4. Answer every shared decision question (`Q1..Qn`) concisely, or explicitly write `unknown` with why.",
-        "5. Flag any inaccessible evidence (including lack of web access, paywalls, or stale data) under a `## Gaps` section.",
+        "## Memo format",
+        f"Write one Markdown memo within **{word_target} words**. Use these sections in order.",
+        "Stay within your assigned angle. The Chair will weigh the full decision.",
+        "Number each key claim once. Start each on a new line like `- C1 (estimate): ...`.",
+        "Choose the actual type for each claim (`fact`, `estimate`, `assumption` or `judgment`).",
+        "",
+        "`## Key finding`",
+        "Lead with C1. Put the finding and its practical implication in the first 18 words so both reach the digest.",
+        "Cite the supporting claim IDs. Where warranted, give one action or check specific to this angle.",
+        "If the evidence is inconclusive, lead with what remains unknown and which decision it prevents.",
+        "",
+        "`## Evidence`",
+        "Order supporting claims (C2 onward) by importance. Explain how each supports or limits C1.",
+        "Give a dated source (URL, file:line or named document and section) in each claim block, or trace derived claims to sourced claim IDs.",
+        "Every fact, including a factual C1, needs its own source.",
+        "Show inputs and calculations for estimates. Identify assumptions and the evidence behind judgments.",
+        "Mark unverifiable claims `(unverified)` in place. Never invent sources, dates or thresholds.",
+        "",
+    ])
+    if shared_questions:
+        lines.extend([
+            "`## Shared answers`",
+            "Answer each shared question on its own line using its original ID, e.g. `- Q1: <direct answer> (C2, C3)`.",
+            "Keep the answer and supporting claim IDs within the first 35 words. If unknown, say why.",
+            "",
+        ])
+    lines.extend([
+        "`## Counter-case`",
+        "Give the strongest rival explanation or objection and its evidence. Name an observable result that would change C1 and explain how.",
+        "",
+        "`## Gaps` (when applicable)",
+        "For each missing or inaccessible source, stale input or material unknown, explain the impact and the smallest check that could resolve it.",
+        "Explicitly report any lack of web access or paywall.",
         "",
         "## Worker Execution & File-First Transport Rules",
         f"1. Write your complete memo to the exact path: `{memo_path}`",
