@@ -6958,6 +6958,833 @@ class TestCouncil(unittest.TestCase):
         self.assertIn("do not recommend standard", guidance["summary"])
         self.assertNotIn("Use digest on standard", guidance["summary"])
 
+    def _multi_tier_catalog(self) -> dict[str, object]:
+        installed = {
+            "ok": True,
+            "result": {
+                "agents": [
+                    {"id": "codex", "name": "Codex", "default": False},
+                    {"id": "antigravity", "name": "Antigravity", "default": True},
+                    {"id": "dsh", "name": "DeepSeek", "default": False},
+                ]
+            },
+        }
+        models = {
+            "ok": True,
+            "result": [
+                {
+                    "agent": "codex",
+                    "models": [
+                        {
+                            "id": "gpt-6.3-astra",
+                            "label": "GPT-6.3-Astra",
+                            "isDefault": True,
+                            "defaultEffort": "high",
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}],
+                        },
+                        {
+                            "id": "gpt-6.2-astra",
+                            "label": "GPT-6.2-Astra",
+                            "isDefault": False,
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                        },
+                        {
+                            "id": "gpt-6.2-sol",
+                            "label": "GPT-6.2-Sol",
+                            "isDefault": False,
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                        },
+                        {
+                            "id": "gpt-6-luna",
+                            "label": "GPT-6-Luna",
+                            "isDefault": False,
+                            "efforts": [{"value": "low"}, {"value": "medium"}],
+                        },
+                    ],
+                },
+                {
+                    "agent": "antigravity",
+                    "models": [
+                        {
+                            "id": "gemini-4-neon",
+                            "label": "Gemini Neon",
+                            "isDefault": True,
+                            "defaultEffort": "high",
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}],
+                        },
+                        {
+                            "id": "gemini-4-carbon",
+                            "label": "Gemini Carbon",
+                            "isDefault": False,
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                        },
+                        {
+                            "id": "gemini-helium",
+                            "label": "Gemini Helium",
+                            "isDefault": False,
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                        },
+                        {
+                            "id": "gemini-4-hydrogen",
+                            "label": "Gemini Hydrogen",
+                            "isDefault": False,
+                            "efforts": [{"value": "low"}, {"value": "medium"}],
+                        },
+                        {
+                            "id": "gemini-pro-orchestrator-neon",
+                            "label": "Orchestrator (Neon)",
+                            "isDefault": False,
+                            "efforts": [],
+                        },
+                        {
+                            "id": "claude-opus-5-5",
+                            "label": "Claude Opus 5.5",
+                            "isDefault": False,
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                        },
+                        {
+                            "id": "claude-sonnet-5-5",
+                            "label": "Claude Sonnet 5.5",
+                            "isDefault": False,
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                        },
+                    ],
+                },
+                {
+                    "agent": "dsh",
+                    "models": [
+                        {
+                            "id": "deepseek-r2",
+                            "label": "DeepSeek R2",
+                            "isDefault": True,
+                            "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                        }
+                    ],
+                },
+            ],
+        }
+        return council.normalize_catalog(installed, models)
+
+    def test_lower_tier_model_selection_and_config_override(self) -> None:
+        cat = self._multi_tier_catalog()
+        cfg: dict[str, object] = {"version": 3, "same_family_ok": False, "roles": {}}
+
+        oa_seat, oa_src = council.choose_lower_tier_model_for_family(
+            cat, "openai", {"agent": "codex", "model": "gpt-6.3-astra"}, config=cfg, host_effort="high"
+        )
+        self.assertEqual((oa_seat["agent"], oa_seat["model"]), ("codex", "gpt-6.2-sol"))
+        self.assertEqual(oa_src, "auto_lower_tier")
+
+        go_seat, go_src = council.choose_lower_tier_model_for_family(
+            cat, "google", {"agent": "antigravity", "model": "gemini-4-neon"}, config=cfg, host_effort="xhigh"
+        )
+        self.assertEqual((go_seat["agent"], go_seat["model"]), ("antigravity", "gemini-helium"))
+        self.assertEqual(go_seat["effort"], "high")  # clamped down from xhigh to helium's max high in fixture
+        self.assertEqual(go_src, "auto_lower_tier")
+
+        go_carb, _ = council.choose_lower_tier_model_for_family(
+            cat, "google", {"agent": "antigravity", "model": "gemini-4-carbon"}, config=cfg, host_effort="high"
+        )
+        self.assertEqual(go_carb["model"], "gemini-helium")
+
+        go_hel, _ = council.choose_lower_tier_model_for_family(
+            cat, "google", {"agent": "antigravity", "model": "gemini-helium"}, config=cfg, host_effort="high"
+        )
+        self.assertEqual(go_hel["model"], "gemini-4-hydrogen")
+
+        an_seat, an_src = council.choose_lower_tier_model_for_family(
+            cat, "anthropic", {"agent": "antigravity", "model": "claude-opus-5-5"}, config=cfg, host_effort="high"
+        )
+        self.assertEqual((an_seat["agent"], an_seat["model"]), ("antigravity", "claude-sonnet-5-5"))
+        self.assertEqual(an_src, "auto_lower_tier")
+
+        # Never steps UP when planner is already mid-tier and only a flagship sibling exists
+        warns_up: list[str] = []
+        an_mid, an_mid_src = council.choose_lower_tier_model_for_family(
+            cat,
+            "anthropic",
+            {"agent": "antigravity", "model": "claude-sonnet-5-5"},
+            config=cfg,
+            host_effort="high",
+            warnings=warns_up,
+        )
+        self.assertEqual(an_mid["model"], "claude-sonnet-5-5")
+        self.assertEqual(an_mid["effort"], "medium")
+        self.assertEqual(an_mid_src, "effort_step_down_fallback")
+        self.assertTrue(any("no lower-tier model" in w for w in warns_up))
+
+        # Single-model family steps down effort cleanly
+        warns_ds: list[str] = []
+        ds_seat, ds_src = council.choose_lower_tier_model_for_family(
+            cat,
+            "deepseek",
+            {"agent": "dsh", "model": "deepseek-r2"},
+            config=cfg,
+            host_effort="high",
+            warnings=warns_ds,
+        )
+        self.assertEqual(ds_seat["model"], "deepseek-r2")
+        self.assertEqual(ds_seat["effort"], "medium")
+        self.assertEqual(ds_src, "effort_step_down_fallback")
+
+        # Standard public names: gpt-5.4 -> gpt-5.4-mini, gemini-2.5-pro -> gemini-2.5-flash
+        pub_cat = council.normalize_catalog(
+            {"ok": True, "result": {"agents": [{"id": "codex", "name": "Codex"}, {"id": "antigravity", "name": "AG"}]}},
+            {
+                "ok": True,
+                "result": [
+                    {
+                        "agent": "codex",
+                        "models": [
+                            {"id": "gpt-5.4", "isDefault": True, "efforts": [{"value": "medium"}, {"value": "high"}]},
+                            {"id": "gpt-5.4-mini", "isDefault": False, "efforts": [{"value": "medium"}, {"value": "high"}]},
+                            {"id": "gpt-5.4-nano", "isDefault": False, "efforts": [{"value": "low"}]},
+                        ],
+                    },
+                    {
+                        "agent": "antigravity",
+                        "models": [
+                            {"id": "gemini-2.5-pro", "isDefault": True, "efforts": [{"value": "high"}]},
+                            {"id": "gemini-2.5-flash", "isDefault": False, "efforts": [{"value": "medium"}, {"value": "high"}]},
+                            {"id": "gemini-2.5-flash-lite", "isDefault": False, "efforts": [{"value": "low"}]},
+                        ],
+                    },
+                ],
+            },
+        )
+        p_oa, _ = council.choose_lower_tier_model_for_family(pub_cat, "openai", {"agent": "codex", "model": "gpt-5.4"})
+        self.assertEqual(p_oa["model"], "gpt-5.4-mini")
+        p_go, _ = council.choose_lower_tier_model_for_family(pub_cat, "google", {"agent": "antigravity", "model": "gemini-2.5-pro"})
+        self.assertEqual(p_go["model"], "gemini-2.5-flash")
+
+        # Explicit per-family config override + validation + clear + config show preview
+        cfg2 = council.apply_config_set(
+            cfg,
+            cat,
+            research_family="google",
+            agent="antigravity",
+            model="gemini-4-hydrogen",
+            effort="medium",
+        )
+        go_ov, go_ov_src = council.choose_lower_tier_model_for_family(
+            cat, "google", {"agent": "antigravity", "model": "gemini-4-neon"}, config=cfg2, host_effort="high"
+        )
+        self.assertEqual(go_ov["model"], "gemini-4-hydrogen")
+        self.assertEqual(go_ov["effort"], "medium")
+        self.assertEqual(go_ov_src, "configured")
+
+        with self.assertRaises(council.CouncilError):
+            council.apply_config_set(
+                cfg,
+                cat,
+                research_family="openai",
+                agent="antigravity",
+                model="gemini-helium",
+            )
+
+        cfg_dis = council.apply_config_set(cfg, cat, disable_models=["antigravity/gemini-4-hydrogen"])
+        with self.assertRaises(council.CouncilError):
+            council.apply_config_set(
+                cfg_dis,
+                cat,
+                research_family="google",
+                agent="antigravity",
+                model="gemini-4-hydrogen",
+            )
+
+        cfg_cleared = council.apply_config_set(cfg2, cat, research_family="google", clear=True)
+        self.assertNotIn("research_models", cfg_cleared)
+
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as home_tmp:
+            with mock.patch.dict(os.environ, {"ORCA_COUNCIL_HOME": home_tmp}), \
+                 mock.patch.object(council, "discover_live", return_value=cat):
+                council.cmd_config_set(parser.parse_args([
+                    "config", "set", "--research-model", "google",
+                    "--agent", "antigravity", "--model", "gemini-4-hydrogen", "--effort", "medium",
+                ]))
+                shown = council.cmd_config_show(parser.parse_args(["config", "show"]))
+                self.assertTrue(shown["research_models_validation"]["google"]["valid"])
+                self.assertEqual(shown["research_models_preview"]["google"]["researcher"], "antigravity/gemini-4-hydrogen")
+                self.assertEqual(shown["research_models_preview"]["google"]["source"], "configured")
+                self.assertEqual(shown["research_models_preview"]["openai"]["researcher"], "codex/gpt-6.2-sol")
+                self.assertEqual(shown["research_models_preview"]["openai"]["source"], "auto_lower_tier")
+
+    def test_distributed_plan_auto_mode_lower_tier_and_host_non_authoring(self) -> None:
+        cat = self._multi_tier_catalog()
+        cfg_2fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            None,
+            disable_families=["anthropic", "deepseek"],
+        )
+        parser = council.build_parser()
+        with mock.patch.object(council, "discover_live", return_value=cat), \
+             mock.patch.object(council, "load_config", return_value=cfg_2fam):
+            # CLI default (--decompose auto) activates distributed + lower-tier when 2+ families exist
+            plan = council.cmd_plan(parser.parse_args([
+                "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--host-effort", "high",
+            ]))
+            self.assertEqual(plan["decomposition"]["mode"], "distributed")
+            self.assertEqual(plan["decomposition"]["research_tier"], "lower")
+            self.assertEqual(plan["decomposition"]["slots_per_family"], 2)
+            self.assertEqual(len(plan["slots"]), 4)
+            # Interleaved round-robin across families; ALL Stage 1 slots are lower-tier external workers
+            self.assertEqual([s["author_family"] for s in plan["slots"]], ["openai", "google", "openai", "google"])
+            self.assertTrue(all(not s["is_host"] for s in plan["slots"]))
+            self.assertNotIn("host_chair_author_overlap", plan["overlaps"])
+            self.assertEqual(plan["slots"][0]["seat"]["model"], "gpt-6.2-sol")
+            self.assertEqual(plan["slots"][1]["seat"]["model"], "gemini-helium")
+            # Planners: EVERY active family gets a fresh flagship worker (including host family)
+            planners_by_fam = {p["family"]: p for p in plan["decomposition"]["planners"]}
+            self.assertEqual(planners_by_fam["openai"]["seat"]["model"], "gpt-6.3-astra")
+            self.assertFalse(planners_by_fam["openai"]["is_host"])
+            self.assertIn("--model", planners_by_fam["openai"]["seat"]["worker_flags"])
+            self.assertEqual(planners_by_fam["openai"]["slot_ids"], ["slot-1", "slot-3"])
+            self.assertEqual(planners_by_fam["google"]["seat"]["model"], "gemini-4-neon")
+            self.assertFalse(planners_by_fam["google"]["is_host"])
+            self.assertIn("--model", planners_by_fam["google"]["seat"]["worker_flags"])
+            self.assertIn("gemini-4-neon", planners_by_fam["google"]["seat"]["worker_flags"])
+            self.assertEqual(planners_by_fam["google"]["slot_ids"], ["slot-2", "slot-4"])
+            # Budget reserves BOTH flagship decompose planners + 4 lower-tier Stage 1 workers
+            self.assertEqual(plan["budget"]["reserved_by_stage"]["decompose"], 2)
+            self.assertEqual(plan["budget"]["reserved_by_stage"]["stage1"], 4)
+            self.assertIn("decompose:planner-openai", plan["budget"]["reserved_targets"])
+            self.assertIn("decompose:planner-google", plan["budget"]["reserved_targets"])
+
+            # --slots-per-family 3 across 2 families -> 6 slots; 5 -> exceeds cap of 8
+            plan6 = council.cmd_plan(parser.parse_args([
+                "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--slots-per-family", "3",
+            ]))
+            self.assertEqual(len(plan6["slots"]), 6)
+            with self.assertRaises(council.CouncilError):
+                council.cmd_plan(parser.parse_args([
+                    "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--slots-per-family", "5",
+                ]))
+            with self.assertRaises(council.CouncilError):
+                council.cmd_plan(parser.parse_args([
+                    "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                    "--slots", "4", "--slots-per-family", "2",
+                ]))
+
+            # --slots 5 splits 3/2 across 2 families
+            plan5 = council.cmd_plan(parser.parse_args([
+                "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--slots", "5",
+            ]))
+            counts5 = {p["family"]: p["topic_count"] for p in plan5["decomposition"]["planners"]}
+            self.assertEqual(counts5, {"openai": 3, "google": 2})
+
+            # --preset resolves auto -> host; --decompose distributed + --preset errors
+            plan_preset = council.cmd_plan(parser.parse_args([
+                "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon", "--preset", "vendor-compare",
+            ]))
+            self.assertEqual(plan_preset["decomposition"]["mode"], "host")
+            with self.assertRaises(council.CouncilError):
+                council.cmd_plan(parser.parse_args([
+                    "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                    "--preset", "vendor-compare", "--decompose", "distributed",
+                ]))
+
+            # --decompose host --research-tier lower uses lower-tier Stage 1 workers without Stage 0.5 planners
+            plan_host_low = council.cmd_plan(parser.parse_args([
+                "plan", "--host-agent", "antigravity", "--host-model", "gemini-4-neon",
+                "--decompose", "host", "--research-tier", "lower", "--slots", "2",
+            ]))
+            self.assertEqual(plan_host_low["decomposition"]["mode"], "host")
+            self.assertEqual(plan_host_low["decomposition"]["research_tier"], "lower")
+            self.assertTrue(all(not s["is_host"] for s in plan_host_low["slots"]))
+            self.assertEqual([s["seat"]["model"] for s in plan_host_low["slots"]], ["gpt-6.2-sol", "gemini-helium"])
+
+    def test_distributed_decompose_e2e_lifecycle_receipts_duplicate_ids_and_resume(self) -> None:
+        cat = self._multi_tier_catalog()
+        cfg_2fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            None,
+            disable_families=["anthropic", "deepseek"],
+        )
+        plan = council.build_research_plan(
+            cat,
+            cfg_2fam,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            decompose="distributed",
+            slots_per_family=2,
+            brief_spec={
+                "constraints": ["3-5 year horizon"],
+                "assumptions": ["USD investor"],
+                "decision_predicate": "Is a 5% gold allocation positive EV?",
+                "shared_questions": ["Q1: What is the base-case return driver?", "Q2: What breaks the thesis?"],
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="gold-distributed",
+                question="Should a USD investor allocate 5% to gold over a 3-5 year horizon?",
+                plan=plan,
+                orca_run_id="run-dist-1",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+
+            # Before decompose prepare -> run next recommends decompose prepare; stage1 prepare is blocked
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_decompose_prepare")
+            with self.assertRaises(council.CouncilError):
+                council.prepare_stage1_briefs(rdir)
+
+            # Decompose prepare renders clean-question briefs and emits fresh flagship worker commands for EVERY family
+            prep = council.prepare_decompose_briefs(rdir, as_of="2026-12-27")
+            self.assertEqual(prep["stage"], "decompose_prepared")
+            ext_cmds = [b for b in prep["briefs"] if not b["is_host"]]
+            self.assertEqual(len(ext_cmds), 2)
+            cmds_by_id = {b["planner_id"]: b for b in ext_cmds}
+            self.assertEqual(sorted(cmds_by_id.keys()), ["planner-google", "planner-openai"])
+            self.assertIn("gpt-6.3-astra", cmds_by_id["planner-openai"]["command"])
+            self.assertIn("gemini-4-neon", cmds_by_id["planner-google"]["command"])
+            # Ensure brief renders actual run_dir path (never literal '{run_dir}')
+            brief_txt = Path(cmds_by_id["planner-google"]["brief_path"]).read_text(encoding="utf-8")
+            self.assertIn(str(rdir), brief_txt)
+            self.assertNotIn("{run_dir}", brief_txt)
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_decompose")
+
+            # run resume surfaces both decompose_commands and puts all 4 slots in awaiting_planner_slots
+            res0 = council.resume_run(rdir)
+            self.assertEqual([c["id"] for c in res0["decompose_commands"]], ["planner-google", "planner-openai"])
+            self.assertEqual(res0["stage1_commands"], [])
+            self.assertEqual(sorted(a["slot_id"] for a in res0["awaiting_planner_slots"]), ["slot-1", "slot-2", "slot-3", "slot-4"])
+
+            # Un-ingested planner receipt triggers ingest_pending_receipts
+            Path(cmds_by_id["planner-openai"]["receipt_out"]).write_text(
+                json.dumps({"ok": True, "result": {"runId": "run-dist-1", "taskId": "t-p1", "dispatchId": "d-p1"}}),
+                encoding="utf-8",
+            )
+            Path(cmds_by_id["planner-google"]["receipt_out"]).write_text(
+                json.dumps({"ok": True, "result": {"runId": "run-dist-1", "taskId": "t-p2", "dispatchId": "d-p2"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ingest_pending_receipts")
+
+            # Ingest decompose receipts -> budget charged against both reserved decompose targets (0 optional)
+            ing = council.ingest_receipts(rdir, stage="decompose")
+            self.assertTrue(ing["all_ok"])
+            self.assertEqual(ing["budget"]["spent"]["by_stage"]["decompose"], 2)
+            self.assertEqual(ing["budget"]["spent"]["optional_used"], 0)
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_decompose_planners")
+
+            # OpenAI writes its 2 topics (including duplicate slug 'macro-risks' and xhigh effort to clamp down)
+            openai_out = Path(state["planners"]["planner-openai"]["output_path"])
+            openai_out.write_text(
+                json.dumps({
+                    "topics": [
+                        {
+                            "id": "macro-risks",
+                            "question": "How do 10Y TIPS real yields and Fed policy shape gold returns over 3-5 years?",
+                            "sources": "FRED TIPS data, FOMC minutes",
+                            "method": "Macro regime regression",
+                            "exclusions": "Exclude jewelry demand",
+                            "effort": "xhigh",
+                        },
+                        {
+                            "id": "drawdown-crowding",
+                            "question": "What historical drawdowns occur when positioning and real yields turn adverse?",
+                            "sources": "CFTC COT, ETF flows",
+                            "method": "Historical drawdown stress test",
+                            "exclusions": "Exclude central bank buying",
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            # Even with only OpenAI finished, no global Stage 0.5 barrier -> immediately ready_for_decompose_apply!
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_decompose_apply")
+
+            # Google fresh planner worker also writes its 2 topics blind (same slug 'macro-risks')
+            google_out = Path(state["planners"]["planner-google"]["output_path"])
+            google_out.write_text(
+                json.dumps({
+                    "topics": [
+                        {
+                            "id": "macro-risks",
+                            "question": "How do sovereign debt trajectories and USD reserve diversification affect gold?",
+                            "sources": "IMF COFER, WGC central bank surveys",
+                            "method": "Reserve flow trend analysis",
+                            "exclusions": "Exclude short-term futures positioning",
+                        },
+                        {
+                            "id": "portfolio-opportunity-cost",
+                            "question": "What is the opportunity cost of 5% gold vs TIPS, T-bills, and equities?",
+                            "sources": "Portfolio return series, ETF fee schedules",
+                            "method": "Sharpe and drawdown comparison",
+                            "exclusions": "Exclude geopolitical scenarios",
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_decompose_apply")
+
+            # Apply validates both, disambiguates duplicate slug without rewriting questions, clamps effort
+            applied = council.apply_decompose_topics(rdir)
+            self.assertEqual(applied["stage"], "decompose_done")
+            self.assertTrue(applied["all_planners_applied"])
+            self.assertEqual(applied["pending_planners"], [])
+            self.assertEqual(len(applied["bound_slots"]), 4)
+            by_slot = {b["slot_id"]: b for b in applied["bound_slots"]}
+            self.assertEqual(by_slot["slot-1"]["lens_id"], "openai-macro-risks")
+            self.assertEqual(by_slot["slot-2"]["lens_id"], "google-macro-risks")
+            self.assertIn("10Y TIPS", by_slot["slot-1"]["question"])
+            self.assertIn("sovereign debt", by_slot["slot-2"]["question"])
+            self.assertEqual(by_slot["slot-1"]["research_seat"], "codex/gpt-6.2-sol")
+            self.assertEqual(by_slot["slot-2"]["research_seat"], "antigravity/gemini-helium")
+
+            # Verify slot-1 effort clamped down from xhigh to gpt-6.2-sol's max 'high'
+            st_after = council.load_run_state(rdir)
+            self.assertEqual(st_after["slots"]["slot-1"]["seat"]["effort"], "high")
+
+            # Now run next recommends Stage 1 prepare, and Stage 1 emits 4 lower-tier workers (all external)
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_stage1_prepare")
+            s1 = council.prepare_stage1_briefs(rdir, as_of="2026-12-27")
+            self.assertEqual(len(s1["briefs"]), 4)
+            self.assertTrue(all(not b["is_host"] for b in s1["briefs"]))
+            self.assertIn("gpt-6.2-sol", s1["briefs"][0]["command"])
+            self.assertIn("gemini-helium", s1["briefs"][1]["command"])
+
+    def test_distributed_decompose_validation_errors_and_partial_recovery(self) -> None:
+        cat = self._multi_tier_catalog()
+        cfg_2fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            None,
+            disable_families=["anthropic", "deepseek"],
+        )
+        plan = council.build_research_plan(
+            cat,
+            cfg_2fam,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            decompose="distributed",
+            slots_per_family=2,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="partial-decompose",
+                question="Compare architecture A vs B for high-throughput event ingestion.",
+                plan=plan,
+                orca_run_id="run-part-1",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            council.prepare_decompose_briefs(rdir, as_of="2026-12-27")
+
+            # Wrong topic count (1 instead of 2) rejected
+            google_out = Path(state["planners"]["planner-google"]["output_path"])
+            google_out.write_text(
+                json.dumps({"topics": [{"id": "only-one", "question": "Too few topics for two slots."}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(council.CouncilError):
+                council.apply_decompose_topics(rdir)
+
+            # Fix google topics (2 valid topics); mark openai planner quota_blocked
+            google_out.write_text(
+                json.dumps({
+                    "topics": [
+                        {"id": "throughput-cost", "question": "What are throughput limits and cost per million events?"},
+                        {"id": "failure-recovery", "question": "How do replay semantics and failure recovery compare?"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            council.record_run_update(rdir, planner_id="planner-openai", status="quota_blocked", note="usageLimitReached")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "recover_failed_decompose_planner")
+
+            # Partial apply retires openai planner, drops its un-planned slots, and advances cleanly to decompose_done
+            partial = council.apply_decompose_topics(rdir, allow_partial=True)
+            self.assertEqual(partial["stage"], "decompose_done")
+            self.assertTrue(partial["all_planners_applied"])
+            self.assertEqual(sorted(partial["dropped_slots"]), ["slot-1", "slot-3"])
+            self.assertEqual([b["slot_id"] for b in partial["bound_slots"]], ["slot-2", "slot-4"])
+            st_part = council.load_run_state(rdir)
+            self.assertEqual(st_part["planners"]["planner-openai"]["status"], "dropped")
+            self.assertEqual(st_part["planners"]["planner-openai"]["previous_status"], "quota_blocked")
+            # Next action is no longer stuck on recover_failed_decompose_planner!
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_stage1_prepare")
+
+            # Replan preserves decompose budget (2 fresh family planners) and keeps stage at decompose_done when Stage 1 not started
+            council.record_run_update(rdir, stage="synthesizing")
+            rp = council.replan_run(rdir, drop_slots=["slot-4"], reason="Focus on single slot")
+            self.assertEqual(rp["plan_revision"], 2)
+            st_rp = council.load_run_state(rdir)
+            self.assertEqual(st_rp["stage"], "decompose_done")
+            self.assertEqual(st_rp["budget"]["reserved_by_stage"]["decompose"], 2)
+
+    def test_distributed_pipelined_per_family_no_global_barrier_and_slug_stability(self) -> None:
+        """Each model family generates its own topic planner JSON via a fresh worker and immediately
+        runs its own Stage 1 research workers without waiting for sibling families' planners."""
+        cat = self._multi_tier_catalog()
+        cfg_2fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            None,
+            disable_families=["anthropic", "deepseek"],
+        )
+        plan = council.build_research_plan(
+            cat,
+            cfg_2fam,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            decompose="distributed",
+            slots_per_family=2,
+            brief_spec={
+                "constraints": ["3-5 year horizon"],
+                "assumptions": ["USD investor"],
+                "decision_predicate": "Is a 5% gold allocation positive EV?",
+                "shared_questions": ["Q1: What drives returns?", "Q2: What breaks the thesis?"],
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="pipelined-gold",
+                question="Should we allocate 5% to gold over 3-5 years?",
+                plan=plan,
+                orca_run_id="run-pipe-1",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            prep_dec = council.prepare_decompose_briefs(rdir, as_of="2026-12-27")
+            cmds_dec = {b["planner_id"]: b for b in prep_dec["briefs"]}
+            for idx, pid in enumerate(sorted(cmds_dec.keys()), start=1):
+                Path(cmds_dec[pid]["receipt_out"]).write_text(
+                    json.dumps({"ok": True, "result": {"runId": "run-pipe-1", "taskId": f"t-p{idx}", "dispatchId": f"d-p{idx}"}}),
+                    encoding="utf-8",
+                )
+            self.assertTrue(council.ingest_receipts(rdir, stage="decompose")["all_ok"])
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_decompose_planners")
+
+            # Wake 1: ONLY planner-openai finishes while planner-google is still running!
+            Path(state["planners"]["planner-openai"]["output_path"]).write_text(
+                json.dumps({
+                    "topics": [
+                        {
+                            "id": "macro-risks",
+                            "question": "How do 10Y TIPS real yields and Fed policy shape gold returns?",
+                            "sources": "FRED TIPS data",
+                            "method": "Macro regime regression",
+                            "exclusions": "Exclude jewelry demand",
+                        },
+                        {
+                            "id": "drawdown-crowding",
+                            "question": "What historical drawdowns occur in rising-real-yield regimes?",
+                            "sources": "CFTC COT, ETF flows",
+                            "method": "Drawdown stress test",
+                            "exclusions": "Exclude central bank buying",
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            nxt1 = council.inspect_run_next(rdir)
+            self.assertEqual(nxt1["action"], "ready_for_decompose_apply")
+            self.assertIn("planner-openai", nxt1["reason"])
+            self.assertIn("planner-google", nxt1["reason"])
+
+            # Apply immediately binds ONLY openai slots without failing on still-running google planner
+            app1 = council.apply_decompose_topics(rdir)
+            self.assertEqual(app1["applied_planners"], ["planner-openai"])
+            self.assertEqual(app1["pending_planners"], ["planner-google"])
+            self.assertFalse(app1["all_planners_applied"])
+            self.assertEqual(app1["stage"], "decompose_running")
+            self.assertEqual(app1["ready_stage1_slots"], ["slot-1", "slot-3"])
+            self.assertEqual([b["lens_id"] for b in app1["bound_slots"]], ["macro-risks", "drawdown-crowding"])
+
+            # Immediately ready to prepare & launch OpenAI's Stage 1 workers while Google plans!
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_stage1_prepare")
+            with self.assertRaises(council.CouncilError):
+                council.prepare_stage1_briefs(rdir, family_filter=["google"])
+
+            s1_oa = council.prepare_stage1_briefs(rdir, as_of="2026-12-27", only_pending=True)
+            self.assertEqual(s1_oa["ingest_slots"], ["slot-1", "slot-3"])
+            self.assertEqual([b["slot_id"] for b in s1_oa["briefs"]], ["slot-1", "slot-3"])
+            self.assertEqual(sorted(a["slot_id"] for a in s1_oa["awaiting_planner_slots"]), ["slot-2", "slot-4"])
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_stage1")
+
+            # Launch OpenAI Stage 1 workers & ingest WITHOUT --slots: Google's un-planned slots must stay pending (NOT dispatch_unknown!)
+            for idx, b in enumerate(s1_oa["briefs"], start=1):
+                Path(b["receipt_out"]).write_text(
+                    json.dumps({"ok": True, "result": {"runId": "run-pipe-1", "taskId": f"t-s{idx}", "dispatchId": f"d-s{idx}"}}),
+                    encoding="utf-8",
+                )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ingest_pending_receipts")
+            ing_s1_oa = council.ingest_receipts(rdir, stage="stage1")
+            self.assertTrue(ing_s1_oa["all_ok"])
+            self.assertEqual([r["id"] for r in ing_s1_oa["receipts"]], ["slot-1", "slot-3"])
+            st_mid = council.load_run_state(rdir)
+            self.assertEqual(st_mid["stage"], "stage1_running")
+            self.assertEqual(st_mid["slots"]["slot-2"]["status"], "pending")
+            self.assertEqual(st_mid["slots"]["slot-4"]["status"], "pending")
+
+            # run next reports wait_for_active_workers listing BOTH running google planner and openai Stage 1 slots
+            nxt_mid = council.inspect_run_next(rdir)
+            self.assertEqual(nxt_mid["action"], "wait_for_active_workers")
+            self.assertIn("planner:planner-google:waiting", nxt_mid["blockers"])
+            self.assertIn("slot:slot-1:in_flight", nxt_mid["blockers"])
+            self.assertIn("slot:slot-3:in_flight", nxt_mid["blockers"])
+
+            # resume_run mid-pipeline emits zero duplicate commands and classifies every target accurately
+            res_mid = council.resume_run(rdir)
+            self.assertEqual(res_mid["launch_commands"], [])
+            self.assertEqual([b["planner_id"] for b in res_mid["blocked_planners"]], ["planner-google"])
+            self.assertEqual([b["slot_id"] for b in res_mid["blocked_slots"]], ["slot-1", "slot-3"])
+            self.assertEqual(sorted(a["slot_id"] for a in res_mid["awaiting_planner_slots"]), ["slot-2", "slot-4"])
+
+            # slot-1 finishes COMPLETE while planner-google finishes its JSON (independently using duplicate slug 'macro-risks'!)
+            Path(st_mid["slots"]["slot-1"]["memo_path"]).write_text(
+                self._sample_complete_memo("OpenAI Track 1 real yields"), encoding="utf-8"
+            )
+            council.record_run_update(rdir, slot_id="slot-1", status="succeeded")
+
+            Path(state["planners"]["planner-google"]["output_path"]).write_text(
+                json.dumps({
+                    "topics": [
+                        {
+                            "id": "macro-risks",
+                            "question": "How do sovereign debt trajectories and reserve buying shape gold?",
+                            "sources": "IMF COFER, WGC",
+                            "method": "Reserve flow analysis",
+                            "exclusions": "Exclude futures positioning",
+                        },
+                        {
+                            "id": "portfolio-sizing",
+                            "question": "What is the portfolio opportunity cost of 5% gold vs TIPS and T-bills?",
+                            "sources": "Historical return series",
+                            "method": "Sharpe comparison",
+                            "exclusions": "Exclude geopolitical tails",
+                        },
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            # Even though stage == stage1_running, run next immediately detects planner-google is ready to apply!
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_decompose_apply")
+            self.assertEqual(council.resume_run(rdir)["ready_to_apply_planners"], ["planner-google"])
+
+            # Apply Google planner: preserves stage1_running, keeps slot-1's original 'macro-risks' untouched, disambiguates slot-2!
+            app2 = council.apply_decompose_topics(rdir)
+            self.assertEqual(app2["applied_planners"], ["planner-google"])
+            self.assertEqual(app2["already_validated_planners"], ["planner-openai"])
+            self.assertEqual(app2["pending_planners"], [])
+            self.assertTrue(app2["all_planners_applied"])
+            self.assertEqual(app2["stage"], "stage1_running")
+            self.assertEqual(app2["ready_stage1_slots"], ["slot-2", "slot-4"])
+            by_slot2 = {b["slot_id"]: b for b in app2["bound_slots"]}
+            self.assertEqual(by_slot2["slot-2"]["lens_id"], "google-macro-risks")
+            st_after2 = council.load_run_state(rdir)
+            self.assertEqual(st_after2["slots"]["slot-1"]["lens"]["id"], "macro-risks")
+
+            # Idempotent re-apply when all planners are already validated
+            app_idem = council.apply_decompose_topics(rdir)
+            self.assertEqual(app_idem["applied_planners"], [])
+            self.assertTrue(app_idem["all_planners_applied"])
+
+            # Now stage1 prepare --only-pending prepares ONLY Google's slot-2 and slot-4
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_stage1_prepare")
+            s1_go = council.prepare_stage1_briefs(rdir, as_of="2026-12-27", only_pending=True)
+            self.assertEqual(s1_go["ingest_slots"], ["slot-2", "slot-4"])
+            self.assertEqual([b["slot_id"] for b in s1_go["briefs"]], ["slot-2", "slot-4"])
+            self.assertEqual(s1_go["reused_slots"], ["slot-1"])
+            self.assertNotIn("awaiting_planner_slots", s1_go)
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_stage1")
+
+            for idx, b in enumerate(s1_go["briefs"], start=3):
+                Path(b["receipt_out"]).write_text(
+                    json.dumps({"ok": True, "result": {"runId": "run-pipe-1", "taskId": f"t-s{idx}", "dispatchId": f"d-s{idx}"}}),
+                    encoding="utf-8",
+                )
+            ing_s1_go = council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-2", "slot-4"])
+            self.assertTrue(ing_s1_go["all_ok"])
+
+            # Complete remaining memos -> quorum met -> ready_for_synthesis
+            for sid in ("slot-2", "slot-3", "slot-4"):
+                Path(st_after2["slots"][sid]["memo_path"]).write_text(
+                    self._sample_complete_memo(f"Memo {sid}"), encoding="utf-8"
+                )
+                council.record_run_update(rdir, slot_id=sid, status="succeeded")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_synthesis")
+
+    def test_distributed_pipelined_mid_run_quota_partial_and_cli_filters(self) -> None:
+        """If Family A already launched Stage 1 and Family B's planner later hits quota_blocked
+        (even with a corrupt stub file), --allow-partial retires Family B cleanly without losing Family A."""
+        cat = self._multi_tier_catalog()
+        cfg_2fam = council.apply_config_set(
+            {"version": 3, "same_family_ok": False, "roles": {}},
+            None,
+            disable_families=["anthropic", "deepseek"],
+        )
+        plan = council.build_research_plan(
+            cat,
+            cfg_2fam,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            host_effort="high",
+            decompose="distributed",
+            slots_per_family=2,
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="mid-quota",
+                question="Evaluate database migration risk.",
+                plan=plan,
+                orca_run_id="run-mq-1",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            prep_dec = council.prepare_decompose_briefs(rdir, as_of="2026-12-27")
+            for idx, b in enumerate(prep_dec["briefs"], start=1):
+                Path(b["receipt_out"]).write_text(
+                    json.dumps({"ok": True, "result": {"runId": "run-mq-1", "taskId": f"tp{idx}", "dispatchId": f"dp{idx}"}}),
+                    encoding="utf-8",
+                )
+            council.ingest_receipts(rdir, stage="decompose")
+
+            # OpenAI finishes and applies via CLI --planner openai; Stage 1 prepares via CLI --family openai
+            Path(state["planners"]["planner-openai"]["output_path"]).write_text(
+                json.dumps({
+                    "topics": [
+                        {"id": "downtime-risk", "question": "What cutover downtime risks exist?"},
+                        {"id": "query-compat", "question": "Which SQL queries break under the target engine?"},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            cli_app = council.cmd_decompose(parser.parse_args([
+                "decompose", "apply", "--run-dir", str(rdir), "--planner", "openai",
+            ]))
+            self.assertEqual(cli_app["applied_planners"], ["planner-openai"])
+            cli_s1 = council.cmd_stage1(parser.parse_args([
+                "stage1", "prepare", "--run-dir", str(rdir), "--family", "openai", "--only-pending",
+            ]))
+            self.assertEqual(cli_s1["ingest_slots"], ["slot-1", "slot-3"])
+            for idx, b in enumerate(cli_s1["briefs"], start=1):
+                Path(b["receipt_out"]).write_text(
+                    json.dumps({"ok": True, "result": {"runId": "run-mq-1", "taskId": f"ts{idx}", "dispatchId": f"ds{idx}"}}),
+                    encoding="utf-8",
+                )
+            council.ingest_receipts(rdir, stage="stage1", slots_filter=["slot-1", "slot-3"])
+
+            # Google planner hits quota_blocked and leaves a 1-byte corrupt stub on disk
+            Path(state["planners"]["planner-google"]["output_path"]).write_text("{", encoding="utf-8")
+            council.record_run_update(rdir, planner_id="planner-google", status="quota_blocked", note="usageLimitReached")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "recover_failed_decompose_planner")
+
+            # --allow-partial retires planner-google, drops slot-2/slot-4, preserves stage1_running and Family A!
+            part = council.apply_decompose_topics(rdir, allow_partial=True)
+            self.assertEqual(part["stage"], "stage1_running")
+            self.assertTrue(part["all_planners_applied"])
+            self.assertEqual(sorted(part["dropped_slots"]), ["slot-2", "slot-4"])
+            st_end = council.load_run_state(rdir)
+            self.assertEqual(st_end["planners"]["planner-google"]["status"], "dropped")
+            self.assertEqual(st_end["planners"]["planner-google"]["previous_status"], "quota_blocked")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_active_workers")
+
 
 if __name__ == "__main__":
     unittest.main()

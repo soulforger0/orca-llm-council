@@ -1,47 +1,39 @@
 # Research
 
-Dynamic, host-designed multi-model research and decision council. Read [../SKILL.md](../SKILL.md) first; all of its rules apply here.
+Dynamic, multi-family research and decision council. Read [../SKILL.md](../SKILL.md) first; all of its rules apply here.
 
 Use **Research** for complex, open-ended, or multi-faceted questions where breaking the problem into parallel angles produces far stronger coverage than one pass: investing and macro analysis, business strategy, market and vendor comparisons, policy or risk assessments, and major technical architecture decisions.
 
 **Core rules:**
-1. **Assign evidence angles first, then map models.** Stage 0 dynamically picks the number of slots (`1` to `8`, typically `2` to `5`) based on how many genuinely distinct areas, subtopics, or viewpoints the question requires. Static config roles (`default_guest`, `researcher`, `critic`, `chair`) supply eligible seats and effort budgets -- never topic personas. Lenses may override reasoning `effort` per angle (clamped downward to model limits) to match effort to difficulty.
-2. **Aim for model diversity first, allow clean reuse when needed.** `council.py` distributes slots round-robin across available vendor families first so every active family participates before any repeats. When the task needs more slots than available families (for example 4 angles across 2 families), reusing the same model on distinct angles is expected and valid.
-3. **Proportional rigor: gates and artifacts, not "try harder".** Default Research stays fast (**Stage 0 -> Stage 1 Parallel Blind Fan-Out -> Stage 2 Direct Chair Synthesis**, `critique=off`). Higher stakes, live-freshness requirements, or contradictions scale cleanly via structural memo validation, targeted single-claim spot-checks, or a lightweight outside-family **Trail + Brief Audit** (`audit prepare`), reserving full N-memo critique (`critique=on`) for explicit opt-in.
-4. **Zero-input default, durable artifacts, and Orca lifecycle safety.** Never pause for plan approval before launching Stage 1; state concise defaults and run. Persist every artifact inside `~/.agents/orca-council/runs/<run-id>/` (`state.json`, `plan.json`, `decisions.tsv`, `stage1/`, `decision-brief.md` -- never `/tmp`), isolate every council run in its own Orca Run (`run-create` + `--run`), and never act on silence or `unverifiable` liveness without checking `worker-show`.
+1. **Host frames only the Stage 0 clean question; every family plans via a fresh worker and runs its own pipeline independently.** By default when 2+ vendor families are available (and neither `--preset` nor pre-defined `lenses` are passed), Stage 0 frames **one clean, neutral question** (the host NEVER writes a topic planner JSON inline); **Stage 0.5 (`decompose`)** dispatches that clean question blindly to **a fresh flagship planner worker for every active model family** (including a fresh worker for the host's own family) so each family independently generates its own topic planner JSON (`n` topics for its `n` slots, default `2` per family, capped at `8` total); and **there is no global Stage 0.5 barrier** -- as soon as any family's planner worker finishes, the coordinator immediately validates and binds that family's topics (`decompose apply`) and launches that family's **one-level-lower Stage 1 research workers** (`stage1 prepare --only-pending`, e.g. `opus -> sonnet`, `neon -> helium`, `astra -> sol/mini`, overridable per family via `/setup-orca-council`) while sibling families continue planning or researching in parallel. All family pipelines converge at flagship Chair synthesis. Static config roles (`default_guest`, `researcher`, `critic`, `chair`) supply eligible seats and effort budgets -- never topic personas. Use `--preset <name>`, `--brief-file` with `lenses`, `--decompose host`, or `--research-tier flagship` whenever you explicitly want host-authored lenses or flagship Stage 1 investigators.
+2. **Aim for model diversity first, allow clean reuse when needed.** Each active vendor family generates and investigates its own `n` slots (interleaved round-robin across families in plan order, pipelined per family at runtime so no fast family waits behind a slower family's planner). If two families independently select overlapping topics, keep both intact -- natural overlap is valuable cross-family validation rather than redundancy to erase.
+3. **Proportional rigor: gates and artifacts, not "try harder".** Default Research stays fast (**Stage 0 Host Clean Question -> Per-Family Pipelined Flagship Planner Worker -> Per-Family Lower-Tier Parallel Research Workers -> Stage 2 Direct Flagship Chair Synthesis**, `critique=off`). Higher stakes, live-freshness requirements, or contradictions scale cleanly via structural memo validation, targeted single-claim spot-checks, or a lightweight outside-family **Trail + Brief Audit** (`audit prepare`), reserving full N-memo critique (`critique=on`) for explicit opt-in.
+4. **Zero-input default, durable artifacts, and Orca lifecycle safety.** Never pause for plan approval before launching decomposition or Stage 1; state concise defaults and run. Persist every artifact inside `~/.agents/orca-council/runs/<run-id>/` (`state.json`, `plan.json`, `decisions.tsv`, `decompose/`, `stage1/`, `decision-brief.md` -- never `/tmp`), isolate every council run in its own Orca Run (`run-create` + `--run`), and never act on silence or `unverifiable` liveness without checking `worker-show`.
 
-## Stage 0: Frame, isolate Orca Run, decompose dynamic slots, and initialize
+## Stage 0: Frame one clean question, isolate Orca Run, and initialize
 
-1. **Classify the question on five axes and write a falsifiable Decision Predicate:**
+1. **Classify the question on five axes, write one clean neutral question, and define a falsifiable Decision Predicate:**
    - **Question type:** factual aggregation, evaluative decision, forecast, design trade-off, or diagnostic.
    - **Stakes (`low|medium|high`):** one-way doors and high blast radius earn higher rigor gates (dated citations, falsifiers, optional Trail+Brief Audit).
-   - **Evidence breadth:** how many distinct areas, subtopics, or viewpoints actually matter.
+   - **Evidence breadth:** pick `slots_per_family` (`1` to `4`, default `2`, total capped at `8` across active families) based on how many distinct angles each family should explore.
    - **Values dependence:** whether risk appetite, time horizon, or personal goals shift the answer.
    - **Freshness (`static|recent|live`):** whether live data (prices, rates, releases) is required; if `live` evidence is inaccessible, do not fake a `GROUNDED` verdict.
-   - **Decision Predicate:** one line naming what exact question must be settled, what evidence flips it, and what renders the verdict `INCONCLUSIVE`.
+   - **Clean Question + Decision Predicate:** rewrite the user's request into one clean, neutral, self-contained question (zero host leaning), plus working assumptions, constraints, 2-3 shared decision questions (`Q1..Q3`), and a one-line Decision Predicate naming what settles the question, what evidence flips it, and what renders it `INCONCLUSIVE`.
 
-   Pick the topology, depth, and dynamic slot count that fit the task (honoring explicit user overrides `style=tracks|panel|hybrid|thesis|hypotheses`, `depth=quick|standard|deep`, `slots=N`, `critique=on|off`, `audit=on|off`):
+   Pick the topology, depth, and slot count that fit the task (honoring explicit user overrides `style=tracks|panel|hybrid|thesis|hypotheses`, `depth=quick|standard|deep`, `slots=N`, `slots_per_family=N`, `decompose=auto|distributed|host`, `research_tier=lower|flagship`, `critique=on|off`, `audit=on|off`):
 
-   | Question profile | Topology | Typical dynamic slots | Word ceiling / memo |
+   | Question profile | Topology | Typical slots | Word ceiling / memo |
    |---|---|---|---|
    | Single narrow check | **Downgrade to Ask** (unless Research explicitly requested) | 1 guest + host | 400-600 words |
-   | Multiple distinct areas / domains / subtopics | `tracks` (disjoint scopes + 2-3 shared decision questions) | 2-5 (1 per distinct area) | 800-1200 words |
-   | Framing or strategic judgment dominates | blind `panel` (identical neutral brief to all seats) | 2-3 | 800-1200 words |
-   | Binary choice or user already leaning | `thesis` (paired thesis / antithesis + symmetric concession triggers) | 2 | 800-1500 words |
-   | Root cause, diagnosis, or forecast | `hypotheses` (3-5 competing hypotheses including "other") | 2-4 | 1000-1500 words |
-   | High stakes + multiple domains + explicit bear/risk angle | `hybrid` (disjoint domain tracks + dedicated risk/bear angle) | 3-5 | 1000-1500 words |
+   | Multiple distinct areas / domains / subtopics | `tracks` (disjoint scopes + 2-3 shared decision questions) | 2 per family (4-6 total) | 800-1200 words |
+   | Framing or strategic judgment dominates | blind `panel` (identical neutral brief to all seats) | 2-3 total (`--decompose host`) | 800-1200 words |
+   | Binary choice or user already leaning | `thesis` (paired thesis / antithesis + symmetric concession triggers) | 2 total | 800-1500 words |
+   | Root cause, diagnosis, or forecast | `hypotheses` (3-5 competing hypotheses including "other") | 2 per family (4-6 total) | 1000-1500 words |
+   | High stakes + multiple domains + explicit bear/risk angle | `hybrid` (multi-family decomposed angles + shared decision questions) | 2 per family (4-6 total) | 1000-1500 words |
 
-2. **Choose dynamic slot count (`N`) with the Deletion Test:**
-   - Break the task into genuinely distinct angles, areas, or viewpoints.
-   - Apply the **Deletion Test** to every planned slot: *"What decision-changing insight or area would disappear if we dropped this slot?"* Keep every slot that covers a distinct area; merge redundant ones (or use `panel` for identical blind replication).
-   - Do **not** cap `N` to the number of signed-in model families. If a question spans 4 areas and you have 2 families, use `--slots 4`: `council.py` assigns families round-robin (`A, B, A, B`).
-   - Match the brief contract to the topology:
-     - `tracks` / `hybrid`: disjoint `(angle/area, sources, method, exclusions)` per slot + 2-3 shared decision questions (`Q1..Q3`) so memos stay joinable.
-     - `panel`: identical neutral question, constraints, and shared questions.
-     - `thesis`: opposing propositions with symmetric evidence standards and explicit concession triggers.
-     - `hypotheses`: shared list of 3-5 competing hypotheses (including "other") tested against distinct evidence streams.
-   - Save the Stage 0 brief spec as JSON (`stakes`, `freshness`, `decision_predicate`, `constraints`, `assumptions`, `shared_questions`, and `lenses` with optional per-lens `effort`) to pass via `--brief-file` (automatically setting slot count to `len(lenses)` when `--slots` is omitted).
-   - Or reuse a declarative named Stage 0 preset via `--preset <name>` (mutually exclusive with `--brief-file`). Run `python3 HELPER presets` to list bundled presets (`deep-research`, `architecture-tradeoff`, `vendor-compare`, `postmortem`) and any user overrides placed in `~/.agents/orca-council/presets/<name>.json`. Explicit CLI flags (`--topology`, `--depth`, `--stakes`, `--freshness`, `--slots`) override preset defaults; when `--slots N` is smaller than the preset's lens list, the first `N` lenses are bound with a warning.
+2. **Choose decomposition mode (`distributed` default vs. host/preset override):**
+   - **Default (`--decompose auto` -> `distributed` when 2+ families are available):** save the host's clean framing spec (`stakes`, `freshness`, `decision_predicate`, `constraints`, `assumptions`, `shared_questions` -- **no `lenses`**) as JSON and pass it via `--brief-file`. Each active family's flagship model will independently generate `n` topics for its own `n` slots in Stage 0.5, and each family's one-level-lower model will research those slots in Stage 1.
+   - **Host-decomposed / preset override:** pass `--preset <name>` (`deep-research`, `architecture-tradeoff`, `vendor-compare`, `postmortem`, or a user override under `~/.agents/orca-council/presets/<name>.json`) or a `--brief-file` with explicit `lenses` (or `--decompose host`) to skip Stage 0.5 and bind lenses immediately. Pass `--research-tier lower` if you also want one-level-lower Stage 1 researchers with a preset or host-decomposed brief.
 
 3. **Create a dedicated Orca Run and initialize persistent state in one step (no `/tmp`):**
 
@@ -54,30 +46,66 @@ Use **Research** for complex, open-ended, or multi-faceted questions where break
    Record the returned `runId` as `<orca_run_id>` and run inline plan + init directly into `<run_dir>` (`~/.agents/orca-council/runs/<YYYYMMDD-HHMM>-<slug>-<4hex>/`):
 
    ```text
-   python3 HELPER run init --topic "<short-slug>" --question "<user question>" \
+   python3 HELPER run init --topic "<short-slug>" --question "<clean neutral question>" \
      --orca-run-id <orca_run_id> --host-agent <agent> --host-model <model> [--host-effort <current_effort>] \
+     [--decompose <auto|distributed|host>] [--slots-per-family <N> | --slots <1-8>] \
+     [--research-tier <lower|flagship>] \
      [--preset <deep-research|architecture-tradeoff|vendor-compare|postmortem>] \
      [--topology <tracks|panel|hybrid|thesis|hypotheses>] [--depth <quick|standard|deep>] \
      [--stakes <low|medium|high>] [--freshness <static|recent|live>] \
-     [--slots <1-8>] [--critique off|on] [--max-extra-dispatches <N>] [--brief-file <stage0-brief.json>]
+     [--critique off|on] [--max-extra-dispatches <N>] [--brief-file <stage0-question.json>]
    ```
 
-   This atomically writes `state.json`, `plan.json`, `stage0-brief.json`, and the initial row of append-only `decisions.tsv`, scaling `quorum`, word budgets, `stuck_after_sec` (`quick` 180s, `standard` 360s, `deep` 720s), and the staged run-level launch budget (`plan.budget` and `state.budget`: `max_concurrent_starts: 4`, `reserved_by_stage` for planned Stage 1, Stage 2, Chair, and recommended Audit dispatches, `projected_stage1_batches`, `planned_by_seat`, `optional_reserve` from `--max-extra-dispatches`, default `2`, and `total_cap`). Capture an optional Git snapshot (`HELPER snapshot --repo <cwd> --base HEAD --out <run_dir>/pre-snapshot.json`) when inside a Git repo.
+   This atomically writes `state.json`, `plan.json`, `stage0-brief.json`, and the initial row of append-only `decisions.tsv`, resolving every family's flagship planner -> one-level-lower researcher pair (`plan.decomposition.planners`), scaling `quorum`, word budgets, `stuck_after_sec` (`quick` 180s, `standard` 360s, `deep` 720s), and the staged run-level launch budget (`plan.budget` and `state.budget`: `max_concurrent_starts: 4`, `reserved_by_stage` including `decompose` planners plus planned Stage 1, Stage 2, Chair, and recommended Audit dispatches, `projected_stage1_batches`, `planned_by_seat`, `optional_reserve` from `--max-extra-dispatches`, default `2`, and `total_cap`). Capture an optional Git snapshot (`HELPER snapshot --repo <cwd> --base HEAD --out <run_dir>/pre-snapshot.json`) when inside a Git repo.
 
 4. **Proceed immediately without plan approval (zero-input default):**
-   - Never pause to ask the user to approve the Research plan or answer clarifying questions before launching Stage 1.
-   - Pick sensible default assumptions for unspecified constraints (horizon, risk tolerance, currency), record them in `assumptions` / `decisions.tsv`, show the concise **Workflow Plan** table (`slot/track`, `angle`, `agent / model / effort / family`) plus the staged launch budget line (`reserved_by_stage`, `projected_stage1_batches`, `optional_reserve`, `total_cap`), and **proceed immediately to Stage 1**. Express value-dependent forks as conditional rules in the final Decision Brief.
+   - Never pause to ask the user to approve the Research plan or answer clarifying questions before launching decomposition / Stage 1.
+   - Pick sensible default assumptions for unspecified constraints (horizon, risk tolerance, currency), record them in `assumptions` / `decisions.tsv`, show the concise **Workflow Plan** table (`family`, `planner model`, `lower-tier research model`, `slots`) plus the staged launch budget line, and **proceed immediately to Stage 0.5** (or Stage 1 when using `--preset` / `--decompose host`). Express value-dependent forks as conditional rules in the final Decision Brief.
    - If user input is ever genuinely unavoidable (quorum breach or provider quota failure), always present a structured **multiple-choice selection with a free-text option** (`ask_question` / `AskUserQuestion` / `AskQuestion` with `(Recommended)` first, or numbered options plus a final free-text option).
 
-## Stage 1: Deterministic briefs, parallel blind fan-out, and receipt ingestion
+## Stage 0.5 -> Stage 1 (Default when 2+ families): Pipelined Per-Family Topic Decomposition & Research
+
+Skip Stage 0.5 only when `plan.decomposition.mode == "host"` (`--preset`, pre-defined `lenses`, `--decompose host`, or single-family setup).
+
+1. **Generate blind clean-question briefs for every active family's flagship planner worker:**
+
+   ```text
+   python3 HELPER decompose prepare --run-dir <run_dir> [--only-pending] [--keep-open]
+   ```
+
+   This writes `<run_dir>/decompose/brief-<planner_id>.md` for **every active model family** (including a fresh flagship worker for the host's own family -- the host session NEVER writes any topic planner JSON inline), containing ONLY the host's clean neutral question, constraints, working assumptions, Decision Predicate, shared questions (if provided), exact `topic_count` (`n` slots for that family), and the strict `planner-topics` JSON output schema.
+
+2. **Launch ALL family planner workers in parallel and ingest receipts:**
+   - Launch all family planner worker commands (<= 4 at once) in one shell command, saving stdout/stderr to `<run_dir>/decompose/receipts/<planner_id>.out` and `.err`, then immediately ingest receipts:
+
+     ```text
+     python3 HELPER run ingest-receipts --run-dir <run_dir> --stage decompose
+     ```
+
+   - End your turn so Orca wakes you as each family planner reports `worker_done`.
+
+3. **Advance each family independently on wake (no global Stage 0.5 barrier):**
+
+   As soon as **any** family planner finishes and writes `<run_dir>/decompose/topics-<planner_id>.json` (`run next` returns `ready_for_decompose_apply`), do **NOT** wait for slower sibling family planners -- validate and launch THAT family's Stage 1 workflow immediately:
+
+   ```text
+   python3 HELPER decompose apply --run-dir <run_dir> [--planner <planner_id|family>] [--allow-partial]
+   python3 HELPER stage1 prepare --run-dir <run_dir> --only-pending [--family <family>] [--keep-open]
+   ```
+
+   - `decompose apply` strictly validates every newly completed family planner's JSON (`extract_json_payload` + exact `topic_count` + unique slugs + substantive questions), binds that family's topics directly to that family's Stage 1 slots (leaving still-running sibling planners untouched, and disambiguating any cross-family slug collisions without mutating already-launched slots), applies optional per-lens downward effort clamping on each lower-tier research seat, updates `plan.json` / `stage0-brief.json`, and advances to `decompose_done` once every active family is bound (never regressing `stage1_running`). Only use `--allow-partial` after user choice if a family planner failed or hit quota and you want to retire that planner, drop its un-planned slots, and proceed with the remaining families.
+   - `stage1 prepare --only-pending` renders Stage 1 briefs and `worker-start` commands ONLY for newly bound pending slots whose family planner is already validated (reporting unready sibling slots under `awaiting_planner_slots` and skipping already-dispatched/completed slots). Launch that family's workers right away (keeping total concurrent launches <= 4) and ingest only those slots' receipts (`python3 HELPER run ingest-receipts --run-dir <run_dir> --stage stage1 --slots <ingest_slots>`).
+   - Repeat on each subsequent planner wake until every family's pipeline is running; all family memos converge at Stage 2 Chair synthesis once Stage 1 quorum is met.
+
+## Stage 1: Deterministic briefs, parallel lower-tier fan-out, and receipt ingestion
 
 1. **Generate Stage 1 blind briefs and launch commands programmatically:**
 
    ```text
-   python3 HELPER stage1 prepare --run-dir <run_dir> [--only-pending] [--keep-open]
+   python3 HELPER stage1 prepare --run-dir <run_dir> [--only-pending] [--family <family>] [--planner <planner_id>] [--slots <csv>] [--keep-open]
    ```
 
-   Pass `--only-pending` when preparing briefs after a partial run or replan so slots that are not `pending` or already have a valid `COMPLETE` memo on disk are reused without overwriting their briefs. This renders `<run_dir>/stage1/brief-<slot>.md` for every active slot with:
+   In distributed mode, `stage1 prepare` is pipelined per family: as soon as at least one family's topics have been bound via `decompose apply`, it renders briefs and launch commands for that family's ready slots while listing still-planning families' slots under `awaiting_planner_slots` (refusing only if zero families have been applied yet, or if an explicit `--family`/`--planner` filter targets an unapplied family). Pass `--only-pending` whenever launching newly ready families mid-run or after a replan so already-dispatched slots or valid `COMPLETE` memos are untouched. This renders `<run_dir>/stage1/brief-<slot>.md` for every ready slot with:
    - Neutral question, as-of date, constraints, working assumptions, and Decision Predicate (omitting host leaning and sibling conclusions).
    - Disjoint angle/method/exclusions, `Q1..Qn`, depth word target, numbered claim IDs (`C1..`), claim types (`fact|estimate|assumption|judgment`), sources/dates, and rival explanation / falsifier.
    - **File-first transport & worker contract:** write the complete memo to exact `<memo_path>` before calling `worker_done --outcome succeeded --report-path <memo_path>`; report `--outcome succeeded` even when web access or a source is unavailable (documenting the gap in `## Gaps`, reserving `failed` only for inability to produce a memo); never call interactive user-question tools; treat the brief contract as the whole bar; never modify project files or spawn workers.
@@ -219,12 +247,14 @@ Orca Council intentionally excludes five patterns that conflict with cross-famil
 4. **No autonomous retries on `unverifiable` liveness or silent provider swaps.** Ambiguous worker liveness requires `worker-show` inspection, and quota exhaustion (`usageLimitReached`) stops for explicit operator choice instead of silently switching providers.
 5. **No code-editing build loops.** Every council turn is read-only and advisory (guarded by `council.py snapshot` inside Git repos); code implementation stays in dedicated coding skills.
 
-## Worked example: `"should we buy gold under current economic climate"` (4 dynamic slots, 2 families)
+## Worked example: `"should we buy gold under current economic climate"` (2 families, 2 slots/family = 4 slots)
 
-1. **Stage 0 (Frame, isolate Run, plan & init -- zero-approval default):** Host defines the Decision Predicate (*"Is a 3-10% gold allocation positive-EV on a 3-5y horizon given current real yields and USD regime?"*), states 3 concise default assumptions (3-5y horizon, USD investor, hedge vs return goal), creates an isolated Orca Run (`orca orchestration run-create`), and runs `council.py run init --topic gold-allocation --orca-run-id <id> --topology hybrid --depth standard --stakes high --freshness live --slots 4 --brief-file <stage0-brief.json>` (`critique_enabled: false`, 2 available families `openai` + `google`):
-   - `slot-1` (`codex / gpt-6.3-astra / high`, `openai`): Real yields (10Y TIPS), Fed policy trajectory, inflation expectations, and USD regime.
-   - `slot-2` (`antigravity / gemini-4-neon / high`, `google`, host blind): Central bank sovereign buying, structural demand, and geopolitical risk premia.
-   - `slot-3` (`codex / gpt-6.3-astra / xhigh` via per-lens effort, `openai`): Bear case, historical drawdowns in rising-real-yield regimes, and valuation/crowding risk.
-   - `slot-4` (`antigravity / gemini-4-neon / medium` via per-lens effort, `google`, fresh worker): Opportunity cost & portfolio sizing vs T-bills, TIPS, equities, and ETF/physical implementation costs.
-2. **Stage 1 (Programmatic briefs & parallel blind fan-out):** Host runs `council.py stage1 prepare`, launches `slot-1`, `slot-3`, and `slot-4` in parallel under `--run <orca_run_id>`, ingests receipts (`council.py run ingest-receipts --stage stage1`), and writes `slot-2` blind while workers run.
-3. **Stage 2 (Contract check, durable synthesis & optional Trail+Brief Audit):** Host checks `council.py run status` (confirming all 4 memos grade `COMPLETE` with dated sources), writes `<run_dir>/decision-brief.md` with epistemic verdict `CONDITIONAL`, optionally runs 1 outside-family `audit prepare` pass (`stakes=high` + `host_chair_author_overlap`), marks `--stage completed`, and delivers the operator-first Decision Brief with `<run_dir>/decisions.tsv` linked in the footer.
+1. **Stage 0 (Host frames ONE clean question, isolates Run, and initializes -- zero-approval default):** Host writes one clean, neutral question plus 3 default assumptions (3-5y horizon, USD investor, hedge vs return goal), shared questions (`Q1..Q3`), and Decision Predicate into `<stage0-question.json>` (no `lenses`), creates an isolated Orca Run (`orca orchestration run-create`), and runs `council.py run init --topic gold-allocation --question "<clean question>" --orca-run-id <id> --topology hybrid --depth standard --stakes high --freshness live --slots-per-family 2 --brief-file <stage0-question.json>` (`decompose=auto -> distributed`, `research_tier=lower`, `critique_enabled: false`, 2 available families `openai` + `google`):
+   - **Stage 0.5 Flagship Planner Workers (ALL dispatched as fresh workers; host only coordinates):**
+     - `planner-openai` (`codex / gpt-6.3-astra / high`, `openai` worker): generates `topics-planner-openai.json` for `slot-1`, `slot-3`.
+     - `planner-google` (`antigravity / gemini-4-neon / high`, `google` fresh worker): generates `topics-planner-google.json` for `slot-2`, `slot-4`.
+   - **Stage 1 One-Level-Lower Researchers (each family launches immediately when its own planner finishes):**
+     - `slot-1`, `slot-3` (`openai`): `codex / gpt-6.2-sol` (investigating `planner-openai`'s 2 topics).
+     - `slot-2`, `slot-4` (`google`): `antigravity / gemini-helium` (investigating `planner-google`'s 2 topics).
+2. **Stage 0.5 -> Stage 1 (Pipelined per-family execution -- zero global barrier):** Host runs `council.py decompose prepare`, launches BOTH `planner-openai` and `planner-google` in parallel, ingests receipts (`run ingest-receipts --stage decompose`), and waits for wakes. Whichever family planner finishes first (say `planner-openai`) immediately triggers `council.py decompose apply` -> `council.py stage1 prepare --only-pending` -> launch `slot-1, slot-3` -> `run ingest-receipts --stage stage1 --slots slot-1,slot-3` while `planner-google` is still running. When `planner-google` finishes, host runs `council.py decompose apply` -> `council.py stage1 prepare --only-pending` -> launch `slot-2, slot-4` -> `run ingest-receipts --stage stage1 --slots slot-2,slot-4`.
+3. **Stage 2 (Digest, flagship Chair synthesis & optional Trail+Brief Audit):** Once Stage 1 quorum is met across both family pipelines, host runs `council.py run status` and `council.py digest`, synthesizes `<run_dir>/decision-brief.md` at flagship tier (highlighting both unique family-chosen angles and natural cross-family convergence, with zero `host_chair_author_overlap` when `chair` is `host`), runs 1 outside-family `audit prepare` pass (`stakes=high`), marks `--stage completed`, and delivers the operator-first Decision Brief with `<run_dir>/decisions.tsv` linked in the footer.

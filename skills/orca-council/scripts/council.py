@@ -86,7 +86,10 @@ DECISION_LOG_HEADER = "ts\tphase\tdecision\twhy\tevidence\tresult\n"
 MAX_RESEARCH_SLOTS = 8
 MAX_CONCURRENT_STARTS = 4
 DEFAULT_MAX_EXTRA_DISPATCHES = 2
-BUDGET_STAGES = ("stage1", "stage2", "chair", "audit", "challenge", "continuations")
+DECOMPOSE_MODES = ("auto", "distributed", "host")
+RESEARCH_TIERS = ("lower", "flagship")
+DEFAULT_SLOTS_PER_FAMILY = 2
+BUDGET_STAGES = ("decompose", "stage1", "stage2", "chair", "audit", "challenge", "continuations")
 BLOCKED_SLOT_ACTIONS: dict[str, str] = {
     "quota_blocked": "replan or user choice",
     "dispatch_unknown": "check worker-list",
@@ -100,6 +103,9 @@ BLOCKED_SLOT_ACTIONS: dict[str, str] = {
 TERMINAL_STAGES = frozenset({"completed", "stopped", "aborted"})
 STAGE_ORDER: dict[str, int] = {
     "stage0_planned": 0,
+    "decompose_prepared": 3,
+    "decompose_running": 5,
+    "decompose_done": 8,
     "stage1_running": 10,
     "stage2_prepared": 20,
     "stage2_running": 25,
@@ -637,6 +643,34 @@ def load_config(*, strict: bool = True) -> dict[str, Any]:
             raise CouncilError(f"Invalid 'disabled_families' in {path}: expected list of non-empty strings.")
         raw_disabled_families = []
 
+    raw_research_models = data.get("research_models")
+    norm_research_models: dict[str, dict[str, Any]] = {}
+    if raw_research_models is not None:
+        if not isinstance(raw_research_models, dict):
+            if strict:
+                raise CouncilError(f"Invalid 'research_models' in {path}: expected JSON object keyed by family.")
+        else:
+            for fam_key, seat_val in raw_research_models.items():
+                if not isinstance(fam_key, str) or not fam_key.strip() or not isinstance(seat_val, dict):
+                    if strict:
+                        raise CouncilError(
+                            f"Invalid 'research_models' entry '{fam_key}' in {path}: expected family -> seat object."
+                        )
+                    continue
+                norm_fam = FAMILY_ALIASES.get(fam_key.strip().lower(), fam_key.strip().lower())
+                if not seat_val.get("agent") or not seat_val.get("model"):
+                    if strict:
+                        raise CouncilError(
+                            f"Invalid 'research_models.{norm_fam}' in {path}: 'agent' and 'model' are required."
+                        )
+                    continue
+                norm_research_models[norm_fam] = {
+                    "agent": str(seat_val["agent"]),
+                    "model": str(seat_val["model"]),
+                    "effort": normalize_effort(seat_val.get("effort")) or INHERIT_EFFORT,
+                    "family": infer_family(str(seat_val["model"]), str(seat_val["agent"])),
+                }
+
     norm_disabled_models = sorted({x.strip() for x in raw_disabled_models})
     norm_disabled_families = sorted({
         FAMILY_ALIASES.get(x.strip().lower(), x.strip().lower())
@@ -663,6 +697,8 @@ def load_config(*, strict: bool = True) -> dict[str, Any]:
         "same_family_ok": raw_same_family,
         "roles": migrated,
     }
+    if norm_research_models:
+        out_cfg["research_models"] = norm_research_models
     if norm_disabled_models:
         out_cfg["disabled_models"] = norm_disabled_models
     if norm_disabled_families:
@@ -851,6 +887,75 @@ def validate_seat(catalog: dict[str, Any], seat: dict[str, Any]) -> tuple[bool, 
     return True, None
 
 
+def _is_orchestrator_model(model_id: str | None) -> bool:
+    return "orchestrator" in (model_id or "").lower()
+
+
+_LIGHT_TIER_TOKENS = frozenset({"haiku", "luna", "hydrogen", "nano", "lite", "tiny", "small", "micro"})
+_MID_TIER_TOKENS = frozenset({
+    "sonnet", "sol", "helium", "flash", "mini", "terra",
+    "plus", "medium", "fast", "turbo", "chat", "standard", "codestral", "v3",
+})
+_FLAGSHIP_TIER_TOKENS = frozenset({
+    "opus", "astra", "neon", "carbon", "fable", "pro", "ultra", "max", "heavy", "large", "reasoner", "r1", "r2",
+})
+
+
+def _infer_model_tier(model_id: str | None, family_model_ids: list[str] | None = None) -> int:
+    """Classify a model into coarse capability tiers: 3=flagship, 2=mid (one below), 1=light."""
+    mid = (model_id or "").lower().strip()
+    if not mid:
+        return 2
+    if "flash-lite" in mid or "flash_lite" in mid:
+        return 1
+    tail = mid.rsplit("/", 1)[-1]
+    tokens = [tok for tok in re.split(r"[-_.:/]+", tail) if tok]
+    token_set = set(tokens)
+    if token_set & _LIGHT_TIER_TOKENS:
+        return 1
+    if token_set & _MID_TIER_TOKENS:
+        return 2
+    if token_set & _FLAGSHIP_TIER_TOKENS:
+        return 3
+    if family_model_ids:
+        prefix = tail + "-"
+        for other in family_model_ids:
+            otail = (other or "").lower().strip().rsplit("/", 1)[-1]
+            if otail.startswith(prefix) and otail != tail:
+                rem = set(re.split(r"[-_.:/]+", otail[len(prefix):]))
+                if rem & (_MID_TIER_TOKENS | _LIGHT_TIER_TOKENS):
+                    return 3
+    return 2
+
+
+def _extract_model_version(model_id: str | None) -> tuple[int, ...]:
+    """Extract numeric version tuple from a model ID for ordering siblings (e.g. 6.2 -> (6, 2))."""
+    tail = (model_id or "").lower().strip().rsplit("/", 1)[-1]
+    nums = [int(x) for x in re.findall(r"\d+", tail)]
+    major_minor = [n for n in nums if n < 1000]
+    dates = [n for n in nums if n >= 1000]
+    return tuple(major_minor + dates)
+
+
+def _step_down_effort(supported_efforts: list[str], current_effort: str | None) -> str | None:
+    """Step down reasoning effort by one level within supported_efforts when possible."""
+    if not supported_efforts:
+        return None
+    ordered_supported = [e for e in EFFORT_ORDER if e in supported_efforts]
+    if len(ordered_supported) <= 1:
+        return ordered_supported[0] if ordered_supported else None
+    norm = normalize_effort(current_effort)
+    if norm in ordered_supported:
+        idx = ordered_supported.index(norm)
+        return ordered_supported[max(0, idx - 1)]
+    if norm in EFFORT_ORDER:
+        t_idx = EFFORT_ORDER.index(norm)
+        lower = [e for e in ordered_supported if EFFORT_ORDER.index(e) < t_idx]
+        if lower:
+            return lower[-1]
+    return ordered_supported[max(0, len(ordered_supported) - 2)]
+
+
 def choose_best_model_for_family(
     catalog: dict[str, Any],
     family: str,
@@ -866,7 +971,7 @@ def choose_best_model_for_family(
         mid = c["model"].lower()
         pref_ag = 1 if (preferred_agent and c["agent"] == preferred_agent) else 0
         is_def = 1 if c.get("is_default") else 0
-        is_orch = -1 if "orchestrator" in mid else 0
+        is_orch = -1 if _is_orchestrator_model(mid) else 0
         flagship = 1 if any(k in mid for k in ("astra", "opus", "neon", "fable", "pro")) else 0
         return (pref_ag, is_orch, is_def, flagship)
 
@@ -877,6 +982,141 @@ def choose_best_model_for_family(
         "effort": ROLE_DEFAULT_EFFORT.get(role, INHERIT_EFFORT),
         "family": family,
     }
+
+
+def choose_lower_tier_model_for_family(
+    catalog: dict[str, Any],
+    family: str,
+    planner_seat: dict[str, Any] | None,
+    *,
+    config: dict[str, Any] | None = None,
+    host_effort: str | None = None,
+    role_effort: str = INHERIT_EFFORT,
+    warnings: list[str] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Select the one-level-lower research worker seat for `family`.
+
+    Priority:
+      1. Valid per-family override in `config["research_models"][family]`.
+      2. Automatic one-tier step-down from live Orca catalog (excluding orchestrators
+         and never stepping UP above the planner model's tier).
+      3. Single-model family fallback: reuse the planner model as a worker with
+         reasoning effort stepped down by one level.
+    """
+    saved_rm = (config or {}).get("research_models") or {}
+    if isinstance(saved_rm, dict) and family in saved_rm and isinstance(saved_rm[family], dict):
+        raw_ov = dict(saved_rm[family])
+        ok, err = validate_seat(catalog, raw_ov)
+        if ok and infer_family(raw_ov.get("model"), raw_ov.get("agent")) == family:
+            resolved = resolve_seat_effort(
+                catalog,
+                raw_ov,
+                host_effort,
+                warnings=warnings,
+                role_label=f"research_model:{family}",
+            )
+            return resolved, "configured"
+        if warnings is not None:
+            warnings.append(
+                f"Saved research_models.{family} ({raw_ov.get('agent')}/{raw_ov.get('model')}) "
+                f"is unavailable ({err or 'family mismatch'}); falling back to automatic one-level-lower selection."
+            )
+
+    raw_candidates = catalog.get("models_by_family", {}).get(family) or []
+    non_orch = [c for c in raw_candidates if not _is_orchestrator_model(c.get("model"))]
+    pool_all = non_orch if non_orch else list(raw_candidates)
+    all_mids = [c["model"] for c in pool_all if c.get("model")]
+
+    planner_agent = (planner_seat or {}).get("agent")
+    planner_model = (planner_seat or {}).get("model")
+    if not planner_model and pool_all:
+        best_flagship = choose_best_model_for_family(catalog, family, "researcher", preferred_agent=planner_agent)
+        if best_flagship:
+            planner_agent = best_flagship["agent"]
+            planner_model = best_flagship["model"]
+
+    planner_tier = _infer_model_tier(planner_model, all_mids)
+    # If the planner is the default flagship in the family and has no explicit tier token,
+    # treat it as tier 3 when lower-tier siblings exist.
+    if planner_tier == 2 and any(_infer_model_tier(m, all_mids) == 1 for m in all_mids if m != planner_model):
+        pass
+    elif planner_tier == 2 and planner_model:
+        planner_entry = next((c for c in pool_all if c["model"] == planner_model), None)
+        if planner_entry and planner_entry.get("is_default") and any(
+            _infer_model_tier(m, all_mids) < 3 and m != planner_model for m in all_mids
+        ):
+            planner_tier = 3
+
+    indexed_others: list[tuple[int, dict[str, Any], int]] = []
+    for idx, c in enumerate(pool_all):
+        if planner_model and c["model"] == planner_model:
+            continue
+        ctier = _infer_model_tier(c["model"], all_mids)
+        # Never step UP to a higher tier than the planner
+        if ctier <= planner_tier:
+            indexed_others.append((idx, c, ctier))
+
+    one_below = [(idx, c, t) for idx, c, t in indexed_others if t == planner_tier - 1]
+    any_below = [(idx, c, t) for idx, c, t in indexed_others if t < planner_tier]
+    same_tier_other = [(idx, c, t) for idx, c, t in indexed_others if t == planner_tier]
+
+    chosen_pool = one_below or any_below or same_tier_other
+    source_tag = (
+        "auto_lower_tier"
+        if (one_below or any_below)
+        else "auto_same_tier_fallback"
+    )
+
+    if chosen_pool:
+        def rank_lower(item: tuple[int, dict[str, Any], int]) -> tuple[int, int, tuple[int, ...], int]:
+            idx, c, t = item
+            same_ag = 1 if (planner_agent and c["agent"] == planner_agent) else 0
+            ver = _extract_model_version(c["model"])
+            return (same_ag, t, ver, -idx)
+
+        _, best_cand, _ = max(chosen_pool, key=rank_lower)
+        raw_seat = {
+            "agent": best_cand["agent"],
+            "model": best_cand["model"],
+            "effort": role_effort,
+            "family": family,
+        }
+        resolved = resolve_seat_effort(
+            catalog,
+            raw_seat,
+            host_effort,
+            warnings=warnings,
+            role_label=f"research_model:{family}",
+        )
+        return resolved, source_tag
+
+    # Single-model family fallback: reuse planner model as worker and step down effort by 1 level.
+    fallback_agent = planner_agent or (pool_all[0]["agent"] if pool_all else "unknown")
+    fallback_model = planner_model or (pool_all[0]["model"] if pool_all else None)
+    _, mod = find_model_in_catalog(catalog, fallback_agent, fallback_model) if fallback_agent != "unknown" else (None, None)
+    supported = list(mod["efforts"]) if mod else []
+    base_eff = normalize_effort(host_effort) if role_effort == INHERIT_EFFORT else normalize_effort(role_effort)
+    stepped_eff = _step_down_effort(supported, base_eff) if supported else None
+    raw_seat = {
+        "agent": fallback_agent,
+        "model": fallback_model,
+        "effort": stepped_eff or role_effort,
+        "family": family,
+    }
+    resolved = resolve_seat_effort(
+        catalog,
+        raw_seat,
+        host_effort,
+        warnings=warnings,
+        role_label=f"research_model:{family}",
+    )
+    if warnings is not None:
+        eff_note = f" with stepped-down effort '{resolved.get('effort')}'" if resolved.get("effort") else ""
+        warnings.append(
+            f"Family '{family}' has no lower-tier model below {fallback_agent}/{fallback_model}; "
+            f"reusing it for Stage 1 research{eff_note}."
+        )
+    return resolved, "effort_step_down_fallback"
 
 
 def format_worker_flags(seat: dict[str, Any]) -> list[str]:
@@ -1817,7 +2057,95 @@ def schema_template(name: str, *, expected_memos: list[str] | None = None) -> di
             "checked": ["Decision Brief sections, decisions.tsv rows, or Stage 1 memos checked"],
             "limitations": ["What could not be verified"],
         }
+    if name == "planner-topics":
+        return {
+            "topics": [
+                {
+                    "id": "short-kebab-slug",
+                    "question": "Focused, decision-relevant sub-question for this slot",
+                    "sources": "Primary documents, datasets, filings, or local files to prioritize",
+                    "method": "Evidence-first method separating facts from estimates and assumptions",
+                    "exclusions": "What this slot should explicitly leave out to stay focused",
+                }
+            ],
+            "shared_questions": [
+                "Optional suggested shared decision question (Q1)"
+            ],
+        }
     raise CouncilError(f"Unknown schema '{name}'.")
+
+
+def validate_planner_topics_obj(
+    parsed: Any,
+    *,
+    expected_count: int,
+    family: str,
+) -> dict[str, Any]:
+    """Validate a family planner's generated topics JSON payload."""
+    if not isinstance(parsed, dict):
+        raise CouncilError(f"Planner output for '{family}' must be a JSON object.")
+    raw_topics = parsed.get("topics")
+    if not isinstance(raw_topics, list) or not raw_topics:
+        raise CouncilError(f"Planner output for '{family}' must contain a non-empty 'topics' list.")
+    if len(raw_topics) != expected_count:
+        raise CouncilError(
+            f"Planner output for '{family}' returned {len(raw_topics)} topic(s), expected exactly {expected_count}."
+        )
+    norm_topics: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_topics):
+        if not isinstance(item, dict):
+            raise CouncilError(f"Planner '{family}' topic #{idx + 1} must be a JSON object.")
+        raw_id = str(item.get("id") or "").strip()
+        if not raw_id:
+            raise CouncilError(f"Planner '{family}' topic #{idx + 1} missing non-empty 'id'.")
+        slug_id = slugify(raw_id, max_len=48)
+        if not slug_id:
+            raise CouncilError(f"Planner '{family}' topic #{idx + 1} has invalid id '{raw_id}'.")
+        if slug_id in seen_ids:
+            raise CouncilError(f"Planner '{family}' defines duplicate topic id '{slug_id}'.")
+        seen_ids.add(slug_id)
+
+        question = str(item.get("question") or "").strip()
+        if len(question) < 10:
+            raise CouncilError(
+                f"Planner '{family}' topic '{slug_id}' must have a substantive 'question' (at least 10 chars)."
+            )
+        sources = str(
+            item.get("sources")
+            or "Primary documents, authoritative data, or local workspace files as applicable"
+        ).strip()
+        method = str(
+            item.get("method")
+            or "Evidence-first analysis separating verified facts from estimates and assumptions"
+        ).strip()
+        exclusions = str(
+            item.get("exclusions")
+            or "Stay focused on this assigned angle without speculating beyond available evidence"
+        ).strip()
+
+        norm_item: dict[str, Any] = {
+            "id": slug_id,
+            "question": question,
+            "sources": sources,
+            "method": method,
+            "exclusions": exclusions,
+        }
+        if item.get("effort") is not None:
+            norm_eff = normalize_effort(str(item["effort"]))
+            if norm_eff:
+                norm_item["effort"] = norm_eff
+        norm_topics.append(norm_item)
+
+    out: dict[str, Any] = {"topics": norm_topics}
+    raw_sq = parsed.get("shared_questions")
+    if raw_sq is not None:
+        if not isinstance(raw_sq, list) or not all(isinstance(q, str) and q.strip() for q in raw_sq):
+            raise CouncilError(
+                f"Planner '{family}' optional 'shared_questions' must be a list of non-empty strings."
+            )
+        out["shared_questions"] = [q.strip() for q in raw_sq]
+    return out
 
 
 INELIGIBLE_SLOT_STATUSES = frozenset(
@@ -2121,6 +2449,7 @@ def _compute_plan_budget(
     recommend_brief_audit: bool,
     max_extra_dispatches: int = DEFAULT_MAX_EXTRA_DISPATCHES,
     audit_seat: dict[str, Any] | None = None,
+    planners: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     optional_reserve = _validate_non_negative_int(max_extra_dispatches, "--max-extra-dispatches")
     planned_by_seat: dict[str, int] = {}
@@ -2130,6 +2459,15 @@ def _compute_plan_budget(
         key = _seat_key(seat)
         label = key if key != "unknown" else fallback_key
         planned_by_seat[label] = planned_by_seat.get(label, 0) + 1
+
+    decompose_cnt = 0
+    for pl in (planners or []):
+        if not isinstance(pl, dict) or pl.get("is_host"):
+            continue
+        decompose_cnt += 1
+        pid = str(pl.get("planner_id") or f"planner-{decompose_cnt}")
+        reserved_targets.append(f"decompose:{pid}")
+        add_seat(pl.get("seat"), f"decompose:{pid}:unassigned")
 
     stage1_cnt = 0
     for sl in slot_entries:
@@ -2176,13 +2514,16 @@ def _compute_plan_budget(
         else:
             planned_by_seat["audit:unassigned"] = planned_by_seat.get("audit:unassigned", 0) + 1
 
-    reserved_by_stage = {
+    reserved_by_stage: dict[str, int] = {}
+    if decompose_cnt > 0:
+        reserved_by_stage["decompose"] = decompose_cnt
+    reserved_by_stage.update({
         "stage1": stage1_cnt,
         "stage2": stage2_cnt,
         "chair": chair_cnt,
         "audit": audit_cnt,
-    }
-    planned_total = stage1_cnt + stage2_cnt + chair_cnt + audit_cnt
+    })
+    planned_total = decompose_cnt + stage1_cnt + stage2_cnt + chair_cnt + audit_cnt
     projected_batches = (
         (stage1_cnt + MAX_CONCURRENT_STARTS - 1) // MAX_CONCURRENT_STARTS
         if stage1_cnt > 0
@@ -2216,6 +2557,11 @@ def _init_state_budget(
     *,
     max_extra_dispatches: int | None = None,
 ) -> dict[str, Any]:
+    plan_planners = (
+        ((plan.get("decomposition") or {}).get("planners"))
+        if isinstance(plan, dict) and isinstance(plan.get("decomposition"), dict)
+        else None
+    )
     if isinstance(plan, dict) and isinstance(plan.get("budget"), dict):
         base = json.loads(json.dumps(plan["budget"]))
         if "reserved_targets" not in base or not isinstance(base.get("reserved_targets"), list):
@@ -2226,6 +2572,7 @@ def _init_state_budget(
                 plan.get("chair") if isinstance(plan.get("chair"), dict) else {"mode": "host"},
                 recommend_brief_audit=bool(rigor.get("recommend_brief_audit")),
                 max_extra_dispatches=int(base.get("optional_reserve", DEFAULT_MAX_EXTRA_DISPATCHES)),
+                planners=plan_planners if isinstance(plan_planners, list) else None,
             )
             base["reserved_targets"] = derived["reserved_targets"]
         if max_extra_dispatches is not None:
@@ -2247,6 +2594,7 @@ def _init_state_budget(
                 if max_extra_dispatches is None
                 else max_extra_dispatches
             ),
+            planners=plan_planners if isinstance(plan_planners, list) else None,
         )
     else:
         base = _compute_plan_budget(
@@ -2347,6 +2695,16 @@ def _is_target_reserved_and_available(budget: dict[str, Any], target_key: str) -
 def _synthesize_legacy_budget(state: dict[str, Any]) -> dict[str, Any]:
     budget = _init_state_budget(state.get("plan"))
     reserved_targets = budget.setdefault("reserved_targets", [])
+    for pid, p_entry in sorted((state.get("planners") or {}).items()):
+        if not isinstance(p_entry, dict) or p_entry.get("is_host"):
+            continue
+        _apply_budget_dispatch(
+            budget,
+            stage_key="decompose",
+            target_key=f"decompose:{pid}",
+            dispatch_id=p_entry.get("dispatch_id"),
+            seat=p_entry.get("seat") if isinstance(p_entry.get("seat"), dict) else None,
+        )
     for sid, entry in sorted((state.get("slots") or {}).items()):
         if not isinstance(entry, dict):
             continue
@@ -2458,16 +2816,24 @@ def _normalize_budget_dict(raw: dict[str, Any], plan: dict[str, Any] | None = No
     if "reserved_targets" not in out or not isinstance(out.get("reserved_targets"), list):
         if isinstance(plan, dict):
             rigor = plan.get("rigor") if isinstance(plan.get("rigor"), dict) else {}
+            plan_planners = (
+                (plan.get("decomposition") or {}).get("planners")
+                if isinstance(plan.get("decomposition"), dict)
+                else None
+            )
             derived = _compute_plan_budget(
                 plan.get("slots") if isinstance(plan.get("slots"), list) else [],
                 plan.get("review_plan") if isinstance(plan.get("review_plan"), list) else [],
                 plan.get("chair") if isinstance(plan.get("chair"), dict) else {"mode": "host"},
                 recommend_brief_audit=bool(rigor.get("recommend_brief_audit")),
                 max_extra_dispatches=int(out.get("optional_reserve", DEFAULT_MAX_EXTRA_DISPATCHES)),
+                planners=plan_planners if isinstance(plan_planners, list) else None,
             )
             out["reserved_targets"] = derived["reserved_targets"]
         else:
             fallback_targets: list[str] = []
+            for idx in range(1, int(reserved.get("decompose") or 0) + 1):
+                fallback_targets.append(f"decompose:planner-{idx}")
             for idx in range(1, int(reserved.get("stage1") or 0) + 1):
                 fallback_targets.append(f"stage1:slot-{idx}")
             for idx in range(1, int(reserved.get("stage2") or 0) + 1):
@@ -2477,7 +2843,12 @@ def _normalize_budget_dict(raw: dict[str, Any], plan: dict[str, Any] | None = No
             if int(reserved.get("audit") or 0) > 0:
                 fallback_targets.append("audit")
             out["reserved_targets"] = fallback_targets
-    planned_total = int(out.get("planned_total", sum(int(reserved[s]) for s in ("stage1", "stage2", "chair", "audit"))))
+    planned_total = int(
+        out.get(
+            "planned_total",
+            sum(int(reserved.get(s) or 0) for s in ("decompose", "stage1", "stage2", "chair", "audit")),
+        )
+    )
     out["planned_total"] = planned_total
     stage1_cnt = int(reserved.get("stage1") or 0)
     out.setdefault(
@@ -2587,6 +2958,9 @@ def build_research_plan(
     stakes: str | None = None,
     freshness: str | None = None,
     slots: int | None = None,
+    slots_per_family: int | None = None,
+    decompose: str | None = None,
+    research_tier: str | None = None,
     critique: str | None = None,
     reserved_critic: bool = False,
     researcher: str | None = None,
@@ -2601,13 +2975,24 @@ def build_research_plan(
 ) -> dict[str, Any]:
     """Compute a dynamic, task-driven Research plan.
 
-    Stage 1 slots scale dynamically to the task (1..MAX_RESEARCH_SLOTS), maximizing model
-    and vendor-family diversity first and cleanly reusing available seats round-robin when
-    the task calls for more angles than available families. Stage 2 cross-family critique is
-    off by default (opt-in via `critique="on"` or `reserved_critic=True`).
+    Supports both:
+      - `decompose="distributed"`: host frames one clean question; each active vendor
+        family's flagship model independently generates topics for its own `n` slots;
+        each family's one-level-lower model executes those Stage 1 research slots as
+        parallel workers (host stays non-authoring and chairs synthesis).
+      - `decompose="host"`: host (or a named `--preset` / `--brief-file`) supplies
+        Stage 0 lenses directly and distributes slots round-robin across families.
+      - `decompose="auto"` (CLI default): selects `"distributed"` whenever 2+ families
+        are available and neither `--preset` nor pre-defined `lenses` were passed.
     """
     if preset is not None and brief_spec is not None:
         raise CouncilError("Cannot specify both --preset and --brief-file; choose one.")
+    if slots is not None and slots_per_family is not None:
+        raise CouncilError("Cannot specify both --slots and --slots-per-family; choose one.")
+    if decompose is not None and decompose not in DECOMPOSE_MODES:
+        raise CouncilError(f"Unknown decompose mode '{decompose}'. Expected one of: {', '.join(DECOMPOSE_MODES)}.")
+    if research_tier is not None and research_tier not in RESEARCH_TIERS:
+        raise CouncilError(f"Unknown research tier '{research_tier}'. Expected one of: {', '.join(RESEARCH_TIERS)}.")
 
     preset_meta: dict[str, Any] | None = None
     preset_warnings: list[str] = []
@@ -2716,24 +3101,38 @@ def build_research_plan(
         # 'auto' keeps lightweight default (off) unless reserved_critic was explicitly requested
         critique_enabled = bool(reserved_critic)
 
-    # Dynamic slot count: explicit --slots > len(brief_spec.lenses) > default
+    # Dynamic slot count & decomposition mode resolution
     lens_count = (
         len(brief_spec["lenses"])
         if isinstance(brief_spec, dict) and isinstance(brief_spec.get("lenses"), list) and brief_spec["lenses"]
         else None
     )
-    if slots is not None:
-        if slots < 1 or slots > MAX_RESEARCH_SLOTS:
-            raise CouncilError(f"--slots must be between 1 and {MAX_RESEARCH_SLOTS} (got {slots}).")
-        desired_slots = slots
-    elif lens_count is not None:
-        if lens_count > MAX_RESEARCH_SLOTS:
-            raise CouncilError(f"Brief spec defines {lens_count} lenses (max {MAX_RESEARCH_SLOTS}).")
-        desired_slots = lens_count
-    elif reserved_critic and critique_enabled and total_families == 3 and chair_seat.get("mode") == "host":
-        desired_slots = 1
+
+    if decompose is None:
+        eff_decompose = "host"
+    elif decompose == "auto":
+        eff_decompose = (
+            "distributed"
+            if (preset is None and lens_count is None and total_families >= 2)
+            else "host"
+        )
+    elif decompose == "distributed":
+        if preset is not None:
+            raise CouncilError("Cannot combine --decompose distributed with --preset.")
+        if lens_count is not None:
+            raise CouncilError(
+                "Cannot combine --decompose distributed with pre-defined 'lenses' in --brief-file; "
+                "omit 'lenses' so each family model generates its own topics."
+            )
+        eff_decompose = "distributed"
     else:
-        desired_slots = 2
+        eff_decompose = "host"
+
+    eff_research_tier = (
+        research_tier
+        if research_tier is not None
+        else ("lower" if eff_decompose == "distributed" else "flagship")
+    )
 
     plan_warnings = list(roles_res["warnings"]) + preset_warnings
     plan_overlaps = list(roles_res["overlaps"])
@@ -2744,9 +3143,28 @@ def build_research_plan(
 
     host_worker_seat = _build_host_worker_seat(filtered_catalog, host_seat, host_effort)
 
-    def make_slot(idx: int, role_label: str, seat: dict[str, Any], is_host: bool) -> dict[str, Any]:
+    # Determine effective researcher role effort policy for lower-tier worker seats
+    saved_res_cfg = (config.get("roles") or {}).get("researcher")
+    researcher_effort_policy = (
+        normalize_effort(researcher_effort)
+        or (
+            normalize_effort(saved_res_cfg.get("effort"))
+            if isinstance(saved_res_cfg, dict) and saved_res_cfg.get("mode") != "host"
+            else None
+        )
+        or INHERIT_EFFORT
+    )
+
+    def make_slot(
+        idx: int,
+        role_label: str,
+        seat: dict[str, Any],
+        is_host: bool,
+        *,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         sid = f"slot-{idx}"
-        return {
+        slot_obj: dict[str, Any] = {
             "slot_id": sid,
             "role": role_label,
             "is_host": is_host,
@@ -2755,6 +3173,9 @@ def build_research_plan(
             "memo_relpath": f"stage1/{sid}.md",
             "blind": True,
         }
+        if extra:
+            slot_obj.update(extra)
+        return slot_obj
 
     # Determine reserved critic (when opt-in critique uses reserved_critic mode) and build author pool
     reserved_seat: dict[str, Any] | None = None
@@ -2772,37 +3193,195 @@ def build_research_plan(
     elif critique_enabled and reserved_critic and total_families == 3 and len(outside_panel) >= 2:
         reserved_seat = outside_panel[1]
 
-    # Build diversity-first author pool: outside-host families first, then host family.
-    # On the first cycle hitting host family, the host can author 1 slot directly (is_host=True);
-    # subsequent cycles hitting host family spawn a fresh worker (host_worker_seat, is_host=False).
-    author_pool: list[tuple[dict[str, Any], bool]] = []
-    if total_families <= 1:
-        author_pool.append((roles_res["researcher"], False))
-        author_pool.append((host_seat, True))
-    elif reserved_seat is not None:
-        non_reserved_outside = [p for p in outside_panel if p["family"] != reserved_seat["family"]]
-        for s in non_reserved_outside:
-            author_pool.append((s, False))
-        # Allow host co-authoring when external chair OR task calls for more slots than non-reserved outside families
-        if chair_seat.get("mode") != "host" or desired_slots > len(non_reserved_outside):
-            author_pool.append((host_seat, True))
-    else:
-        for s in outside_panel:
-            author_pool.append((s, False))
-        author_pool.append((host_seat, True))
-
     slot_entries: list[dict[str, Any]] = []
+    planners_meta: list[dict[str, Any]] = []
     host_authored_once = False
-    for idx in range(1, desired_slots + 1):
-        pool_seat, prefer_host = author_pool[(idx - 1) % len(author_pool)]
-        if prefer_host and not host_authored_once:
-            slot_entries.append(make_slot(idx, "host", host_seat, True))
-            host_authored_once = True
-        elif prefer_host:
-            slot_entries.append(make_slot(idx, "investigator", host_worker_seat, False))
+    resolved_slots_per_family: int | None = None
+
+    if eff_decompose == "distributed":
+        # Active family planners: outside families first, then host family.
+        # Every family planner runs as an independent fresh worker (is_host=False) so the host
+        # model only frames the Stage 0 question and coordinates per-family workflows.
+        planner_families: list[tuple[str, dict[str, Any], bool]] = []
+        if total_families <= 1:
+            planner_families.append((host_seat["family"], host_worker_seat, False))
+            plan_warnings.append(
+                "Only 1 vendor family is available in distributed mode; host family plans all topics via a fresh worker."
+            )
+        elif reserved_seat is not None:
+            non_reserved_outside = [p for p in outside_panel if p["family"] != reserved_seat["family"]]
+            for s in non_reserved_outside:
+                planner_families.append((s["family"], s, False))
+            planner_families.append((host_seat["family"], host_worker_seat, False))
         else:
-            role_label = "researcher" if idx == 1 else "investigator"
-            slot_entries.append(make_slot(idx, role_label, pool_seat, False))
+            for s in outside_panel:
+                planner_families.append((s["family"], s, False))
+            planner_families.append((host_seat["family"], host_worker_seat, False))
+
+        num_fams = len(planner_families)
+        if slots_per_family is not None:
+            if slots_per_family < 1:
+                raise CouncilError(f"--slots-per-family must be >= 1 (got {slots_per_family}).")
+            total_requested = slots_per_family * num_fams
+            if total_requested > MAX_RESEARCH_SLOTS:
+                max_spf = max(1, MAX_RESEARCH_SLOTS // num_fams)
+                raise CouncilError(
+                    f"--slots-per-family {slots_per_family} across {num_fams} active family(ies) requires "
+                    f"{total_requested} slots (max {MAX_RESEARCH_SLOTS}; max {max_spf} per family)."
+                )
+            desired_slots = total_requested
+            resolved_slots_per_family = slots_per_family
+            fam_counts = [slots_per_family] * num_fams
+        elif slots is not None:
+            if slots < 1 or slots > MAX_RESEARCH_SLOTS:
+                raise CouncilError(f"--slots must be between 1 and {MAX_RESEARCH_SLOTS} (got {slots}).")
+            desired_slots = slots
+            base_c, rem_c = divmod(desired_slots, num_fams)
+            fam_counts = [base_c + (1 if i < rem_c else 0) for i in range(num_fams)]
+            if rem_c == 0 and base_c >= 1:
+                resolved_slots_per_family = base_c
+        else:
+            default_spf = min(DEFAULT_SLOTS_PER_FAMILY, max(1, MAX_RESEARCH_SLOTS // num_fams))
+            desired_slots = min(MAX_RESEARCH_SLOTS, default_spf * num_fams)
+            resolved_slots_per_family = default_spf
+            fam_counts = [default_spf] * num_fams
+
+        active_planners: list[dict[str, Any]] = []
+        for (fam, p_seat, p_is_host), cnt in zip(planner_families, fam_counts):
+            if cnt <= 0:
+                continue
+            if eff_research_tier == "lower":
+                r_seat, r_source = choose_lower_tier_model_for_family(
+                    filtered_catalog,
+                    fam,
+                    p_seat,
+                    config=config,
+                    host_effort=host_effort,
+                    role_effort=researcher_effort_policy,
+                    warnings=plan_warnings,
+                )
+            else:
+                r_seat = dict(p_seat)
+                r_source = "flagship_worker" if fam == host_seat["family"] else "flagship"
+            active_planners.append({
+                "planner_id": f"planner-{fam}",
+                "family": fam,
+                "is_host": p_is_host,
+                "seat": p_seat,
+                "research_seat": r_seat,
+                "research_seat_source": r_source,
+                "slot_ids": [],
+                "topic_count": cnt,
+            })
+
+        # Interleave Stage 1 slots round-robin across participating families so Batch 1 (<=4)
+        # immediately spans all families and balances provider rate limits.
+        remaining = [p["topic_count"] for p in active_planners]
+        slot_idx = 1
+        while any(r > 0 for r in remaining):
+            for p_idx, pl_info in enumerate(active_planners):
+                if remaining[p_idx] <= 0:
+                    continue
+                role_label = "researcher" if slot_idx == 1 else "investigator"
+                sl_obj = make_slot(
+                    slot_idx,
+                    role_label,
+                    pl_info["research_seat"],
+                    False,
+                    extra={
+                        "planned_by_family": pl_info["family"],
+                        "planner_id": pl_info["planner_id"],
+                        "research_tier": eff_research_tier,
+                        "research_seat_source": pl_info["research_seat_source"],
+                    },
+                )
+                slot_entries.append(sl_obj)
+                pl_info["slot_ids"].append(sl_obj["slot_id"])
+                remaining[p_idx] -= 1
+                slot_idx += 1
+
+        planners_meta = active_planners
+    else:
+        if slots_per_family is not None:
+            num_active_host_fams = max(1, len(outside_panel) + 1)
+            if slots_per_family < 1:
+                raise CouncilError(f"--slots-per-family must be >= 1 (got {slots_per_family}).")
+            total_req = slots_per_family * num_active_host_fams
+            if total_req > MAX_RESEARCH_SLOTS:
+                raise CouncilError(
+                    f"--slots-per-family {slots_per_family} across {num_active_host_fams} family(ies) "
+                    f"exceeds max {MAX_RESEARCH_SLOTS} slots."
+                )
+            desired_slots = total_req
+        elif slots is not None:
+            if slots < 1 or slots > MAX_RESEARCH_SLOTS:
+                raise CouncilError(f"--slots must be between 1 and {MAX_RESEARCH_SLOTS} (got {slots}).")
+            desired_slots = slots
+        elif lens_count is not None:
+            if lens_count > MAX_RESEARCH_SLOTS:
+                raise CouncilError(f"Brief spec defines {lens_count} lenses (max {MAX_RESEARCH_SLOTS}).")
+            desired_slots = lens_count
+        elif reserved_critic and critique_enabled and total_families == 3 and chair_seat.get("mode") == "host":
+            desired_slots = 1
+        else:
+            desired_slots = 2
+
+        # Build diversity-first author pool: outside-host families first, then host family.
+        # On the first cycle hitting host family, the host can author 1 slot directly (is_host=True)
+        # in flagship mode; subsequent cycles (or lower-tier mode) spawn a fresh worker.
+        author_pool: list[tuple[dict[str, Any], bool]] = []
+        if total_families <= 1:
+            author_pool.append((roles_res["researcher"], False))
+            author_pool.append((host_seat, True))
+        elif reserved_seat is not None:
+            non_reserved_outside = [p for p in outside_panel if p["family"] != reserved_seat["family"]]
+            for s in non_reserved_outside:
+                author_pool.append((s, False))
+            # Allow host co-authoring when external chair OR task calls for more slots than non-reserved outside families
+            if chair_seat.get("mode") != "host" or desired_slots > len(non_reserved_outside):
+                author_pool.append((host_seat, True))
+        else:
+            for s in outside_panel:
+                author_pool.append((s, False))
+            author_pool.append((host_seat, True))
+
+        lower_seat_cache: dict[str, tuple[dict[str, Any], str]] = {}
+        for idx in range(1, desired_slots + 1):
+            pool_seat, prefer_host = author_pool[(idx - 1) % len(author_pool)]
+            if eff_research_tier == "lower":
+                fam = pool_seat["family"]
+                if fam not in lower_seat_cache:
+                    lower_seat_cache[fam] = choose_lower_tier_model_for_family(
+                        filtered_catalog,
+                        fam,
+                        pool_seat,
+                        config=config,
+                        host_effort=host_effort,
+                        role_effort=researcher_effort_policy,
+                        warnings=plan_warnings,
+                    )
+                r_seat, r_source = lower_seat_cache[fam]
+                role_label = "researcher" if idx == 1 else "investigator"
+                slot_entries.append(
+                    make_slot(
+                        idx,
+                        role_label,
+                        r_seat,
+                        False,
+                        extra={
+                            "research_tier": "lower",
+                            "research_seat_source": r_source,
+                        },
+                    )
+                )
+            elif prefer_host and not host_authored_once:
+                slot_entries.append(make_slot(idx, "host", host_seat, True))
+                host_authored_once = True
+            elif prefer_host:
+                slot_entries.append(make_slot(idx, "investigator", host_worker_seat, False))
+            else:
+                role_label = "researcher" if idx == 1 else "investigator"
+                slot_entries.append(make_slot(idx, role_label, pool_seat, False))
 
     # Build opt-in Stage 2 review_plan only when critique_enabled is True
     review_plan: list[dict[str, Any]] = []
@@ -2981,13 +3560,23 @@ def build_research_plan(
         recommend_brief_audit=recommend_brief_audit,
         max_extra_dispatches=max_extra_dispatches,
         audit_seat=planned_audit_seat,
+        planners=planners_meta if eff_decompose == "distributed" else None,
     )
+
+    decomposition_info: dict[str, Any] = {
+        "mode": eff_decompose,
+        "research_tier": eff_research_tier,
+        "planners": planners_meta,
+    }
+    if resolved_slots_per_family is not None:
+        decomposition_info["slots_per_family"] = resolved_slots_per_family
 
     out: dict[str, Any] = {
         "topology": topology,
         "depth": depth,
         "stakes": eff_stakes,
         "freshness": eff_freshness,
+        "decomposition": decomposition_info,
         "rigor": rigor,
         "budget": plan_budget,
         "critique_enabled": critique_enabled,
@@ -3127,6 +3716,43 @@ def init_run_dir(
     (root / "audit" / "receipts").mkdir(parents=True, exist_ok=True)
 
     stuck_budget = _default_stuck_after(plan_copy)
+    planners_state: dict[str, Any] = {}
+    decomp_plan = (
+        plan_copy.get("decomposition")
+        if isinstance(plan_copy, dict) and isinstance(plan_copy.get("decomposition"), dict)
+        else {}
+    )
+    if decomp_plan.get("mode") == "distributed" and isinstance(decomp_plan.get("planners"), list):
+        (root / "decompose" / "receipts").mkdir(parents=True, exist_ok=True)
+        for pl in decomp_plan["planners"]:
+            if not isinstance(pl, dict) or not pl.get("planner_id"):
+                continue
+            pid = str(pl["planner_id"])
+            planners_state[pid] = {
+                "planner_id": pid,
+                "family": pl.get("family"),
+                "is_host": bool(pl.get("is_host")),
+                "seat": pl.get("seat"),
+                "research_seat": pl.get("research_seat"),
+                "research_seat_source": pl.get("research_seat_source"),
+                "slot_ids": list(pl.get("slot_ids") or []),
+                "topic_count": int(pl.get("topic_count") or len(pl.get("slot_ids") or [])),
+                "status": "pending",
+                "task_id": None,
+                "dispatch_id": None,
+                "dispatched_at": None,
+                "brief_path": str((root / "decompose" / f"brief-{pid}.md").resolve()),
+                "output_path": str((root / "decompose" / f"topics-{pid}.json").resolve()),
+                "receipt_path": None,
+                "validated": False,
+                "topics": [],
+                "last_error": None,
+                "failed_stage": None,
+                "retry_request": None,
+                "next_action": None,
+                "note": None,
+            }
+
     slots_state: dict[str, Any] = {}
     if isinstance(plan_copy, dict) and isinstance(plan_copy.get("slots"), list):
         for sl in plan_copy["slots"]:
@@ -3139,6 +3765,9 @@ def init_run_dir(
                 "author_family": sl.get("author_family"),
                 "seat": sl.get("seat"),
                 "lens": sl.get("lens"),
+                "planned_by_family": sl.get("planned_by_family"),
+                "planner_id": sl.get("planner_id"),
+                "research_tier": sl.get("research_tier"),
                 "blind": bool(sl.get("blind", True)),
                 "status": "pending",
                 "task_id": None,
@@ -3190,6 +3819,7 @@ def init_run_dir(
         "epistemic_verdict": None,
         "plan": plan_copy,
         "budget": state_budget,
+        "planners": planners_state,
         "slots": slots_state,
         "critiques": {},
         "audit": None,
@@ -3484,6 +4114,7 @@ def record_run_update(
     stage: str | None = None,
     orca_run_id: str | None = None,
     slot_id: str | None = None,
+    planner_id: str | None = None,
     task_id: str | None = None,
     dispatch_id: str | None = None,
     dispatched_at: str | None = None,
@@ -3588,6 +4219,43 @@ def record_run_update(
             "state.json",
             str(state["stage"]),
         ))
+
+    if planner_id:
+        planners = state.setdefault("planners", {})
+        if planner_id not in planners or not isinstance(planners[planner_id], dict):
+            raise CouncilError(f"Unknown planner '{planner_id}' in {run_dir}/state.json.")
+        p_entry = planners[planner_id]
+        if task_id is not None:
+            p_entry["task_id"] = task_id
+        if dispatch_id is not None:
+            p_entry["dispatch_id"] = dispatch_id
+        if dispatched_at is not None:
+            p_entry["dispatched_at"] = dispatched_at
+        if status is not None:
+            p_entry["status"] = status
+            if status == "dispatched" and not p_entry.get("dispatched_at"):
+                p_entry["dispatched_at"] = now_iso()
+        if receipt_path is not None:
+            p_entry["receipt_path"] = str(Path(receipt_path).expanduser().resolve())
+        if note is not None:
+            p_entry["note"] = note
+        p_entry["updated_at"] = now_iso()
+        if not p_entry.get("is_host") and p_entry.get("dispatch_id"):
+            _record_budget_dispatch(
+                state,
+                stage_key="decompose",
+                target_key=f"decompose:{planner_id}",
+                dispatch_id=p_entry.get("dispatch_id"),
+                seat=p_entry.get("seat") if isinstance(p_entry.get("seat"), dict) else None,
+            )
+        if status in ("quota_blocked", "failed", "stopped", "dropped", "succeeded"):
+            log_events.append((
+                "decompose",
+                f"Planner {planner_id} -> {status}",
+                note or f"Recorded planner status {status}",
+                str(p_entry.get("output_path") or "state.json"),
+                str(status),
+            ))
 
     if slot_id:
         slots = state.setdefault("slots", {})
@@ -5715,10 +6383,50 @@ def _collect_file_flags(state: dict[str, Any], run_dir: Path | None = None) -> d
                 val = c.get(key)
                 if isinstance(val, str) and val:
                     paths.add(val)
+    for p_entry in (state.get("planners") or {}).values():
+        if isinstance(p_entry, dict):
+            for key in ("brief_path", "output_path"):
+                val = p_entry.get(key)
+                if isinstance(val, str) and val:
+                    paths.add(val)
+    for s_entry in (state.get("slots") or {}).values():
+        if isinstance(s_entry, dict):
+            for key in ("brief_path", "memo_path"):
+                val = s_entry.get(key)
+                if isinstance(val, str) and val:
+                    paths.add(val)
     flags = {p: _path_nonempty(p) for p in paths}
 
     rdir = run_dir or (Path(str(state["run_dir"])) if state.get("run_dir") else None)
     curr_rev = int(state.get("plan_revision") or 1)
+
+    for pid, p_entry in sorted((state.get("planners") or {}).items()):
+        if not isinstance(p_entry, dict):
+            continue
+        if p_entry.get("is_host") or str(p_entry.get("status") or "").lower() != "pending":
+            continue
+        p_rec = str((rdir / "decompose" / "receipts" / f"{pid}.out").resolve()) if rdir is not None else None
+        if p_rec:
+            flags[f"pending_receipt:planner:{pid}"] = Path(p_rec).exists()
+
+    for sid, s_entry in sorted((state.get("slots") or {}).items()):
+        if not isinstance(s_entry, dict):
+            continue
+        if s_entry.get("is_host") or str(s_entry.get("status") or "").lower() != "pending":
+            continue
+        if rdir is not None:
+            s_rec_p = (rdir / "stage1" / "receipts" / f"{sid}.out").resolve()
+            attempt_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (s_entry.get("attempts") or [])
+                if isinstance(a, dict) and a.get("dispatch_id")
+            }
+            flags[f"pending_receipt:slot:{sid}"] = (
+                s_rec_p.exists() and not _receipt_belongs_to_archived_dispatch(s_rec_p, attempt_dids)
+            )
+        mpath_raw = s_entry.get("memo_path")
+        if isinstance(mpath_raw, str) and mpath_raw:
+            flags[f"pending_artifact:slot:{sid}"] = bool(flags.get(mpath_raw, False))
 
     active_au = _active_audit(state)
     if (
@@ -5807,6 +6515,251 @@ def compute_next_action(
             reason=f"Run is in terminal stage '{stage_now}'.",
             allowed_transitions=[],
         )
+
+    # Distributed per-family pipelined lifecycle: each model family generates its own topic planner JSON
+    # from the host's Stage 0 question and immediately proceeds into its own Stage 1 research workers
+    # without waiting on a global Stage 0.5 barrier.
+    stage1_frozen = (
+        (bool(state.get("frozen_stage1")) and state.get("frozen_stage1_plan_revision") in (None, curr_plan_rev))
+        or STAGE_ORDER.get(stage_now, 0) >= STAGE_ORDER["stage2_prepared"]
+        or _active_audit(state) is not None
+        or _active_chair_dispatch(state) is not None
+        or _active_crux_check(state) is not None
+        or bool(_current_critiques(state))
+    )
+    if _is_distributed_run(state) and not stage1_frozen:
+        planners_map = state.get("planners") if isinstance(state.get("planners"), dict) else {}
+        slots_map = state.get("slots") if isinstance(state.get("slots"), dict) else {}
+        active_planners = [
+            (pid, p)
+            for pid, p in sorted(planners_map.items())
+            if isinstance(p, dict)
+            and str(p.get("status") or "").lower() != "dropped"
+            and not (
+                p.get("slot_ids")
+                and all(
+                    str((slots_map.get(sid) or {}).get("status") or "").lower() == "dropped"
+                    for sid in p.get("slot_ids") or []
+                )
+            )
+        ]
+        active_slots_items = [
+            (sid, s)
+            for sid, s in sorted(slots_map.items())
+            if isinstance(s, dict) and str(s.get("status") or "").lower() != "dropped"
+        ]
+        if active_planners:
+            unvalidated_planners = [(pid, p) for pid, p in active_planners if not p.get("validated")]
+            unknown_pl = [
+                pid for pid, p in unvalidated_planners
+                if str(p.get("status") or "").lower() == "dispatch_unknown"
+            ]
+            unknown_sl = [
+                sid for sid, s in active_slots_items
+                if str(s.get("status") or "").lower() == "dispatch_unknown"
+            ]
+            if unknown_pl or unknown_sl:
+                blockers_u = (
+                    [f"planner:{pid}:dispatch_unknown" for pid in unknown_pl]
+                    + [f"slot:{sid}:dispatch_unknown" for sid in unknown_sl]
+                )
+                parts_u: list[str] = []
+                if unknown_pl:
+                    parts_u.append(f"topic planner(s): {', '.join(unknown_pl)}")
+                if unknown_sl:
+                    parts_u.append(f"Stage 1 slot(s): {', '.join(unknown_sl)}")
+                return make(
+                    "inspect_worker_list_for_dispatch_unknown",
+                    reason=f"Unknown dispatch state for {'; '.join(parts_u)}.",
+                    blockers=blockers_u,
+                    allowed_transitions=["decompose_running", "stage1_running", "stopped", "aborted"],
+                )
+
+            failed_pl = [
+                (pid, str(p.get("status") or "").lower())
+                for pid, p in unvalidated_planners
+                if str(p.get("status") or "").lower() in ("start_failed", "failed", "stopped", "quota_blocked")
+            ]
+            if failed_pl:
+                return make(
+                    "recover_failed_decompose_planner",
+                    reason=(
+                        f"Topic planner(s) need recovery: {', '.join(pid for pid, _ in failed_pl)} "
+                        "(retry, recover, or proceed with `decompose apply --allow-partial`)."
+                    ),
+                    blockers=[f"planner:{pid}:{st}" for pid, st in failed_pl],
+                    allowed_transitions=["decompose_running", "decompose_done", "stage1_running", "stopped", "aborted"],
+                )
+
+            if stage_now == "stage0_planned":
+                return make(
+                    "ready_for_decompose_prepare",
+                    reason="Distributed research run initialized; run `decompose prepare` to pass the Stage 0 question to every model family's planner worker.",
+                    allowed_transitions=["decompose_prepared", "stopped", "aborted"],
+                )
+
+            pending_ext_pl = [
+                (pid, p)
+                for pid, p in unvalidated_planners
+                if (not p.get("is_host")) and str(p.get("status") or "").lower() == "pending"
+            ]
+            if pending_ext_pl:
+                with_rec = [
+                    pid for pid, _ in pending_ext_pl
+                    if _has_pending_receipt(file_flags, f"pending_receipt:planner:{pid}", None)
+                ]
+                if with_rec:
+                    return make(
+                        "ingest_pending_receipts",
+                        reason=(
+                            f"Un-ingested decompose receipt(s) exist on disk for {', '.join(with_rec)}; "
+                            "run `run ingest-receipts --stage decompose` before relaunching."
+                        ),
+                        blockers=[f"planner:{pid}:unrecorded_receipt" for pid in with_rec],
+                        allowed_transitions=["decompose_running", "stage1_running", "stopped", "aborted"],
+                    )
+                pids = [pid for pid, _ in pending_ext_pl]
+                return make(
+                    "launch_prepared_decompose",
+                    reason=f"Prepared family topic planner(s) awaiting worker launch: {', '.join(pids)}.",
+                    blockers=[f"planner:{pid}:pending" for pid in pids],
+                    allowed_transitions=["decompose_running", "stage1_running", "stopped", "aborted"],
+                )
+
+            # Bound pending Stage 1 slots (whose owning family planner has already been validated)
+            bound_pending_slots = [
+                (sid, s)
+                for sid, s in active_slots_items
+                if (not s.get("is_host"))
+                and str(s.get("status") or "").lower() == "pending"
+                and _slot_planner_ready(state, s)[0]
+            ]
+            sl_with_rec = [
+                sid for sid, _ in bound_pending_slots
+                if _has_pending_receipt(file_flags, f"pending_receipt:slot:{sid}", None)
+            ]
+            if sl_with_rec:
+                return make(
+                    "ingest_pending_receipts",
+                    reason=(
+                        f"Un-ingested Stage 1 receipt(s) exist on disk for {', '.join(sl_with_rec)}; "
+                        f"run `run ingest-receipts --stage stage1 --slots {','.join(sl_with_rec)}` before relaunching."
+                    ),
+                    blockers=[f"slot:{sid}:unrecorded_receipt" for sid in sl_with_rec],
+                    allowed_transitions=["stage1_running", "stopped", "aborted"],
+                )
+
+            # Immediately advance any family whose topic planner JSON has landed on disk (no global barrier!)
+            ready_to_apply_pl = [
+                (pid, p)
+                for pid, p in unvalidated_planners
+                if _path_nonempty(p.get("output_path"), file_flags)
+            ]
+            if ready_to_apply_pl:
+                ready_pids = [pid for pid, _ in ready_to_apply_pl]
+                still_waiting = [pid for pid, _ in unvalidated_planners if pid not in set(ready_pids)]
+                if still_waiting:
+                    reason_apply = (
+                        f"Family planner output(s) ready to apply: {', '.join(ready_pids)} "
+                        f"(still running: {', '.join(still_waiting)}); run `decompose apply` now to bind and launch ready family workflow(s) without waiting."
+                    )
+                else:
+                    reason_apply = (
+                        "All active family planners have written topic JSON outputs; "
+                        "run `decompose apply` to validate and bind Stage 1 slots."
+                    )
+                return make(
+                    "ready_for_decompose_apply",
+                    reason=reason_apply,
+                    allowed_transitions=["decompose_running", "decompose_done", "stage1_running", "stopped", "aborted"],
+                )
+
+            # Immediately prepare & launch Stage 1 workers for any family whose planner is already validated
+            launchable_bound_slots = [
+                (sid, s)
+                for sid, s in bound_pending_slots
+                if not (file_flags and file_flags.get(f"pending_artifact:slot:{sid}"))
+            ]
+            bound_need_brief = [
+                sid for sid, s in launchable_bound_slots
+                if not _path_nonempty(s.get("brief_path"), file_flags)
+            ]
+            if bound_need_brief:
+                wait_note = (
+                    f" (sibling planner(s) still running: {', '.join(pid for pid, _ in unvalidated_planners)})"
+                    if unvalidated_planners
+                    else ""
+                )
+                return make(
+                    "ready_for_stage1_prepare",
+                    reason=(
+                        f"Family topics are bound for Stage 1 slot(s) {', '.join(bound_need_brief)}{wait_note}; "
+                        "run `stage1 prepare --only-pending` to render lower-tier briefs and launch commands immediately."
+                    ),
+                    allowed_transitions=["stage1_running", "stopped", "aborted"],
+                )
+
+            bound_prepared = [
+                sid for sid, s in launchable_bound_slots
+                if _path_nonempty(s.get("brief_path"), file_flags)
+            ]
+            if bound_prepared:
+                wait_note = (
+                    f" (sibling planner(s) still running: {', '.join(pid for pid, _ in unvalidated_planners)})"
+                    if unvalidated_planners
+                    else ""
+                )
+                return make(
+                    "launch_prepared_stage1",
+                    reason=(
+                        f"Prepared Stage 1 slot(s) awaiting worker launch: {', '.join(bound_prepared)}{wait_note}."
+                    ),
+                    blockers=[f"slot:{sid}:pending" for sid in bound_prepared],
+                    allowed_transitions=["stage1_running", "stopped", "aborted"],
+                )
+
+            overdue_early = [str(x) for x in (status_snapshot.get("overdue_slots") or []) if str(x)]
+            if overdue_early:
+                return make(
+                    "inspect_overdue_slots_side_effects",
+                    reason=f"Dispatched slot(s) exceeded stuck_after_sec budget: {', '.join(overdue_early)}.",
+                    blockers=[f"slot:{sid}:overdue" for sid in overdue_early],
+                    allowed_transitions=["stage1_running", "stage2_prepared", "synthesizing", "stopped", "aborted"],
+                )
+
+            if unvalidated_planners:
+                missing_host = [pid for pid, p in unvalidated_planners if p.get("is_host")]
+                missing_ext = [pid for pid, p in unvalidated_planners if not p.get("is_host")]
+                if missing_host and not missing_ext:
+                    return make(
+                        "author_host_decompose_topics",
+                        reason=f"Host family planner awaiting blind topic JSON output: {', '.join(missing_host)}.",
+                        blockers=[f"planner:{pid}:missing_output" for pid in missing_host],
+                        allowed_transitions=["decompose_done", "stage1_running", "stopped", "aborted"],
+                    )
+                dispatched_s1 = [
+                    sid for sid, s in active_slots_items
+                    if str(s.get("status") or "").lower() == "dispatched"
+                ]
+                if dispatched_s1:
+                    return make(
+                        "wait_for_active_workers",
+                        reason=(
+                            f"Waiting for active family pipeline(s) -- planner(s): {', '.join(pid for pid, _ in unvalidated_planners)}; "
+                            f"Stage 1 slot(s): {', '.join(dispatched_s1)}."
+                        ),
+                        blockers=(
+                            [f"planner:{pid}:waiting" for pid, _ in unvalidated_planners]
+                            + [f"slot:{sid}:in_flight" for sid in dispatched_s1]
+                        ),
+                        allowed_transitions=["decompose_running", "decompose_done", "stage1_running", "stopped", "aborted"],
+                    )
+                return make(
+                    "wait_for_decompose_planners",
+                    reason=f"Waiting for family topic planner output(s): {', '.join(pid for pid, _ in unvalidated_planners)}.",
+                    blockers=[f"planner:{pid}:waiting" for pid, _ in unvalidated_planners],
+                    allowed_transitions=["decompose_running", "decompose_done", "stage1_running", "stopped", "aborted"],
+                )
 
     raw_slots = status_snapshot.get("slots")
     if isinstance(raw_slots, list):
@@ -6190,6 +7143,14 @@ def compute_next_action(
         for s in active_slots
         if str(s.get("status") or "").lower() in ("dispatched", "pending")
     ]
+    if stage_now == "decompose_done" and active_slots and all(
+        str(s.get("status") or "").lower() == "pending" for s in active_slots
+    ):
+        return make(
+            "ready_for_stage1_prepare",
+            reason="Family topics are bound to Stage 1 slots; run `stage1 prepare` to render lower-tier research briefs and launch commands.",
+            allowed_transitions=["stage1_running", "stopped", "aborted"],
+        )
     if in_flight:
         return make(
             "wait_for_active_workers",
@@ -6308,6 +7269,9 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
             "slot_id": sid,
             "status": entry.get("status"),
             "author_family": entry.get("author_family"),
+            "planned_by_family": entry.get("planned_by_family"),
+            "planner_id": entry.get("planner_id"),
+            "lens_bound": isinstance(entry.get("lens"), dict) and bool(str(entry["lens"].get("question") or "").strip()),
             "is_host": bool(entry.get("is_host")),
             "blind": bool(entry.get("blind", True)),
             "task_id": entry.get("task_id"),
@@ -6346,21 +7310,63 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
     active_count = len(active_slots)
 
     stage_now = str(state.get("stage") or "stage0_planned")
+    file_flags = _collect_file_flags(state, run_dir)
     snapshot_for_next = {
         "slots": slots_out,
         "overdue_slots": overdue_slots,
         "quorum_met": quorum_met,
-        "_file_flags": _collect_file_flags(state, run_dir),
+        "_file_flags": file_flags,
     }
     next_info = compute_next_action(state, snapshot_for_next)
     next_rec = next_info["action"]
 
+    planners_out: list[dict[str, Any]] = []
+    for pid, p_entry in sorted((state.get("planners") or {}).items()):
+        if not isinstance(p_entry, dict):
+            continue
+        out_exists = _path_nonempty(p_entry.get("output_path"), file_flags)
+        p_status_low = str(p_entry.get("status") or "pending").lower()
+        p_disp_dt = _parse_iso_utc(p_entry.get("dispatched_at"))
+        p_elapsed = max(0, int((clock - p_disp_dt).total_seconds())) if p_disp_dt else None
+        p_overdue = bool(
+            p_status_low == "dispatched"
+            and not out_exists
+            and not p_entry.get("validated")
+            and p_elapsed is not None
+            and p_elapsed > default_stuck
+        )
+        planners_out.append({
+            "planner_id": pid,
+            "family": p_entry.get("family"),
+            "is_host": bool(p_entry.get("is_host")),
+            "status": p_entry.get("status"),
+            "slot_ids": list(p_entry.get("slot_ids") or []),
+            "topic_count": int(p_entry.get("topic_count") or len(p_entry.get("slot_ids") or [])),
+            "task_id": p_entry.get("task_id"),
+            "dispatch_id": p_entry.get("dispatch_id"),
+            "dispatched_at": p_entry.get("dispatched_at"),
+            "elapsed_sec": p_elapsed,
+            "overdue": p_overdue,
+            "brief_path": p_entry.get("brief_path"),
+            "output_path": p_entry.get("output_path"),
+            "output_exists": out_exists,
+            "validated": bool(p_entry.get("validated")),
+            "last_error": p_entry.get("last_error"),
+            "failed_stage": p_entry.get("failed_stage"),
+            "retry_request": p_entry.get("retry_request"),
+            "next_action": p_entry.get("next_action"),
+            "note": p_entry.get("note"),
+        })
+
     overdue_note = f"; overdue={','.join(overdue_slots)}" if overdue_slots else ""
+    active_pl_cnt = sum(1 for p in planners_out if str(p.get("status") or "").lower() != "dropped")
+    valid_pl_cnt = sum(1 for p in planners_out if p.get("validated") and str(p.get("status") or "").lower() != "dropped")
+    pl_note = f"; planners={valid_pl_cnt}/{active_pl_cnt}" if active_pl_cnt and valid_pl_cnt < active_pl_cnt else ""
     summary = (
         f"Council {stage_now}: {ready_memos}/{active_count} eligible memos on disk "
-        f"({len(ready_families)} families; quorum={'met' if quorum_met else 'not met'}{overdue_note})"
+        f"({len(ready_families)} families; quorum={'met' if quorum_met else 'not met'}{pl_note}{overdue_note})"
     )
-    return {
+    out_status: dict[str, Any] = {
         "run_id": state.get("run_id"),
         "run_dir": state.get("run_dir"),
         "orca_run_id": state.get("orca_run_id"),
@@ -6392,6 +7398,9 @@ def inspect_run_status(run_dir: Path, *, now_utc: datetime | None = None) -> dic
         "next_action_detail": next_info,
         "comment_summary": summary,
     }
+    if planners_out:
+        out_status["planners"] = planners_out
+    return out_status
 
 
 def _build_review_plan_for_active_slots(
@@ -6653,6 +7662,11 @@ def replan_run(
         and isinstance(state["audit"].get("auditor_seat"), dict)
         else None
     )
+    plan_planners = (
+        (plan.get("decomposition") or {}).get("planners")
+        if isinstance(plan.get("decomposition"), dict)
+        else None
+    )
     refreshed_plan_budget = _compute_plan_budget(
         active_slots,
         review_plan,
@@ -6660,6 +7674,7 @@ def replan_run(
         recommend_brief_audit=recommend_audit,
         max_extra_dispatches=prev_optional_reserve,
         audit_seat=prev_audit_seat,
+        planners=plan_planners if isinstance(plan_planners, list) else None,
     )
     merged_reserved_targets: list[str] = list(consumed_targets)
     for tkey in refreshed_plan_budget["reserved_targets"]:
@@ -6727,7 +7742,20 @@ def replan_run(
             for entry in slots_map.values()
             if isinstance(entry, dict) and str(entry.get("status") or "").lower() != "dropped"
         )
-        state["stage"] = "stage1_running" if has_stage1_progress else "stage0_planned"
+        active_pl = [
+            p for p in (state.get("planners") or {}).values()
+            if isinstance(p, dict) and str(p.get("status") or "").lower() != "dropped"
+        ]
+        if _is_distributed_run(state) and active_pl and all(p.get("validated") for p in active_pl):
+            fallback_stage = "decompose_done"
+        elif _is_distributed_run(state) and any(
+            p.get("validated") or str(p.get("status") or "").lower() == "dispatched"
+            for p in active_pl
+        ):
+            fallback_stage = "decompose_running"
+        else:
+            fallback_stage = "stage0_planned"
+        state["stage"] = "stage1_running" if has_stage1_progress else fallback_stage
     state["frozen_stage1"] = {}
     state["frozen_stage1_plan_revision"] = None
     state["label_map"] = {}
@@ -6992,7 +8020,7 @@ def _check_pending_disk_blocker(
     if receipt_out.exists() and not _receipt_belongs_to_archived_dispatch(receipt_out, archived_dids or set()):
         ingest_hint = (
             f"council.py run ingest-receipts --run-dir <run_dir> --stage {stage}"
-            + (f" --slots {target_label}" if stage == "stage1" else "")
+            + (f" --slots {target_label}" if stage in ("stage1", "decompose") else "")
         )
         return (
             "unrecorded_receipt",
@@ -7050,7 +8078,208 @@ def _stage1_slot_command_item(
     return item
 
 
-def prepare_stage1_briefs(
+def _is_distributed_run(state: dict[str, Any]) -> bool:
+    plan = state.get("plan")
+    if isinstance(plan, dict):
+        decomp = plan.get("decomposition")
+        if isinstance(decomp, dict) and decomp.get("mode") == "distributed":
+            return True
+    return bool(state.get("planners"))
+
+
+def _slot_planner_ready(
+    state: dict[str, Any],
+    slot_entry: dict[str, Any],
+) -> tuple[bool, str | None, str | None]:
+    """Return (ready, planner_id, planner_status) for a Stage 1 slot in distributed runs."""
+    if not _is_distributed_run(state):
+        return True, None, None
+    planners = state.get("planners") if isinstance(state.get("planners"), dict) else {}
+    pid = slot_entry.get("planner_id")
+    if not pid and slot_entry.get("planned_by_family"):
+        cand = f"planner-{slot_entry['planned_by_family']}"
+        if cand in planners:
+            pid = cand
+    p_entry = planners.get(pid) if (pid and isinstance(planners.get(pid), dict)) else None
+    has_lens = (
+        isinstance(slot_entry.get("lens"), dict)
+        and bool(str(slot_entry["lens"].get("question") or "").strip())
+    )
+    if p_entry is not None:
+        p_status = str(p_entry.get("status") or "pending").lower()
+        return bool(p_entry.get("validated")) and has_lens, str(pid), p_status
+    return has_lens, (str(pid) if pid else None), None
+
+
+def _resolve_planner_filter(
+    planners: dict[str, Any],
+    raw_filters: list[str] | None,
+) -> set[str] | None:
+    """Resolve optional planner IDs or vendor family names into canonical planner_id keys."""
+    if not raw_filters:
+        return None
+    tokens: list[str] = []
+    for raw in raw_filters:
+        for tok in str(raw).split(","):
+            cleaned = tok.strip()
+            if cleaned:
+                tokens.append(cleaned)
+    if not tokens:
+        return None
+    matched: set[str] = set()
+    by_family = {
+        str(p.get("family") or "").lower(): pid
+        for pid, p in planners.items()
+        if isinstance(p, dict) and p.get("family")
+    }
+    for tok in tokens:
+        if tok in planners:
+            matched.add(tok)
+            continue
+        low = tok.lower()
+        fam = FAMILY_ALIASES.get(low, low)
+        if fam in by_family:
+            matched.add(by_family[fam])
+            continue
+        cand_pid = f"planner-{fam}"
+        if cand_pid in planners:
+            matched.add(cand_pid)
+            continue
+        raise CouncilError(
+            f"Unknown planner/family '{tok}' (available: {', '.join(sorted(planners.keys()))})."
+        )
+    return matched
+
+
+def _render_decompose_brief_text(
+    run_dir: Path,
+    state: dict[str, Any],
+    pid: str,
+    entry: dict[str, Any],
+    *,
+    date_str: str,
+) -> tuple[str, str]:
+    plan = state.get("plan") or {}
+    rigor = plan.get("rigor") or {}
+    depth = str(plan.get("depth") or "standard")
+    topology = str(plan.get("topology") or "hybrid")
+    freshness = str(plan.get("freshness") or "recent")
+    brief_spec = plan.get("brief_spec") if isinstance(plan.get("brief_spec"), dict) else {}
+    question = str(state.get("question") or brief_spec.get("question") or state.get("topic") or "").strip()
+    constraints = brief_spec.get("constraints") if isinstance(brief_spec.get("constraints"), list) else []
+    assumptions = brief_spec.get("assumptions") if isinstance(brief_spec.get("assumptions"), list) else []
+    shared_questions = brief_spec.get("shared_questions") if isinstance(brief_spec.get("shared_questions"), list) else []
+    predicate = brief_spec.get("decision_predicate") or rigor.get("decision_predicate")
+    topic_count = int(entry.get("topic_count") or len(entry.get("slot_ids") or []) or 1)
+    slot_ids = list(entry.get("slot_ids") or [])
+    output_path = str(Path(entry["output_path"]).resolve())
+    schema_json = json.dumps(schema_template("planner-topics"), indent=2, ensure_ascii=False)
+
+    lines: list[str] = [
+        f"# Council Research Topic Decomposition Brief ({pid})",
+        "",
+        f"- **As-of date:** {date_str}",
+        f"- **Topology / Depth / Freshness:** `{topology}` / `{depth}` / `{freshness}`",
+        f"- **Topics required:** exactly **{topic_count}** distinct research topic(s) for slot(s): {', '.join(slot_ids) or 'assigned slots'}",
+        "",
+        "## Clean Research Question",
+        question,
+        "",
+    ]
+    if constraints:
+        lines.append("## Constraints")
+        lines.extend(f"- {c}" for c in constraints)
+        lines.append("")
+    if assumptions:
+        lines.append("## Working Assumptions (Default Context)")
+        lines.extend(f"- {a}" for a in assumptions)
+        lines.append("")
+    if predicate:
+        lines.append("## Decision Predicate")
+        if isinstance(predicate, dict):
+            for k, v in predicate.items():
+                lines.append(f"- **{k}:** {v}")
+        else:
+            lines.append(str(predicate))
+        lines.append("")
+    if shared_questions:
+        lines.append("## Shared Decision Questions (Context -- Researchers Will Answer All of These)")
+        for idx, sq in enumerate(shared_questions, start=1):
+            sq_text = str(sq).strip()
+            if not re.match(r"^Q\d+\b", sq_text, flags=re.IGNORECASE):
+                sq_text = f"Q{idx}: {sq_text}"
+            lines.append(f"- {sq_text}")
+        lines.append("")
+
+    lines.extend([
+        "## Your Task (Blind Topic Planning)",
+        f"Independently break the clean question above into **exactly {topic_count} mutually distinct, high-leverage research topics** that will drive your model family's independent Stage 1 research workers immediately once you finish.",
+        "1. Think from first principles -- you are intentionally blind to other families' decompositions so the council gets genuinely diverse framing.",
+        "2. Apply the **Deletion Test** across your own topics: each topic must uncover a decision-changing angle that none of your other topics covers.",
+        "3. Scope each topic concretely (clear `question`, `sources`, `method`, and `exclusions`) so a focused, fast lower-tier researcher can investigate it thoroughly without drifting.",
+        "4. Use short, unique kebab-case `id` slugs (for example `real-yield-regime`, `sovereign-demand-risk`).",
+        "5. Do NOT answer the research question yourself; only generate the structured research topics JSON.",
+        "",
+        "## Required JSON Output Schema",
+        "```json",
+        schema_json,
+        "```",
+        "",
+        "## Worker Execution & File-First Transport Rules",
+        f"1. Write ONLY valid JSON matching the schema above (with **exactly {topic_count}** item(s) in `topics`) to the exact path: `{output_path}`",
+        "2. **Write the file BEFORE reporting completion.** Then send `worker_done` using your preamble's `--task-id` and `--dispatch-id` with `--outcome succeeded --report-path "
+        + f"{output_path}`.",
+        f"3. Do NOT call interactive user-question tools, do NOT spawn nested workers, and do NOT modify any project files outside `{run_dir}`.",
+        "",
+    ])
+    return "\n".join(lines), output_path
+
+
+def _decompose_planner_command_item(
+    *,
+    decompose_dir: Path,
+    pid: str,
+    entry: dict[str, Any],
+    brief_path: Path,
+    output_path: str,
+    orca_bin: str,
+    orca_run_id: str | None,
+    keep_open: bool,
+) -> dict[str, Any]:
+    is_host = bool(entry.get("is_host"))
+    seat = entry.get("seat")
+    wflags = _seat_worker_flags(seat)
+    item: dict[str, Any] = {
+        "kind": "decompose",
+        "id": pid,
+        "planner_id": pid,
+        "family": entry.get("family"),
+        "is_host": is_host,
+        "slot_ids": list(entry.get("slot_ids") or []),
+        "topic_count": int(entry.get("topic_count") or len(entry.get("slot_ids") or [])),
+        "brief_path": str(brief_path),
+        "output_path": output_path,
+        "worker_flags": wflags,
+    }
+    if not is_host:
+        out_file = str((decompose_dir / "receipts" / f"{pid}.out").resolve())
+        err_file = str((decompose_dir / "receipts" / f"{pid}.err").resolve())
+        item["command"] = _build_worker_start_cmd(
+            orca_bin=orca_bin,
+            orca_run_id=orca_run_id,
+            spec_file=brief_path,
+            task_title=f"Council Topic Decompose ({entry.get('family') or pid})",
+            worker_flags=wflags,
+            out_file=out_file,
+            err_file=err_file,
+            keep_open=keep_open,
+        )
+        item["receipt_out"] = out_file
+        item["receipt_err"] = err_file
+    return item
+
+
+def prepare_decompose_briefs(
     run_dir: Path,
     *,
     as_of: str | None = None,
@@ -7058,12 +8287,482 @@ def prepare_stage1_briefs(
     orca_cli: str | None = None,
     only_pending: bool = False,
 ) -> dict[str, Any]:
-    """Deterministically generate Stage 1 blind brief files and parallel launch commands from state.json."""
+    """Render blind clean-question decomposition briefs for every active family planner."""
+    state = load_run_state(run_dir)
+    _assert_not_terminal(state, "decompose prepare")
+    if not _is_distributed_run(state):
+        raise CouncilError(
+            "Run is not configured for distributed decomposition (plan.decomposition.mode != 'distributed')."
+        )
+    planners = state.get("planners")
+    if not isinstance(planners, dict) or not planners:
+        raise CouncilError("Run state has no distributed family planners.")
+
+    date_str = as_of or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    orca_bin = orca_cli or "ORCA"
+    orca_run_id = state.get("orca_run_id")
+    decompose_dir = (run_dir / "decompose").resolve()
+    (decompose_dir / "receipts").mkdir(parents=True, exist_ok=True)
+
+    briefs_out: list[dict[str, Any]] = []
+    worker_cmds: list[dict[str, Any]] = []
+    reused_planners: list[str] = []
+    blocked_planners: list[dict[str, str]] = []
+
+    for pid, entry in sorted(planners.items()):
+        if not isinstance(entry, dict):
+            continue
+        st = str(entry.get("status") or "pending").lower()
+        if st == "dropped":
+            continue
+        if only_pending:
+            if st in ("succeeded", "completed") or entry.get("validated"):
+                reused_planners.append(pid)
+                continue
+            if st != "pending":
+                continue
+            if not entry.get("is_host"):
+                out_rec_path = (decompose_dir / "receipts" / f"{pid}.out").resolve()
+                out_art = Path(entry["output_path"]).resolve() if entry.get("output_path") else None
+                disk_blocker = _check_pending_disk_blocker(
+                    receipt_out=out_rec_path,
+                    output_path=out_art,
+                    stage="decompose",
+                    target_label=pid,
+                )
+                if disk_blocker is not None:
+                    b_status, b_action = disk_blocker
+                    blocked_planners.append({
+                        "planner_id": pid,
+                        "status": b_status,
+                        "required_action": b_action,
+                    })
+                    continue
+
+        brief_path = (
+            Path(entry["brief_path"]).resolve()
+            if entry.get("brief_path")
+            else (decompose_dir / f"brief-{pid}.md").resolve()
+        )
+        rendered, output_path = _render_decompose_brief_text(
+            run_dir, state, pid, entry, date_str=date_str
+        )
+        _write_text_atomic(brief_path, rendered)
+        entry["brief_path"] = str(brief_path)
+        entry["output_path"] = output_path
+        entry["updated_at"] = now_iso()
+
+        item = _decompose_planner_command_item(
+            decompose_dir=decompose_dir,
+            pid=pid,
+            entry=entry,
+            brief_path=brief_path,
+            output_path=output_path,
+            orca_bin=orca_bin,
+            orca_run_id=orca_run_id,
+            keep_open=keep_open,
+        )
+        if not item["is_host"]:
+            worker_cmds.append(item)
+        briefs_out.append(item)
+
+    batches = [
+        worker_cmds[i : i + MAX_CONCURRENT_STARTS]
+        for i in range(0, len(worker_cmds), MAX_CONCURRENT_STARTS)
+    ]
+    _advance_stage(state, "decompose_prepared")
+    _bump_state_revision(state)
+    save_json_atomic(run_state_path(run_dir), state)
+    append_decision_log(
+        run_dir,
+        phase="decompose_prepare",
+        decision=f"Prepared {len(briefs_out)} family topic decomposition brief(s) ({len(worker_cmds)} external worker(s))",
+        why="Each family's flagship model independently generates research topics from the host's clean question",
+        evidence="decompose/",
+        result="ready_to_launch",
+    )
+    out: dict[str, Any] = {
+        "run_id": state.get("run_id"),
+        "orca_run_id": orca_run_id,
+        "stage": state["stage"],
+        "state_revision": state["state_revision"],
+        "briefs": briefs_out,
+        "worker_batches": [[w["planner_id"] for w in b] for b in batches],
+    }
+    if only_pending:
+        out["reused_planners"] = reused_planners
+        out["blocked_planners"] = blocked_planners
+    return out
+
+
+def apply_decompose_topics(
+    run_dir: Path,
+    *,
+    allow_partial: bool = False,
+    planners_filter: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate ready family planner JSON(s) and bind each family's topics to its own Stage 1 slots.
+
+    Supports incremental per-family pipelining (no global Stage 0.5 barrier): by default, every
+    unvalidated active planner with a non-empty output file on disk is validated and bound
+    immediately while sibling planners continue running in parallel. Pass `planners_filter` to
+    require specific planner(s), or `allow_partial=True` to drop missing/failed planners' slots.
+    """
+    state = load_run_state(run_dir)
+    _assert_not_terminal(state, "decompose apply")
+    if not _is_distributed_run(state):
+        raise CouncilError(
+            "Run is not configured for distributed decomposition (plan.decomposition.mode != 'distributed')."
+        )
+    planners = state.get("planners")
+    if not isinstance(planners, dict) or not planners:
+        raise CouncilError("Run state has no distributed family planners.")
+
+    plan = state.get("plan")
+    if not isinstance(plan, dict):
+        raise CouncilError("Run state has no persisted plan.")
+    slots_state = state.get("slots") or {}
+    plan_slots_by_id = {
+        str(sl["slot_id"]): sl
+        for sl in (plan.get("slots") or [])
+        if isinstance(sl, dict) and sl.get("slot_id")
+    }
+
+    target_pids = _resolve_planner_filter(planners, planners_filter)
+    validated_by_planner: dict[str, dict[str, Any]] = {}
+    already_validated_planners: list[str] = []
+    pending_planners: list[str] = []
+    skipped_planners: list[dict[str, str]] = []
+    warnings: list[str] = []
+
+    for pid, p_entry in sorted(planners.items()):
+        if not isinstance(p_entry, dict):
+            continue
+        p_status = str(p_entry.get("status") or "pending").lower()
+        fam = str(p_entry.get("family") or pid)
+        expected_count = int(p_entry.get("topic_count") or len(p_entry.get("slot_ids") or []))
+        out_path = Path(str(p_entry.get("output_path") or (run_dir / "decompose" / f"topics-{pid}.json")))
+
+        if p_status == "dropped":
+            skipped_planners.append({"planner_id": pid, "reason": "dropped"})
+            continue
+        if p_entry.get("validated"):
+            already_validated_planners.append(pid)
+            continue
+
+        is_targeted = target_pids is None or pid in target_pids
+        if not is_targeted:
+            pending_planners.append(pid)
+            continue
+
+        if target_pids is None and p_status in INELIGIBLE_SLOT_STATUSES:
+            if allow_partial:
+                skipped_planners.append({"planner_id": pid, "reason": f"ineligible status ({p_status})"})
+            else:
+                pending_planners.append(pid)
+            continue
+
+        has_output = out_path.is_file() and out_path.stat().st_size > 0
+        if not has_output:
+            if allow_partial:
+                skipped_planners.append({"planner_id": pid, "reason": f"missing output ({p_status})"})
+                continue
+            if target_pids is not None:
+                raise CouncilError(
+                    f"Planner '{pid}' ({fam}) output not found or empty at {out_path} (status={p_status})."
+                )
+            pending_planners.append(pid)
+            continue
+
+        try:
+            raw_text = out_path.read_text(encoding="utf-8")
+            parsed = extract_json_payload(raw_text)
+            validated = validate_planner_topics_obj(parsed, expected_count=expected_count, family=fam)
+        except (OSError, ValueError, CouncilError) as exc:
+            if allow_partial:
+                skipped_planners.append({"planner_id": pid, "reason": str(exc)})
+                continue
+            raise CouncilError(f"Invalid topics output from planner '{pid}' ({out_path}): {exc}") from exc
+
+        validated_by_planner[pid] = validated
+
+    if not validated_by_planner:
+        if allow_partial and already_validated_planners:
+            pass
+        elif already_validated_planners and not pending_planners:
+            # Idempotent re-apply when every active planner is already validated
+            all_done_now = True
+            _advance_stage(state, "decompose_done")
+            save_json_atomic(run_state_path(run_dir), state)
+            return {
+                "run_id": state.get("run_id"),
+                "stage": state["stage"],
+                "state_revision": int(state.get("state_revision") or 1),
+                "applied_planners": [],
+                "already_validated_planners": already_validated_planners,
+                "pending_planners": [],
+                "all_planners_applied": all_done_now,
+                "bound_slots": [],
+                "ready_stage1_slots": [],
+                "skipped_planners": skipped_planners,
+                "dropped_slots": [],
+                "warnings": warnings,
+            }
+        else:
+            waiting_msg = (
+                f" (still waiting on: {', '.join(pending_planners)})" if pending_planners else ""
+            )
+            raise CouncilError(f"No ready planner topic outputs were found to apply{waiting_msg}.")
+
+    # Preserve already-bound global lens IDs so incremental applies never mutate launched slots
+    used_global_ids: set[str] = set()
+    for sl_entry in slots_state.values():
+        if isinstance(sl_entry, dict) and isinstance(sl_entry.get("lens"), dict):
+            existing_lid = str(sl_entry["lens"].get("id") or "").strip()
+            if existing_lid:
+                used_global_ids.add(existing_lid)
+
+    # Detect cross-family duplicate topic IDs within this batch AND against prior bound slots
+    raw_id_counts: dict[str, int] = {}
+    for validated in validated_by_planner.values():
+        for topic in validated["topics"]:
+            tid = topic["id"]
+            raw_id_counts[tid] = raw_id_counts.get(tid, 0) + 1
+
+    bound_slots: list[dict[str, Any]] = []
+    suggested_shared_questions: list[str] = []
+
+    for pid, validated in validated_by_planner.items():
+        p_entry = planners[pid]
+        fam = str(p_entry.get("family") or pid)
+        p_seat = p_entry.get("seat") if isinstance(p_entry.get("seat"), dict) else {}
+        p_model = f"{p_seat.get('agent')}/{p_seat.get('model')}" if p_seat.get("agent") else fam
+        slot_ids = list(p_entry.get("slot_ids") or [])
+        if len(slot_ids) != len(validated["topics"]):
+            raise CouncilError(
+                f"Planner '{pid}' owns {len(slot_ids)} slot(s) but produced {len(validated['topics'])} topic(s)."
+            )
+
+        bound_topics_for_planner: list[dict[str, Any]] = []
+        for sid, topic in zip(slot_ids, validated["topics"]):
+            if sid not in slots_state:
+                raise CouncilError(f"Planner '{pid}' references unknown slot '{sid}'.")
+            base_id = topic["id"]
+            if raw_id_counts.get(base_id, 0) > 1 or base_id in used_global_ids:
+                final_id = f"{fam}-{base_id}"
+            else:
+                final_id = base_id
+            suffix_n = 2
+            while final_id in used_global_ids:
+                final_id = f"{fam}-{base_id}-{suffix_n}"
+                suffix_n += 1
+            used_global_ids.add(final_id)
+
+            lens_obj = dict(topic)
+            lens_obj["id"] = final_id
+            lens_obj["planned_by_family"] = fam
+            lens_obj["planned_by_model"] = p_model
+            if final_id != base_id:
+                lens_obj["original_id"] = base_id
+
+            # Apply optional per-lens effort override (clamped downward to slot seat's supported efforts)
+            sl_entry = slots_state[sid]
+            lens_eff = lens_obj.get("effort")
+            if lens_eff and not sl_entry.get("is_host") and isinstance(sl_entry.get("seat"), dict):
+                seat_copy = dict(sl_entry["seat"])
+                supported = list(seat_copy.get("supported_efforts") or [])
+                if supported:
+                    resolved_eff, eff_status, eff_warn = pick_effort_detail(supported, lens_eff)
+                    if resolved_eff is not None:
+                        seat_copy["effort"] = resolved_eff
+                        seat_copy["configured_effort"] = lens_eff
+                        seat_copy["effort_source"] = (
+                            f"lens override ({lens_eff})"
+                            if eff_status == "exact"
+                            else f"lens override (clamped from {lens_eff} to {resolved_eff})"
+                        )
+                        seat_copy["worker_flags"] = format_worker_flags(seat_copy)
+                        sl_entry["seat"] = seat_copy
+                        if sid in plan_slots_by_id:
+                            plan_slots_by_id[sid]["seat"] = seat_copy
+                    elif eff_warn:
+                        warnings.append(f"{sid}:{final_id}: {eff_warn}")
+
+            sl_entry["lens"] = lens_obj
+            sl_entry["planned_by_family"] = fam
+            sl_entry["planner_id"] = pid
+            sl_entry["updated_at"] = now_iso()
+            if sid in plan_slots_by_id:
+                plan_slots_by_id[sid]["lens"] = lens_obj
+            bound_topics_for_planner.append(lens_obj)
+            bound_slots.append({
+                "slot_id": sid,
+                "family": fam,
+                "planner_id": pid,
+                "lens_id": final_id,
+                "question": lens_obj["question"],
+                "research_seat": _seat_key(sl_entry.get("seat")),
+            })
+
+        p_entry["status"] = "succeeded"
+        p_entry["validated"] = True
+        p_entry["topics"] = bound_topics_for_planner
+        p_entry["updated_at"] = now_iso()
+
+        for sq in (validated.get("shared_questions") or []):
+            if sq not in suggested_shared_questions:
+                suggested_shared_questions.append(sq)
+
+    # If allow_partial skipped failed/missing planners, retire them and drop their un-planned slots
+    dropped_slots: list[str] = []
+    if allow_partial and skipped_planners:
+        skipped_pids = {s["planner_id"] for s in skipped_planners}
+        for pid in skipped_pids:
+            p_entry = planners.get(pid)
+            if not isinstance(p_entry, dict):
+                continue
+            prev_st = str(p_entry.get("status") or "pending").lower()
+            if prev_st != "dropped":
+                p_entry["previous_status"] = prev_st
+                p_entry["status"] = "dropped"
+                p_entry["note"] = f"Retired during partial decompose apply (was '{prev_st}')."
+                p_entry["updated_at"] = now_iso()
+            for sid in (p_entry.get("slot_ids") or []):
+                if sid in slots_state and not slots_state[sid].get("lens"):
+                    slots_state[sid]["status"] = "dropped"
+                    slots_state[sid]["note"] = f"Dropped during partial decompose apply (planner '{pid}' skipped)."
+                    slots_state[sid]["updated_at"] = now_iso()
+                    dropped_slots.append(sid)
+        active_plan_slots = [
+            sl for sl in (plan.get("slots") or [])
+            if isinstance(sl, dict) and str((slots_state.get(sl.get("slot_id") or "") or {}).get("status") or "").lower() != "dropped"
+        ]
+        if active_plan_slots:
+            new_quorum, q_warns = _compute_plan_quorum(
+                active_plan_slots,
+                total_families=int(plan.get("total_families") or len(active_plan_slots)),
+                depth=str(plan.get("depth") or "standard"),
+            )
+            plan["quorum"] = new_quorum
+            warnings.extend(q_warns)
+
+    # Persist aggregated lenses into plan.brief_spec, plan.json, and stage0-brief.json
+    ordered_lenses = [
+        slots_state[sid]["lens"]
+        for sid in sorted(slots_state.keys())
+        if isinstance(slots_state[sid].get("lens"), dict)
+        and str(slots_state[sid].get("status") or "").lower() != "dropped"
+    ]
+    brief_spec = plan.setdefault("brief_spec", {})
+    brief_spec["lenses"] = ordered_lenses
+    if not brief_spec.get("shared_questions") and suggested_shared_questions:
+        brief_spec["shared_questions"] = [
+            (q if re.match(r"^Q\d+\b", q, flags=re.IGNORECASE) else f"Q{i}: {q}")
+            for i, q in enumerate(suggested_shared_questions[:3], start=1)
+        ]
+
+    plan_file = Path(str(state.get("plan_path") or (run_dir / "plan.json")))
+    save_json_atomic(plan_file, plan)
+    state["plan_path"] = str(plan_file.resolve())
+    bs_file = Path(str(state.get("brief_spec_path") or (run_dir / "stage0-brief.json")))
+    save_json_atomic(bs_file, brief_spec)
+    state["brief_spec_path"] = str(bs_file.resolve())
+
+    remaining_unvalidated = [
+        pid
+        for pid, p_entry in sorted(planners.items())
+        if isinstance(p_entry, dict)
+        and str(p_entry.get("status") or "").lower() != "dropped"
+        and not p_entry.get("validated")
+    ]
+    all_planners_applied = len(remaining_unvalidated) == 0
+    if all_planners_applied:
+        _advance_stage(state, "decompose_done")
+    else:
+        _advance_stage(state, "decompose_running")
+
+    _bump_state_revision(state)
+    save_json_atomic(run_state_path(run_dir), state)
+
+    fam_summary = ", ".join(
+        f"{planners[pid].get('family')}:{len(planners[pid].get('topics') or [])}"
+        for pid in sorted(validated_by_planner.keys())
+    )
+    res_tag = (
+        f"decompose_done{f' (dropped {len(dropped_slots)})' if dropped_slots else ''}"
+        if all_planners_applied
+        else f"pipelined_apply (waiting: {', '.join(remaining_unvalidated)})"
+    )
+    append_decision_log(
+        run_dir,
+        phase="decompose_apply",
+        decision=f"Bound {len(bound_slots)} family-generated topic(s) ({fam_summary or 'partial cleanup'})",
+        why="Each family's flagship topics bound independently to that family's lower-tier Stage 1 slots",
+        evidence="decompose/",
+        result=res_tag,
+    )
+    return {
+        "run_id": state.get("run_id"),
+        "stage": state["stage"],
+        "state_revision": state["state_revision"],
+        "applied_planners": sorted(validated_by_planner.keys()),
+        "already_validated_planners": already_validated_planners,
+        "pending_planners": remaining_unvalidated,
+        "all_planners_applied": all_planners_applied,
+        "bound_slots": bound_slots,
+        "ready_stage1_slots": [b["slot_id"] for b in bound_slots],
+        "skipped_planners": skipped_planners,
+        "dropped_slots": dropped_slots,
+        "warnings": warnings,
+    }
+
+
+def prepare_stage1_briefs(
+    run_dir: Path,
+    *,
+    as_of: str | None = None,
+    keep_open: bool = False,
+    orca_cli: str | None = None,
+    only_pending: bool = False,
+    slots_filter: list[str] | None = None,
+    family_filter: list[str] | None = None,
+    planner_filter: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministically generate Stage 1 blind brief files and parallel launch commands from state.json.
+
+    In distributed mode, supports per-family pipelining: slots whose owning family planner is
+    already validated can be prepared and launched immediately while sibling families' planners
+    are still running (unready slots are reported under `awaiting_planner_slots`).
+    """
     state = load_run_state(run_dir)
     _assert_not_terminal(state, "stage1 prepare")
     plan = state.get("plan")
     if not isinstance(plan, dict):
         raise CouncilError("Run state has no persisted plan.")
+
+    distributed = _is_distributed_run(state)
+    planners_map = state.get("planners") if isinstance(state.get("planners"), dict) else {}
+    allowed_slots_set = (
+        {s.strip() for raw in slots_filter for s in str(raw).split(",") if s.strip()}
+        if slots_filter
+        else None
+    )
+    allowed_fams_set = (
+        {
+            FAMILY_ALIASES.get(f.strip().lower(), f.strip().lower())
+            for raw in family_filter
+            for f in str(raw).split(",")
+            if f.strip()
+        }
+        if family_filter
+        else None
+    )
+    allowed_planners_set = (
+        _resolve_planner_filter(planners_map, planner_filter)
+        if planner_filter and planners_map
+        else None
+    )
+    explicit_filter = bool(allowed_slots_set or allowed_fams_set or allowed_planners_set)
 
     depth = str(plan.get("depth") or "standard")
     freshness = str(plan.get("freshness") or "recent")
@@ -7079,11 +8778,36 @@ def prepare_stage1_briefs(
     worker_cmds: list[dict[str, Any]] = []
     reused_slots: list[str] = []
     blocked_slots: list[dict[str, str]] = []
+    awaiting_planner_slots: list[dict[str, Any]] = []
 
     for sid, entry in sorted((state.get("slots") or {}).items()):
         st = str(entry.get("status") or "pending").lower()
         if st == "dropped":
             continue
+        if allowed_slots_set is not None and sid not in allowed_slots_set:
+            continue
+        slot_fam = str(entry.get("planned_by_family") or entry.get("author_family") or "").lower()
+        if allowed_fams_set is not None and slot_fam not in allowed_fams_set:
+            continue
+        if allowed_planners_set is not None and entry.get("planner_id") not in allowed_planners_set:
+            continue
+
+        if distributed:
+            pl_ready, pl_id, pl_status = _slot_planner_ready(state, entry)
+            if not pl_ready:
+                if explicit_filter:
+                    raise CouncilError(
+                        f"Slot '{sid}' belongs to planner '{pl_id or slot_fam}' (status='{pl_status or 'pending'}') "
+                        "whose topics have not been applied yet. Run `decompose apply` for that family first."
+                    )
+                awaiting_planner_slots.append({
+                    "slot_id": sid,
+                    "planner_id": pl_id,
+                    "family": entry.get("planned_by_family") or entry.get("author_family"),
+                    "planner_status": pl_status or "pending",
+                })
+                continue
+
         if only_pending:
             mpath = Path(entry["memo_path"]) if entry.get("memo_path") else None
             mval = (
@@ -7158,16 +8882,24 @@ def prepare_stage1_briefs(
             worker_cmds.append(item)
         briefs_out.append(item)
 
+    if distributed and not briefs_out and not reused_slots and not blocked_slots and awaiting_planner_slots:
+        stage_now = str(state.get("stage") or "stage0_planned")
+        raise CouncilError(
+            f"No family planner topics have been applied yet (current stage: '{stage_now}'). "
+            "Run `decompose prepare`, wait for at least one family planner, and run `decompose apply` before `stage1 prepare`."
+        )
+
     batches = [
         worker_cmds[i : i + MAX_CONCURRENT_STARTS]
         for i in range(0, len(worker_cmds), MAX_CONCURRENT_STARTS)
     ]
     _bump_state_revision(state)
     save_json_atomic(run_state_path(run_dir), state)
+    await_note = f", {len(awaiting_planner_slots)} awaiting planner" if awaiting_planner_slots else ""
     append_decision_log(
         run_dir,
         phase="stage1_prepare",
-        decision=f"Generated {len(briefs_out)} Stage 1 blind brief(s) ({len(worker_cmds)} worker(s), {len(batches)} batch(es))",
+        decision=f"Generated {len(briefs_out)} Stage 1 blind brief(s) ({len(worker_cmds)} worker(s), {len(batches)} batch(es){await_note})",
         why="Deterministic brief contract with exact memo paths and non-blocking worker rules",
         evidence="stage1/",
         result="ready_to_launch",
@@ -7177,8 +8909,11 @@ def prepare_stage1_briefs(
         "orca_run_id": orca_run_id,
         "state_revision": state["state_revision"],
         "briefs": briefs_out,
+        "ingest_slots": [w["slot_id"] for w in worker_cmds],
         "worker_batches": [[w["slot_id"] for w in b] for b in batches],
     }
+    if awaiting_planner_slots:
+        out["awaiting_planner_slots"] = awaiting_planner_slots
     if only_pending:
         out["reused_slots"] = reused_slots
         out["blocked_slots"] = blocked_slots
@@ -7219,7 +8954,84 @@ def resume_run(
     host_pending_slots: list[str] = []
     pending_external_slots: list[str] = []
     created_briefs: list[str] = []
+    decompose_commands: list[dict[str, Any]] = []
+    blocked_planners: list[dict[str, str]] = []
+    ready_to_apply_planners: list[str] = []
+    awaiting_planner_slots: list[dict[str, Any]] = []
     stage1_commands: list[dict[str, Any]] = []
+
+    distributed = _is_distributed_run(state)
+    if distributed and not stage1_frozen:
+        decompose_dir = (run_dir / "decompose").resolve()
+        for pid, p_entry in sorted((state.get("planners") or {}).items()):
+            if not isinstance(p_entry, dict):
+                continue
+            pst = str(p_entry.get("status") or "pending").lower()
+            if pst == "dropped" or pst in ("succeeded", "completed") or p_entry.get("validated"):
+                continue
+            if p_entry.get("is_host"):
+                continue
+            p_out_art = Path(str(p_entry["output_path"])).resolve() if p_entry.get("output_path") else None
+            if pst == "dispatched" and p_out_art is not None and _path_nonempty(str(p_out_art)):
+                ready_to_apply_planners.append(pid)
+                continue
+            if pst != "pending":
+                blocked_planners.append({
+                    "planner_id": pid,
+                    "status": pst,
+                    "required_action": BLOCKED_SLOT_ACTIONS.get(pst, "inspect planner status before relaunching"),
+                })
+                continue
+            pseat = p_entry.get("seat")
+            if not (isinstance(pseat, dict) and pseat.get("agent")):
+                blocked_planners.append({
+                    "planner_id": pid,
+                    "status": "missing_seat",
+                    "required_action": f"planner '{pid}' is missing seat metadata",
+                })
+                continue
+            p_out_rec = (decompose_dir / "receipts" / f"{pid}.out").resolve()
+            p_blocker = _check_pending_disk_blocker(
+                receipt_out=p_out_rec,
+                output_path=p_out_art,
+                stage="decompose",
+                target_label=pid,
+            )
+            if p_blocker is not None:
+                b_status, b_action = p_blocker
+                blocked_planners.append({
+                    "planner_id": pid,
+                    "status": b_status,
+                    "required_action": b_action,
+                })
+                continue
+            brief_path = (
+                Path(p_entry["brief_path"]).resolve()
+                if p_entry.get("brief_path")
+                else (decompose_dir / f"brief-{pid}.md").resolve()
+            )
+            rendered, output_path = _render_decompose_brief_text(
+                run_dir, state, pid, p_entry, date_str=date_str
+            )
+            if not brief_path.is_file() or brief_path.stat().st_size == 0:
+                (decompose_dir / "receipts").mkdir(parents=True, exist_ok=True)
+                _write_text_atomic(brief_path, rendered)
+                p_entry["brief_path"] = str(brief_path)
+                p_entry["output_path"] = output_path
+                p_entry["updated_at"] = now_iso()
+                created_briefs.append(pid)
+            decompose_commands.append(
+                _decompose_planner_command_item(
+                    decompose_dir=decompose_dir,
+                    pid=pid,
+                    entry=p_entry,
+                    brief_path=brief_path,
+                    output_path=output_path,
+                    orca_bin=orca_bin,
+                    orca_run_id=orca_run_id,
+                    keep_open=keep_open,
+                )
+            )
 
     for sid, entry in sorted((state.get("slots") or {}).items()):
         if not isinstance(entry, dict):
@@ -7227,6 +9039,16 @@ def resume_run(
         st = str(entry.get("status") or "pending").lower()
         if st == "dropped":
             continue
+        if distributed:
+            pl_ready, pl_id, pl_status = _slot_planner_ready(state, entry)
+            if not pl_ready:
+                awaiting_planner_slots.append({
+                    "slot_id": sid,
+                    "planner_id": pl_id,
+                    "family": entry.get("planned_by_family") or entry.get("author_family"),
+                    "planner_status": pl_status or "pending",
+                })
+                continue
         mpath = Path(entry["memo_path"]) if entry.get("memo_path") else None
         mval = (
             validate_memo_file(
@@ -7358,10 +9180,10 @@ def resume_run(
         append_decision_log(
             run_dir,
             phase="run_resume",
-            decision=f"Prepared missing Stage 1 brief(s) during resume: {', '.join(created_briefs)}",
-            why="Resume pending external slots without clobbering reused or blocked slots",
-            evidence="stage1/",
-            result=f"pending_external={len(pending_external_slots)}",
+            decision=f"Prepared missing brief(s) during resume: {', '.join(created_briefs)}",
+            why="Resume pending external planners/slots without clobbering reused or blocked targets",
+            evidence="stage1/" if not decompose_commands else "decompose/; stage1/",
+            result=f"pending_external={len(pending_external_slots)}, pending_planners={len(decompose_commands)}",
         )
 
     status = inspect_run_status(run_dir)
@@ -7591,13 +9413,13 @@ def resume_run(
                     ),
                 })
 
-    launch_commands = stage1_commands + downstream_commands
+    launch_commands = decompose_commands + stage1_commands + downstream_commands
     batches = [
         launch_commands[i : i + MAX_CONCURRENT_STARTS]
         for i in range(0, len(launch_commands), MAX_CONCURRENT_STARTS)
     ]
 
-    return {
+    resume_out: dict[str, Any] = {
         "run_id": state.get("run_id"),
         "orca_run_id": orca_run_id,
         "stage": status["stage"],
@@ -7617,6 +9439,14 @@ def resume_run(
         "next_action": status["next_action_detail"],
         "budget": status["budget"],
     }
+    if decompose_commands or blocked_planners or ready_to_apply_planners or awaiting_planner_slots or distributed:
+        resume_out["decompose_commands"] = decompose_commands
+        resume_out["blocked_planners"] = blocked_planners
+        if ready_to_apply_planners:
+            resume_out["ready_to_apply_planners"] = ready_to_apply_planners
+        if awaiting_planner_slots:
+            resume_out["awaiting_planner_slots"] = awaiting_planner_slots
+    return resume_out
 
 
 def ingest_receipts(
@@ -7626,10 +9456,10 @@ def ingest_receipts(
     slots_filter: list[str] | None = None,
     expected_revision: int | None = None,
 ) -> dict[str, Any]:
-    """Correlate expected Stage 1/2/4/audit/challenge dispatches against receipt files and record IDs atomically."""
-    if stage not in ("stage1", "stage2", "stage4", "audit", "challenge"):
+    """Correlate expected decompose/Stage 1/2/4/audit/challenge dispatches against receipt files and record IDs atomically."""
+    if stage not in ("decompose", "stage1", "stage2", "stage4", "audit", "challenge"):
         raise CouncilError(
-            f"Unsupported stage '{stage}' for ingest-receipts (expected stage1, stage2, stage4, audit, or challenge)."
+            f"Unsupported stage '{stage}' for ingest-receipts (expected decompose, stage1, stage2, stage4, audit, or challenge)."
         )
 
     state = load_run_state(run_dir)
@@ -7642,11 +9472,27 @@ def ingest_receipts(
     targets: list[tuple[str, str]] = []  # (kind, id)
 
     curr_rev = int(state.get("plan_revision") or 1)
-    if stage == "stage1":
+    if stage == "decompose":
+        for pid, entry in sorted((state.get("planners") or {}).items()):
+            if entry.get("is_host") or str(entry.get("status") or "").lower() == "dropped":
+                continue
+            if allowed_slots is not None and pid not in allowed_slots:
+                continue
+            targets.append(("planner", pid))
+    elif stage == "stage1":
+        distributed = _is_distributed_run(state)
         for sid, entry in sorted((state.get("slots") or {}).items()):
             if entry.get("is_host") or str(entry.get("status") or "").lower() == "dropped":
                 continue
             if allowed_slots is not None and sid not in allowed_slots:
+                continue
+            if (
+                allowed_slots is None
+                and distributed
+                and str(entry.get("status") or "pending").lower() == "pending"
+                and not _slot_planner_ready(state, entry)[0]
+                and not (rec_dir / f"{sid}.out").exists()
+            ):
                 continue
             targets.append(("slot", sid))
     elif stage == "stage2":
@@ -7682,6 +9528,8 @@ def ingest_receipts(
         _assert_can_start_chair(state, new_dispatch_id=None)
 
     def _entry_for(kind: str, tid: str) -> dict[str, Any]:
+        if kind == "planner":
+            return state["planners"][tid]
         if kind == "slot":
             return state["slots"][tid]
         if kind == "critique":
@@ -8092,6 +9940,7 @@ def ingest_receipts(
         target_entry["updated_at"] = now_iso()
 
         budget_stage_key = {
+            "planner": "decompose",
             "slot": "stage1",
             "critique": "stage2",
             "chair": "chair",
@@ -8099,6 +9948,7 @@ def ingest_receipts(
             "challenge": "challenge",
         }[kind]
         budget_target_key = {
+            "planner": f"decompose:{tid}",
             "slot": f"stage1:{tid}",
             "critique": _stage2_budget_target_key(tid, target_entry.get("plan_revision") or curr_rev),
             "chair": "chair",
@@ -8106,6 +9956,7 @@ def ingest_receipts(
             "challenge": "challenge:crux",
         }[kind]
         seat_for_budget = {
+            "planner": target_entry.get("seat"),
             "slot": target_entry.get("seat"),
             "critique": target_entry.get("reviewer_seat"),
             "chair": plan.get("chair"),
@@ -8149,6 +10000,7 @@ def ingest_receipts(
         )
 
     stage_target_map = {
+        "decompose": "decompose_running",
         "stage1": "stage1_running",
         "stage2": "stage2_running",
         "stage4": "stage4_running",
@@ -9574,6 +11426,7 @@ def apply_config_set(
     catalog: dict[str, Any] | None,
     *,
     role: str | None = None,
+    research_family: str | None = None,
     agent: str | None = None,
     model: str | None = None,
     effort: str | None = None,
@@ -9585,11 +11438,14 @@ def apply_config_set(
     disable_families: list[str] | None = None,
     enable_families: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Mutate a copy of `cfg` with per-role model/effort settings and model/family exclusions."""
+    """Mutate a copy of `cfg` with per-role model/effort settings, per-family research models, and exclusions."""
     out = json.loads(json.dumps(cfg))
     out["version"] = CONFIG_VERSION
     out.setdefault("roles", {})
     norm_effort = normalize_effort(effort)
+
+    if role and research_family:
+        raise CouncilError("Cannot specify both --role and --research-model in the same command.")
 
     if same_family_ok is not None:
         out["same_family_ok"] = same_family_ok == "on"
@@ -9623,6 +11479,54 @@ def apply_config_set(
         out["disabled_families"] = sorted(cur_df)
     else:
         out.pop("disabled_families", None)
+
+    if research_family:
+        norm_fam = FAMILY_ALIASES.get(research_family.strip().lower(), research_family.strip().lower())
+        if not is_known_family(norm_fam):
+            raise CouncilError(f"Invalid family name for --research-model: '{research_family}'.")
+        if as_host:
+            raise CouncilError("Cannot combine --research-model with --host.")
+        rm_map = out.setdefault("research_models", {})
+        if clear:
+            rm_map.pop(norm_fam, None)
+            if not rm_map:
+                out.pop("research_models", None)
+        else:
+            existing_rm = rm_map.get(norm_fam)
+            if not agent and not model and norm_effort:
+                if not isinstance(existing_rm, dict) or not existing_rm.get("agent") or not existing_rm.get("model"):
+                    raise CouncilError(
+                        f"research_models.{norm_fam} has no saved model yet. Pass --agent and --model along with --effort."
+                    )
+                seat = dict(existing_rm)
+                seat["effort"] = norm_effort
+            else:
+                if not agent or not model:
+                    raise CouncilError(
+                        "--agent and --model are required when setting --research-model "
+                        "(or pass --clear / --effort for an existing override)."
+                    )
+                inferred = infer_family(model, agent)
+                if inferred != norm_fam:
+                    raise CouncilError(
+                        f"Model '{agent}/{model}' belongs to family '{inferred}', not '{norm_fam}'."
+                    )
+                seat = {
+                    "agent": agent,
+                    "model": model,
+                    "effort": norm_effort or INHERIT_EFFORT,
+                    "family": inferred,
+                }
+            if is_model_disabled(seat["agent"], seat["model"], seat["family"], out):
+                raise CouncilError(
+                    f"Seat '{seat['agent']}/{seat['model']}' is excluded by disabled_models/disabled_families. "
+                    "Re-enable it first or choose another model."
+                )
+            if catalog is not None:
+                ok, err = validate_seat(catalog, seat)
+                if not ok:
+                    raise CouncilError(err or "Seat validation failed.")
+            rm_map[norm_fam] = seat
 
     if role:
         if role not in ROLES:
@@ -9699,7 +11603,31 @@ def cmd_config_show(args: argparse.Namespace) -> dict[str, Any]:
                 if mod:
                     supported = mod["efforts"]
             checks[role] = {"valid": ok, "error": err, "supported_efforts": supported}
+        rm_checks: dict[str, Any] = {}
+        for fam, seat in (cfg.get("research_models") or {}).items():
+            ok, err = validate_seat(catalog, seat)
+            supported = []
+            if seat.get("agent") and seat.get("model"):
+                _, mod = find_model_in_catalog(catalog, seat["agent"], seat["model"])
+                if mod:
+                    supported = mod["efforts"]
+            rm_checks[fam] = {"valid": ok, "error": err, "supported_efforts": supported}
+        rm_preview: dict[str, Any] = {}
+        for fam in catalog["available_families"]:
+            planner_seat = choose_best_model_for_family(catalog, fam, "researcher")
+            lower_seat, source = choose_lower_tier_model_for_family(
+                catalog, fam, planner_seat, config=cfg
+            )
+            rm_preview[fam] = {
+                "planner": f"{planner_seat['agent']}/{planner_seat['model']}" if planner_seat else None,
+                "researcher": f"{lower_seat['agent']}/{lower_seat['model']}",
+                "source": source,
+                "supported_efforts": lower_seat.get("supported_efforts") or [],
+            }
         out["validation"] = checks
+        if rm_checks:
+            out["research_models_validation"] = rm_checks
+        out["research_models_preview"] = rm_preview
         out["available_families"] = catalog["available_families"]
         if excluded_models:
             out["excluded_models"] = excluded_models
@@ -9708,11 +11636,18 @@ def cmd_config_show(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_config_set(args: argparse.Namespace) -> dict[str, Any]:
     cfg = load_config(strict=True)
-    catalog = discover_live(args.orca_cli, args.worktree) if (not args.no_validate and args.role and not args.clear and not args.host) else None
+    need_catalog = (
+        not args.no_validate
+        and (bool(args.role) or bool(args.research_model))
+        and not args.clear
+        and not args.host
+    )
+    catalog = discover_live(args.orca_cli, args.worktree) if need_catalog else None
     updated = apply_config_set(
         cfg,
         catalog,
         role=args.role,
+        research_family=args.research_model,
         agent=args.agent,
         model=args.model,
         effort=args.effort,
@@ -9784,6 +11719,9 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
         stakes=args.stakes,
         freshness=args.freshness,
         slots=args.slots,
+        slots_per_family=args.slots_per_family,
+        decompose=args.decompose,
+        research_tier=args.research_tier,
         critique=args.critique,
         reserved_critic=args.reserved_critic,
         researcher=args.researcher,
@@ -9836,6 +11774,9 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
                 stakes=args.stakes,
                 freshness=args.freshness,
                 slots=args.slots,
+                slots_per_family=args.slots_per_family,
+                decompose=args.decompose,
+                research_tier=args.research_tier,
                 critique=args.critique,
                 reserved_critic=args.reserved_critic,
                 researcher=args.researcher,
@@ -9868,6 +11809,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
             stage=args.stage,
             orca_run_id=args.orca_run_id,
             slot_id=args.slot,
+            planner_id=args.planner,
             task_id=args.task_id,
             dispatch_id=args.dispatch_id,
             dispatched_at=args.dispatched_at,
@@ -9944,6 +11886,24 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     raise CouncilError(f"Unknown run subcommand: {args.run_cmd}")
 
 
+def cmd_decompose(args: argparse.Namespace) -> dict[str, Any]:
+    if args.decompose_cmd == "prepare":
+        return prepare_decompose_briefs(
+            Path(args.run_dir).expanduser().resolve(),
+            as_of=args.as_of,
+            keep_open=args.keep_open,
+            orca_cli=args.orca_cli,
+            only_pending=args.only_pending,
+        )
+    if args.decompose_cmd == "apply":
+        return apply_decompose_topics(
+            Path(args.run_dir).expanduser().resolve(),
+            allow_partial=args.allow_partial,
+            planners_filter=args.planner,
+        )
+    raise CouncilError(f"Unknown decompose subcommand: {args.decompose_cmd}")
+
+
 def cmd_stage1(args: argparse.Namespace) -> dict[str, Any]:
     if args.stage1_cmd == "prepare":
         return prepare_stage1_briefs(
@@ -9952,6 +11912,9 @@ def cmd_stage1(args: argparse.Namespace) -> dict[str, Any]:
             keep_open=args.keep_open,
             orca_cli=args.orca_cli,
             only_pending=args.only_pending,
+            slots_filter=args.slots,
+            family_filter=args.family,
+            planner_filter=args.planner,
         )
     raise CouncilError(f"Unknown stage1 subcommand: {args.stage1_cmd}")
 
@@ -10392,13 +12355,14 @@ def build_parser() -> argparse.ArgumentParser:
     c_show = cfg_sub.add_parser("show", help="Show current configuration and validate against Orca")
     c_show.add_argument("--offline", action="store_true", help="Skip live Orca validation")
 
-    c_set = cfg_sub.add_parser("set", help="Set one role's model and/or reasoning effort independently")
+    c_set = cfg_sub.add_parser("set", help="Set one role's model/effort or a per-family lower-tier research model")
     c_set.add_argument("--role", choices=ROLES, default=None)
+    c_set.add_argument("--research-model", default=None, help="Set or clear the Stage 1 lower-tier research model override for a vendor family (e.g. openai, google, anthropic)")
     c_set.add_argument("--agent", default=None)
     c_set.add_argument("--model", default=None)
     c_set.add_argument("--effort", default=None, help="Per-role reasoning effort (default: inherit, or any level supported by that model)")
     c_set.add_argument("--host", action="store_true", help="Assign chair to current host")
-    c_set.add_argument("--clear", action="store_true", help="Remove saved assignment for --role")
+    c_set.add_argument("--clear", action="store_true", help="Remove saved assignment for --role or --research-model")
     c_set.add_argument("--same-family-ok", choices=("on", "off"), default=None)
     c_set.add_argument("--disable-model", action="append", default=None, help="Exclude a model or glob from auto-selection (e.g. antigravity/claude-*)")
     c_set.add_argument("--enable-model", action="append", default=None, help="Remove an entry from disabled_models")
@@ -10435,7 +12399,10 @@ def build_parser() -> argparse.ArgumentParser:
     plan_p.add_argument("--depth", choices=DEPTHS, default=None)
     plan_p.add_argument("--stakes", choices=STAKES_LEVELS, default=None, help="Decision stakes (low|medium|high); scales rigor tier")
     plan_p.add_argument("--freshness", choices=FRESHNESS_LEVELS, default=None, help="Evidence freshness requirement (static|recent|live)")
-    plan_p.add_argument("--slots", type=int, default=None, help=f"Dynamic number of Stage 1 slots (1-{MAX_RESEARCH_SLOTS}; defaults to brief lenses count or 2)")
+    plan_p.add_argument("--slots", type=int, default=None, help=f"Dynamic total number of Stage 1 slots (1-{MAX_RESEARCH_SLOTS})")
+    plan_p.add_argument("--slots-per-family", type=int, default=None, help=f"Slots per active family in distributed mode (default: {DEFAULT_SLOTS_PER_FAMILY}, total capped at {MAX_RESEARCH_SLOTS})")
+    plan_p.add_argument("--decompose", choices=DECOMPOSE_MODES, default="auto", help="Topic decomposition mode: auto (distributed when 2+ families and no preset/lenses), distributed, or host")
+    plan_p.add_argument("--research-tier", choices=RESEARCH_TIERS, default=None, help="Stage 1 research model tier: lower (default in distributed mode) or flagship")
     plan_p.add_argument("--critique", choices=("off", "on", "auto"), default=None, help="Stage 2 cross-family critique (default: off; pass 'on' to opt in)")
     plan_p.add_argument("--reserved-critic", action="store_true", help="Reserve an outside family as dedicated whole-report critic (implies critique=on unless --critique off)")
     plan_p.add_argument("--researcher", default=None)
@@ -10466,6 +12433,9 @@ def build_parser() -> argparse.ArgumentParser:
     r_init.add_argument("--stakes", choices=STAKES_LEVELS, default=None)
     r_init.add_argument("--freshness", choices=FRESHNESS_LEVELS, default=None)
     r_init.add_argument("--slots", type=int, default=None)
+    r_init.add_argument("--slots-per-family", type=int, default=None, help=f"Slots per active family in distributed mode (default: {DEFAULT_SLOTS_PER_FAMILY}, total capped at {MAX_RESEARCH_SLOTS})")
+    r_init.add_argument("--decompose", choices=DECOMPOSE_MODES, default="auto", help="Topic decomposition mode: auto (distributed when 2+ families and no preset/lenses), distributed, or host")
+    r_init.add_argument("--research-tier", choices=RESEARCH_TIERS, default=None, help="Stage 1 research model tier: lower (default in distributed mode) or flagship")
     r_init.add_argument("--critique", choices=("off", "on", "auto"), default=None)
     r_init.add_argument("--reserved-critic", action="store_true")
     r_init.add_argument("--researcher", default=None)
@@ -10483,6 +12453,7 @@ def build_parser() -> argparse.ArgumentParser:
     r_rec.add_argument("--stage", default=None)
     r_rec.add_argument("--orca-run-id", default=None)
     r_rec.add_argument("--slot", default=None)
+    r_rec.add_argument("--planner", default=None, help="Distributed family planner ID (e.g. planner-openai)")
     r_rec.add_argument("--task-id", default=None)
     r_rec.add_argument("--dispatch-id", default=None)
     r_rec.add_argument("--dispatched-at", default=None)
@@ -10542,9 +12513,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     r_ingest = run_sub.add_parser("ingest-receipts", help="Correlate expected starts against receipt files and record IDs atomically")
     r_ingest.add_argument("--run-dir", required=True)
-    r_ingest.add_argument("--stage", choices=("stage1", "stage2", "stage4", "audit", "challenge"), required=True)
-    r_ingest.add_argument("--slots", default=None, help="Optional comma-separated slot IDs (e.g. slot-1,slot-2) for batched Stage 1 ingestion")
+    r_ingest.add_argument("--stage", choices=("decompose", "stage1", "stage2", "stage4", "audit", "challenge"), required=True)
+    r_ingest.add_argument("--slots", default=None, help="Optional comma-separated slot or planner IDs for batched ingestion")
     r_ingest.add_argument("--expected-revision", type=int, default=None)
+
+    dec_p = sub.add_parser("decompose", help="Stage 0.5 distributed multi-family topic decomposition")
+    dec_sub = dec_p.add_subparsers(dest="decompose_cmd", required=True)
+    dec_prep = dec_sub.add_parser("prepare", help="Render blind clean-question briefs and launch commands for each family planner")
+    dec_prep.add_argument("--run-dir", required=True)
+    dec_prep.add_argument("--as-of", default=None, help="Explicit YYYY-MM-DD as-of date (defaults to today UTC)")
+    dec_prep.add_argument("--keep-open", action="store_true", help="Include --keep-open in generated worker-start commands")
+    dec_prep.add_argument("--only-pending", action="store_true", help="Prepare briefs only for pending planners without validated topics")
+    dec_apply = dec_sub.add_parser("apply", help="Validate ready family planner JSON(s) and bind them to their own Stage 1 slots (incremental, no barrier)")
+    dec_apply.add_argument("--run-dir", required=True)
+    dec_apply.add_argument("--planner", action="append", default=None, help="Optional planner ID or family name to apply specifically (repeatable or comma-separated)")
+    dec_apply.add_argument("--allow-partial", action="store_true", help="Apply completed family planners and drop slots owned by missing/failed planners")
 
     s1_p = sub.add_parser("stage1", help="Stage 1 deterministic blind brief generation")
     s1_sub = s1_p.add_subparsers(dest="stage1_cmd", required=True)
@@ -10553,6 +12536,9 @@ def build_parser() -> argparse.ArgumentParser:
     s1_prep.add_argument("--as-of", default=None, help="Explicit YYYY-MM-DD as-of date (defaults to today UTC)")
     s1_prep.add_argument("--keep-open", action="store_true", help="Include --keep-open in generated worker-start commands")
     s1_prep.add_argument("--only-pending", action="store_true", help="Prepare briefs only for pending slots without a COMPLETE memo on disk")
+    s1_prep.add_argument("--family", action="append", default=None, help="Optional family filter to prepare only that family's ready slots (repeatable or comma-separated)")
+    s1_prep.add_argument("--planner", action="append", default=None, help="Optional planner ID or family filter (repeatable or comma-separated)")
+    s1_prep.add_argument("--slots", action="append", default=None, help="Optional slot ID filter (repeatable or comma-separated)")
 
     s2_p = sub.add_parser("stage2", help="Stage 2 per-reviewer packet isolation and binding")
     s2_sub = s2_p.add_subparsers(dest="stage2_cmd", required=True)
@@ -10601,7 +12587,7 @@ def build_parser() -> argparse.ArgumentParser:
     anon_p.add_argument("--strip-terms", default=None, help="Comma-separated extra terms to redact")
 
     sch_p = sub.add_parser("schema", help="Print canonical JSON schema templates")
-    sch_p.add_argument("name", choices=("research-critique", "debate-critique", "memo-ledger", "brief-audit"))
+    sch_p.add_argument("name", choices=("research-critique", "debate-critique", "memo-ledger", "brief-audit", "planner-topics"))
     sch_p.add_argument("--memos", default=None, help="Comma-separated memo labels to tailor research-critique template (e.g. A or A,B)")
 
     vr = sub.add_parser("validate-review", help="Validate structured JSON critique, review, or brief audit output")
@@ -10647,6 +12633,8 @@ def main(argv: list[str] | None = None) -> int:
             result = cmd_plan(args)
         elif args.cmd == "run":
             result = cmd_run(args)
+        elif args.cmd == "decompose":
+            result = cmd_decompose(args)
         elif args.cmd == "stage1":
             result = cmd_stage1(args)
         elif args.cmd == "stage2":

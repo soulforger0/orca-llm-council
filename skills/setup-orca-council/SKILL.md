@@ -7,7 +7,7 @@ description: "Configure each Orca Council role's model and reasoning budget (eff
 
 Configure `~/.agents/orca-council.json` so [orca-council](../orca-council/SKILL.md) uses your chosen Orca agent, model, and reasoning budget (effort) independently for every council role.
 
-Static roles (`default_guest`, `researcher`, `critic`, `chair`) configure **eligible seats and job-level effort budgets** -- never topic personas. In Research mode, Stage 0 assigns ephemeral evidence lenses dynamically per question on top of these seats.
+Static roles (`default_guest`, `researcher`, `critic`, `chair`) configure **eligible flagship seats and job-level effort budgets** -- never topic personas. In Research mode, the host frames one clean Stage 0 question, every active family spawns a fresh flagship planner worker to generate its own topic planner JSON, and each family immediately runs its own **one-level-lower research model** (auto-stepped down from live Orca, or explicitly pinned per family via `research_models`) on its Stage 1 research slots.
 
 Resolve `HELPER` as the absolute path to `../orca-council/scripts/council.py` relative to this file.
 
@@ -42,7 +42,7 @@ python3 HELPER plan --host-agent <current_agent> --host-model <current_model> [-
 python3 HELPER plan --host-agent <alt_agent> --host-model <alt_model> [--host-effort <current_effort>] --topology hybrid --depth standard
 ```
 
-Show a single table of all four configurable roles with their saved vs. effective `(agent / model / effort / family)` plus the effective Research plan preview on both hosts:
+Show a single table of all four configurable roles with their saved vs. effective `(agent / model / effort / family)`, a compact **Research Tier Step-Down** table from `config show`'s `research_models_preview` (showing each available family's flagship planner -> one-level-lower Stage 1 research model and whether it is `auto_lower_tier` or `configured`), plus the effective Research plan preview on both hosts:
 
 | Role | Purpose | Saved `(agent / model)` | Effective on current host | Reasoning effort | Family |
 |---|---|---|---|---|---|
@@ -65,7 +65,8 @@ For every user decision in setup, ALWAYS use structured **multiple-choice select
 
 Ask the user how to proceed, putting automatic selection first:
 
-- **(Recommended) Use automatic live cross-family selection** (clears rigid model pins, sets `chair` to `host`, keeps `inherit` effort so every host switch picks optimal outside-family seats with zero `chair_author_overlap`);
+- **(Recommended) Use automatic live cross-family selection** (clears rigid model pins, sets `chair` to `host`, keeps `inherit` effort and automatic one-level-lower research models so every host switch picks optimal outside-family seats with zero `chair_author_overlap`);
+- **Customize per-family lower-tier Stage 1 research models** (override the automatic step-down for any family, for example choosing `gemini-4-hydrogen` vs `gemini-helium` for `google`, or `gpt-6.2-sol` for `openai`);
 - **Exclude quota-limited models or families** (for example `antigravity/claude-*` when third-party quota is tight or no standalone account is signed in);
 - **Configure all 4 roles individually** (pick exact model and effort per role);
 - **Customize specific roles only** (multi-select from `default_guest`, `researcher`, `critic`, `chair`);
@@ -95,6 +96,10 @@ python3 HELPER config set --role researcher --agent <agent> --model <model> --ef
 python3 HELPER config set --role critic --agent <agent> --model <model> --effort <inherit|level>
 python3 HELPER config set --role chair --host
 # or: python3 HELPER config set --role chair --agent <agent> --model <model> --effort <inherit|level>
+# Override (or clear) the one-level-lower Stage 1 research model for a specific family:
+python3 HELPER config set --research-model google --agent antigravity --model gemini-helium --effort inherit
+python3 HELPER config set --research-model openai --agent codex --model gpt-6.2-sol --effort inherit
+python3 HELPER config set --research-model google --clear
 # Exclude quota-limited or unwanted models/families from automatic selection:
 python3 HELPER config set --disable-model "antigravity/claude-*"
 # Or re-enable later:
