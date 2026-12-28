@@ -7832,6 +7832,191 @@ class TestCouncil(unittest.TestCase):
             self.assertEqual(st_end["planners"]["planner-google"]["previous_status"], "quota_blocked")
             self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_active_workers")
 
+    def test_chair_prepare_renders_canonical_format_and_drives_lifecycle_and_resume(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            chair="codex/gpt-6.3-astra",
+            depth="standard",
+            stakes="high",
+            freshness="live",
+            slots=3,
+            critique="off",
+            brief_spec={
+                "question": "Should we switch software vendors over a 12-month horizon?",
+                "constraints": ["12-month planning horizon", "No service downtime"],
+                "assumptions": ["Current support terms are adequate"],
+                "decision_predicate": "Switch only if year-one net cost falls.",
+                "shared_questions": ["Q1: What should we do?", "Q2: When would switching pay off?"],
+            },
+        )
+        parser = council.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="chair-prepare-e2e",
+                question="Should we switch software vendors over a 12-month horizon?",
+                plan=plan,
+                orca_run_id="run_chp",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+
+            # Before quorum, chair prepare refuses without --allow-incomplete.
+            with self.assertRaises(council.CouncilError):
+                council.prepare_chair_brief(rdir, orca_cli="orca")
+
+            # Write memos for the host slot and one external slot, and quota-block the other external slot.
+            host_slots = [sid for sid, e in sorted(state["slots"].items()) if e.get("is_host")]
+            ext_slots = [sid for sid, e in sorted(state["slots"].items()) if not e.get("is_host")]
+            completed_slots = sorted(host_slots + ext_slots[:1])
+            blocked_slot = ext_slots[-1]
+            for sid in completed_slots:
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    self._sample_complete_memo(f"Vendor analysis {sid}"), encoding="utf-8"
+                )
+                council.record_run_update(rdir, slot_id=sid, status="succeeded", attempt=1)
+            council.record_run_update(rdir, slot_id=blocked_slot, status="quota_blocked", note="usageLimitReached")
+
+            digest = council.build_stage1_digest(rdir)
+            self.assertTrue(Path(digest["digest_md_path"]).is_file())
+
+            prep = council.cmd_chair(parser.parse_args([
+                "chair", "prepare", "--run-dir", str(rdir), "--as-of", "2026-12-28", "--keep-open",
+            ]))
+            self.assertFalse(prep["chair_is_host"])
+            self.assertEqual(prep["accepted_slots"], completed_slots)
+            self.assertEqual(prep["coverage_gap_slots"], [blocked_slot])
+            self.assertEqual(prep["digest_path"], str(Path(digest["digest_md_path"]).resolve()))
+            self.assertIn("--keep-open", prep["command"])
+            self.assertIn("--spec-file", prep["command"])
+            self.assertIn("stage4/receipts/chair.out", prep["command"])
+
+            brief_text = Path(prep["brief_path"]).read_text(encoding="utf-8")
+            self.assertIn("## Chair synthesis rules", brief_text)
+            self.assertIn("## Decision Brief format (Strict)", brief_text)
+            self.assertIn("1. **Lead with the answer.**", brief_text)
+            self.assertIn("2. **Next step.**", brief_text)
+            self.assertIn("3. **Why this makes sense.**", brief_text)
+            self.assertIn("4. **What would change the answer.**", brief_text)
+            self.assertIn("Evidence and coverage", brief_text)
+            self.assertIn("Do NOT use the legacy 7-section numbered template", brief_text)
+            self.assertIn(blocked_slot, brief_text)
+            self.assertIn("usageLimitReached", brief_text)
+            self.assertIn(str(Path(digest["digest_md_path"]).resolve()), brief_text)
+            self.assertIn("chair_author_overlap", brief_text)
+
+            # run next and run resume surface the prepared external chair cleanly.
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_chair")
+            res = council.resume_run(rdir, orca_cli="orca")
+            chair_cmds = [c for c in res["downstream_commands"] if c["kind"] == "chair"]
+            self.assertEqual(len(chair_cmds), 1)
+            self.assertEqual(chair_cmds[0]["brief_path"], prep["brief_path"])
+
+            # Writing a receipt on disk before ingestion triggers ingest_pending_receipts and blocks resume relaunch.
+            Path(prep["receipt_out"]).write_text(
+                json.dumps({"ok": True, "result": {"runId": "run_chp", "taskId": "tch-1", "dispatchId": "dch-1"}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ingest_pending_receipts")
+            res_blocked = council.resume_run(rdir, orca_cli="orca")
+            self.assertEqual([c for c in res_blocked["downstream_commands"] if c["kind"] == "chair"], [])
+            self.assertTrue(
+                any(b["kind"] == "chair" and b["status"] == "unrecorded_receipt" for b in res_blocked["blocked_downstream"])
+            )
+
+            # Ingesting stage4 receipt moves to stage4_running / wait_for_chair and blocks duplicate prepare.
+            ing = council.ingest_receipts(rdir, stage="stage4")
+            self.assertTrue(ing["all_ok"])
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "wait_for_chair")
+            with self.assertRaises(council.CouncilError):
+                council.prepare_chair_brief(rdir, orca_cli="orca")
+
+            # Completing Chair + writing decision-brief advances to ready_for_audit_prepare.
+            Path(prep["decision_brief_path"]).write_text(
+                "**Stay with the current vendor.** Switching costs more in year one.\n\n**Next step** Negotiate migration.\n",
+                encoding="utf-8",
+            )
+            council.record_run_update(rdir, chair_status="succeeded")
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_audit_prepare")
+
+            # Replan archives rev-1 Chair dispatch, rejects stale rev-1 receipt, and allows clean rev-2 chair prepare + resume.
+            council.replan_run(rdir, drop_slots=[blocked_slot], reason="confirm dropped track")
+            with self.assertRaises(council.CouncilError):
+                council.ingest_receipts(rdir, stage="stage4")
+
+            prep2 = council.prepare_chair_brief(rdir, as_of="2026-12-28", orca_cli="orca")
+            self.assertEqual(prep2["plan_revision"], 2)
+            self.assertIn("-r2.md", prep2["brief_path"])
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "launch_prepared_chair")
+            # Rev-1 receipt on disk belongs to archived_chairs, and rev-1 decision-brief.md is unchanged -> resume emits rev-2 chair!
+            res2 = council.resume_run(rdir, orca_cli="orca")
+            chair_cmds2 = [c for c in res2["downstream_commands"] if c["kind"] == "chair"]
+            self.assertEqual(len(chair_cmds2), 1)
+            self.assertEqual(chair_cmds2[0]["brief_path"], prep2["brief_path"])
+
+    def test_chair_prepare_host_mode_and_critique_guard(self) -> None:
+        cfg = {"version": 3, "same_family_ok": False, "roles": {}}
+        plan = council.build_research_plan(
+            self.catalog,
+            cfg,
+            host_agent="antigravity",
+            host_model="gemini-4-neon",
+            chair="host",
+            depth="quick",
+            slots=2,
+            critique="on",
+            brief_spec={"shared_questions": ["Q1: What is the answer?"]},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = council.init_run_dir(
+                topic="chair-host-guard",
+                question="Host chair guard test",
+                plan=plan,
+                orca_run_id="run_chg",
+                base_dir=Path(tmp),
+            )
+            rdir = Path(state["run_dir"])
+            for sid in ("slot-1", "slot-2"):
+                Path(state["slots"][sid]["memo_path"]).write_text(
+                    self._sample_complete_memo(f"Memo {sid}"), encoding="utf-8"
+                )
+                council.record_run_update(rdir, slot_id=sid, status="succeeded")
+
+            # Critique is enabled and not validated -> chair prepare must fail.
+            with self.assertRaises(council.CouncilError):
+                council.prepare_chair_brief(rdir, orca_cli="orca")
+
+            # Validate Stage 2 critiques, then host chair prepare succeeds with command=None and no external pending chair_dispatch.
+            s2 = council.prepare_stage2_packets(rdir, seed=7)
+            parser = council.build_parser()
+            for pkt in s2["packets"]:
+                Path(pkt["output_path"]).write_text(
+                    json.dumps({
+                        "summary": "Valid review",
+                        "findings": [],
+                        "strongest_insights": {m: f"Insight {m}" for m in pkt["expected_memos"]},
+                        "cruxes": [],
+                        "coverage": pkt["expected_memos"],
+                        "limitations": [],
+                    }),
+                    encoding="utf-8",
+                )
+                council.cmd_validate_review(parser.parse_args([
+                    "validate-review", "--schema", "research",
+                    "--run-dir", str(rdir), "--critique-id", pkt["critique_id"],
+                    "--file", pkt["output_path"],
+                ]))
+
+            host_prep = council.prepare_chair_brief(rdir, orca_cli="orca")
+            self.assertTrue(host_prep["chair_is_host"])
+            self.assertIsNone(host_prep["command"])
+            self.assertTrue(Path(host_prep["brief_path"]).is_file())
+            self.assertIsNone(council.load_run_state(rdir)["chair_dispatch"])
+            self.assertEqual(council.inspect_run_next(rdir)["action"], "ready_for_synthesis")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2754,8 +2754,21 @@ def _synthesize_legacy_budget(state: dict[str, Any]) -> dict[str, Any]:
                 seat=entry.get("reviewer_seat") if isinstance(entry.get("reviewer_seat"), dict) else None,
                 reviewer_family=entry.get("reviewer_family"),
             )
-    ch = state.get("chair_dispatch")
     plan_chair = (state.get("plan") or {}).get("chair") if isinstance(state.get("plan"), dict) else None
+    for archived_ch in (state.get("archived_chairs") or []):
+        if isinstance(archived_ch, dict) and not archived_ch.get("chair_is_host"):
+            _apply_budget_dispatch(
+                budget,
+                stage_key="chair",
+                target_key="chair",
+                dispatch_id=archived_ch.get("dispatch_id"),
+                seat=(
+                    archived_ch.get("seat")
+                    if isinstance(archived_ch.get("seat"), dict)
+                    else (plan_chair if isinstance(plan_chair, dict) else None)
+                ),
+            )
+    ch = state.get("chair_dispatch")
     if isinstance(ch, dict):
         _apply_budget_dispatch(
             budget,
@@ -6383,6 +6396,12 @@ def _collect_file_flags(state: dict[str, Any], run_dir: Path | None = None) -> d
     db = state.get("decision_brief_path")
     if isinstance(db, str) and db:
         paths.add(db)
+    ch = state.get("chair_dispatch")
+    if isinstance(ch, dict):
+        for key in ("brief_path", "output_path"):
+            val = ch.get(key)
+            if isinstance(val, str) and val:
+                paths.add(val)
     au = state.get("audit")
     if isinstance(au, dict):
         for key in ("output_path", "validated_path"):
@@ -6445,6 +6464,26 @@ def _collect_file_flags(state: dict[str, Any], run_dir: Path | None = None) -> d
         mpath_raw = s_entry.get("memo_path")
         if isinstance(mpath_raw, str) and mpath_raw:
             flags[f"pending_artifact:slot:{sid}"] = bool(flags.get(mpath_raw, False))
+
+    active_ch = _active_chair_dispatch(state)
+    if (
+        isinstance(active_ch, dict)
+        and not active_ch.get("chair_is_host")
+        and str(active_ch.get("status") or "").lower() == "pending"
+    ):
+        ch_rec = active_ch.get("receipt_out") or (
+            str((rdir / "stage4" / "receipts" / "chair.out").resolve()) if rdir is not None else None
+        )
+        if ch_rec:
+            archived_ch_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_chairs") or [])
+                if isinstance(a, dict) and a.get("dispatch_id")
+            }
+            ch_p = Path(str(ch_rec))
+            flags["pending_receipt:chair"] = (
+                ch_p.exists() and not _receipt_belongs_to_archived_dispatch(ch_p, archived_ch_dids)
+            )
 
     active_au = _active_audit(state)
     if (
@@ -6975,6 +7014,34 @@ def compute_next_action(
                 blockers=["chair:start_failed"],
                 allowed_transitions=["stage4_running", "stopped", "aborted"],
             )
+        if ch_status == "pending":
+            if _has_pending_receipt(file_flags, "pending_receipt:chair", ch.get("receipt_out")):
+                return make(
+                    "ingest_pending_receipts",
+                    reason="Un-ingested Chair receipt exists on disk; run ingest-receipts --stage stage4 before relaunching.",
+                    blockers=["chair:unrecorded_receipt"],
+                    allowed_transitions=["stage4_running", "stopped", "aborted"],
+                )
+            if _path_nonempty(ch.get("brief_path"), file_flags) and not ch.get("chair_is_host"):
+                budget_now = _effective_budget(state)
+                opt_used = int(budget_now["spent"]["optional_used"])
+                opt_reserve = int(budget_now["optional_reserve"])
+                if not _is_target_reserved_and_available(budget_now, "chair") and opt_used >= opt_reserve:
+                    return make(
+                        "optional_budget_exhausted",
+                        reason=(
+                            f"Prepared Chair retry cannot launch because optional_reserve is exhausted "
+                            f"({opt_used}/{opt_reserve}). Synthesize as host or increase reserve."
+                        ),
+                        blockers=["chair:optional_budget_exhausted"],
+                        allowed_transitions=["synthesizing", "completed", "stopped", "aborted"],
+                    )
+                return make(
+                    "launch_prepared_chair",
+                    reason="Chair synthesis brief is prepared and awaiting worker launch.",
+                    blockers=["chair:pending"],
+                    allowed_transitions=["stage4_running", "stopped", "aborted"],
+                )
         if ch_status == "dispatched":
             return make(
                 "wait_for_chair",
@@ -7727,6 +7794,21 @@ def replan_run(
             ch["stale_plan_revision"] = ch_rev
             ch["status"] = "stale"
             ch["updated_at"] = now_iso()
+        archived_ch = dict(ch)
+        if not archived_ch.get("dispatch_id") and archived_ch.get("receipt_out"):
+            disk_did = _extract_receipt_dispatch_id(Path(str(archived_ch["receipt_out"])))
+            if disk_did:
+                archived_ch["dispatch_id"] = disk_did
+        archived_ch.setdefault("archived_at", now_iso())
+        archived_chairs = state.setdefault("archived_chairs", [])
+        if not any(
+            isinstance(a, dict)
+            and a.get("plan_revision") == archived_ch.get("plan_revision")
+            and a.get("chair_attempt") == archived_ch.get("chair_attempt")
+            and a.get("dispatch_id") == archived_ch.get("dispatch_id")
+            for a in archived_chairs
+        ):
+            archived_chairs.append(archived_ch)
     au = state.get("audit")
     if isinstance(au, dict) and au.get("plan_revision") != new_plan_rev:
         if str(au.get("status") or "").lower() != "stale":
@@ -9363,6 +9445,93 @@ def resume_run(
                 ),
             })
 
+        ch = _active_chair_dispatch(state)
+        if (
+            ch is not None
+            and not ch.get("chair_is_host")
+            and str(ch.get("status") or "").lower() == "pending"
+            and _path_nonempty(ch.get("brief_path"))
+        ):
+            stage4_dir = (run_dir / "stage4").resolve()
+            ch_seat = ch.get("seat") if isinstance(ch.get("seat"), dict) else plan.get("chair")
+            out_rec = str(ch.get("receipt_out") or (stage4_dir / "receipts" / "chair.out").resolve())
+            err_rec = str(ch.get("receipt_err") or (stage4_dir / "receipts" / "chair.err").resolve())
+            archived_ch_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_chairs") or [])
+                if isinstance(a, dict) and a.get("dispatch_id")
+            }
+            ch_out_raw = ch.get("output_path") or state.get("decision_brief_path")
+            ch_out_path = Path(str(ch_out_raw)).resolve() if ch_out_raw else None
+            prior_sha = ch.get("prior_brief_sha256")
+            if (
+                ch_out_path is not None
+                and prior_sha
+                and ch_out_path.is_file()
+                and sha256_bytes(ch_out_path.read_bytes()) == prior_sha
+            ):
+                ch_out_check = None
+            else:
+                ch_out_check = ch_out_path
+            ch_blocker = _check_pending_disk_blocker(
+                receipt_out=Path(out_rec),
+                output_path=ch_out_check,
+                stage="stage4",
+                target_label="chair",
+                archived_dids=archived_ch_dids,
+            )
+            if not (isinstance(ch_seat, dict) and ch_seat.get("agent") and ch_seat.get("mode") != "host"):
+                blocked_downstream.append({
+                    "kind": "chair",
+                    "id": "chair",
+                    "status": "missing_seat",
+                    "required_action": "prepared chair synthesis is missing external chair seat metadata",
+                })
+            elif ch_blocker is not None:
+                b_status, b_action = ch_blocker
+                blocked_downstream.append({
+                    "kind": "chair",
+                    "id": "chair",
+                    "status": b_status,
+                    "required_action": b_action,
+                })
+            elif not _is_target_reserved_and_available(budget_now, "chair") and (
+                opt_used + planned_optional_commits >= opt_reserve
+            ):
+                blocked_downstream.append({
+                    "kind": "chair",
+                    "id": "chair",
+                    "status": "optional_budget_exhausted",
+                    "required_action": (
+                        f"optional_reserve exhausted ({opt_used}/{opt_reserve}); "
+                        "cannot launch non-reserved retry for chair"
+                    ),
+                })
+            else:
+                if not _is_target_reserved_and_available(budget_now, "chair"):
+                    planned_optional_commits += 1
+                wflags = _seat_worker_flags(ch_seat)
+                bpath = Path(str(ch["brief_path"])).resolve()
+                downstream_commands.append({
+                    "kind": "chair",
+                    "id": "chair",
+                    "brief_path": str(bpath),
+                    "output_path": str(ch_out_path) if ch_out_path else None,
+                    "worker_flags": wflags,
+                    "receipt_out": out_rec,
+                    "receipt_err": err_rec,
+                    "command": _build_worker_start_cmd(
+                        orca_bin=orca_bin,
+                        orca_run_id=orca_run_id,
+                        spec_file=bpath,
+                        task_title=f"Council Chair Synthesis: {state.get('topic') or state.get('run_id')}",
+                        worker_flags=wflags,
+                        out_file=out_rec,
+                        err_file=err_rec,
+                        keep_open=keep_open,
+                    ),
+                })
+
         au = _active_audit(state)
         if (
             au is not None
@@ -9940,6 +10109,16 @@ def ingest_receipts(
         is_new_dispatch = new_dispatch_id != prev_dispatch_id
 
         if kind == "chair":
+            archived_ch_dids = {
+                str(a.get("dispatch_id") or "").strip()
+                for a in (state.get("archived_chairs") or [])
+                if isinstance(a, dict) and a.get("dispatch_id")
+            }
+            if new_dispatch_id and new_dispatch_id in archived_ch_dids:
+                raise CouncilError(
+                    f"Stale Chair receipt '{dispatch_id_val}' belongs to a superseded Chair revision/attempt; "
+                    f"launch a new Chair dispatch for plan_revision {curr_rev}."
+                )
             if prev_status == "stale" and prev_dispatch_id and not is_new_dispatch:
                 raise CouncilError(
                     f"Stale Chair receipt '{dispatch_id_val}' belongs to superseded plan_revision "
@@ -10751,6 +10930,476 @@ def _pick_audit_seat(
             )
             return dict(s), False, warnings
     raise CouncilError("No external worker seat available for brief audit.")
+
+
+def _render_chair_brief_text(
+    run_dir: Path,
+    state: dict[str, Any],
+    status_snapshot: dict[str, Any],
+    *,
+    date_str: str,
+    chair_is_host: bool,
+    chair_seat: dict[str, Any],
+    accepted_slots: list[str],
+    coverage_gap_slots: list[str],
+    digest_path: Path | None,
+) -> str:
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    rigor = plan.get("rigor") if isinstance(plan.get("rigor"), dict) else {}
+    stage0_path = Path(
+        state.get("brief_spec_path") or (run_dir / "stage0-brief.json")
+    ).resolve()
+    brief_spec = plan.get("brief_spec") if isinstance(plan.get("brief_spec"), dict) else {}
+    if not brief_spec and stage0_path.is_file():
+        try:
+            loaded_spec = json.loads(stage0_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded_spec, dict):
+                brief_spec = loaded_spec
+        except ValueError:
+            pass
+    question = str(state.get("question") or brief_spec.get("question") or state.get("topic") or "").strip()
+    constraints = brief_spec.get("constraints") if isinstance(brief_spec.get("constraints"), list) else []
+    assumptions = brief_spec.get("assumptions") if isinstance(brief_spec.get("assumptions"), list) else []
+    predicate = brief_spec.get("decision_predicate") or rigor.get("decision_predicate")
+    shared_questions = brief_spec.get("shared_questions") if isinstance(brief_spec.get("shared_questions"), list) else []
+    topology = str(plan.get("topology") or "hybrid")
+    depth = str(plan.get("depth") or rigor.get("depth") or "standard")
+    stakes = str(plan.get("stakes") or rigor.get("stakes") or "medium")
+    freshness = str(plan.get("freshness") or rigor.get("freshness") or "evergreen")
+    recommend_audit = bool(rigor.get("recommend_brief_audit"))
+    decision_brief_path = Path(
+        state.get("decision_brief_path") or (run_dir / "decision-brief.md")
+    ).resolve()
+    dlog_path = decisions_log_path(run_dir).resolve()
+
+    if chair_is_host:
+        role_desc = (
+            f"Host Chair ({chair_seat.get('agent') or 'host'} / "
+            f"{chair_seat.get('model') or 'host'} / {chair_seat.get('effort') or 'inherit'}, "
+            f"family `{chair_seat.get('family') or 'unknown'}`)"
+        )
+    else:
+        role_desc = (
+            f"Dedicated Chair ({chair_seat.get('agent')} / {chair_seat.get('model')} / "
+            f"{chair_seat.get('effort') or 'inherit'}, family `{chair_seat.get('family') or 'unknown'}`)"
+        )
+
+    lines: list[str] = [
+        "# Orca Council -- Stage 2 Chair Synthesis Brief",
+        "",
+        f"- **Role:** {role_desc}",
+        f"- **Run ID:** `{state.get('run_id')}`",
+        f"- **As-of date:** {date_str}",
+        f"- **Topology / Depth / Stakes / Freshness:** `{topology}` / `{depth}` / `{stakes}` / `{freshness}`",
+        f"- **Decision Brief output path:** `{decision_brief_path}`",
+        "",
+        "## Question",
+        question,
+        "",
+    ]
+    if constraints:
+        lines.append("## Constraints")
+        lines.extend(f"- {c}" for c in constraints)
+        lines.append("")
+    if assumptions:
+        lines.append("## Working Assumptions (Default Context)")
+        lines.extend(f"- {a}" for a in assumptions)
+        lines.append("")
+    if predicate:
+        lines.append("## Decision Predicate")
+        if isinstance(predicate, dict):
+            for k, v in predicate.items():
+                lines.append(f"- **{k}:** {v}")
+        else:
+            lines.append(str(predicate))
+        lines.append("")
+    if shared_questions:
+        lines.append("## Shared Decision Questions")
+        for idx, sq in enumerate(shared_questions, start=1):
+            sq_text = str(sq).strip()
+            if not re.match(r"^Q\d+\b", sq_text, flags=re.IGNORECASE):
+                sq_text = f"Q{idx}: {sq_text}"
+            lines.append(f"- {sq_text}")
+        lines.append("")
+
+    status_by_slot = {
+        str(s.get("slot_id")): s
+        for s in (status_snapshot.get("slots") or [])
+        if isinstance(s, dict) and s.get("slot_id")
+    }
+    slots_map = state.get("slots") if isinstance(state.get("slots"), dict) else {}
+    live_gap_slots: list[str] = []
+
+    lines.append("## Inputs to Read")
+    if stage0_path.is_file():
+        lines.append(f"- **Stage 0 framing:** `{stage0_path}`")
+    if digest_path is not None and digest_path.is_file():
+        lines.append(
+            f"- **Deterministic Stage 1 digest (read first as comparison map; open Stage 1 memos at `stage1/<slot>.md:<line>` on decisive cruxes, contradictions, and dissenting passages):** `{digest_path}`"
+        )
+    lines.append(f"- **Decision trail:** `{dlog_path}`")
+    lines.append("")
+
+    lines.append("### Accepted Stage 1 Memos")
+    if accepted_slots:
+        for sid in accepted_slots:
+            entry = slots_map.get(sid) or {}
+            st_row = status_by_slot.get(sid) or {}
+            seat = entry.get("seat") if isinstance(entry.get("seat"), dict) else {}
+            seat_label = (
+                f"{seat.get('agent') or 'host'} / {seat.get('model') or 'host'} / "
+                f"{seat.get('effort') or 'inherit'}"
+            )
+            lens = entry.get("lens") if isinstance(entry.get("lens"), dict) else {}
+            lens_id = str(lens.get("id") or sid)
+            grade = str(st_row.get("grade") or "UNKNOWN")
+            fam = str(entry.get("author_family") or "unknown")
+            did = entry.get("dispatch_id")
+            did_note = f", dispatch=`{did}`" if did else ""
+            blind_note = ", blind=false" if entry.get("blind") is False else ""
+            gaps_list = list(st_row.get("contract_gaps") or [])
+            live_warns = list(st_row.get("live_grounding_warnings") or [])
+            if live_warns:
+                live_gap_slots.append(sid)
+            extra_notes: list[str] = []
+            if gaps_list:
+                extra_notes.append(f"contract_gaps={', '.join(str(g) for g in gaps_list)}")
+            if live_warns:
+                extra_notes.append(f"live_grounding_warnings={', '.join(str(w) for w in live_warns)}")
+            extra_suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
+            mpath = str(Path(str(entry.get("memo_path") or "")).resolve())
+            lines.append(
+                f"- `{sid}` (`{lens_id}`, {seat_label}, family `{fam}`, grade `{grade}`{did_note}{blind_note}){extra_suffix}: `{mpath}`"
+            )
+    else:
+        lines.append("- (none)")
+    lines.append("")
+
+    if coverage_gap_slots:
+        lines.append("### Dropped, Failed, or Unaccepted Stage 1 Angles (Must Disclose)")
+        for sid in coverage_gap_slots:
+            entry = slots_map.get(sid) or {}
+            st_row = status_by_slot.get(sid) or {}
+            lens = entry.get("lens") if isinstance(entry.get("lens"), dict) else {}
+            lens_id = str(lens.get("id") or sid)
+            fam = str(entry.get("author_family") or "unknown")
+            st_val = str(entry.get("status") or "pending")
+            grade = str(st_row.get("grade") or "MISSING")
+            note = str(entry.get("note") or "").strip()
+            note_part = f" -- {note}" if note else ""
+            lines.append(f"- `{sid}` (`{lens_id}`, family `{fam}`, status=`{st_val}`, grade=`{grade}`){note_part}")
+        lines.append("")
+
+    curr_rev = int(state.get("plan_revision") or 1)
+    validated_critiques: list[tuple[str, dict[str, Any]]] = [
+        (cid, c)
+        for cid, c in _current_critiques(state)
+        if _critique_is_validated(c, curr_rev)
+    ]
+    if validated_critiques:
+        lines.append("### Validated Stage 2 Critiques")
+        for cid, c in validated_critiques:
+            lines.append(
+                f"- `{cid}` (family `{c.get('reviewer_family') or 'unknown'}`): `{c.get('validated_path')}`"
+            )
+        lines.append("")
+
+    cc = _active_crux_check(state)
+    if (
+        isinstance(cc, dict)
+        and str(cc.get("status") or "").lower() in ("succeeded", "completed")
+        and _path_nonempty(cc.get("output_path"))
+    ):
+        lines.append("### Completed Single-Crux Challenge")
+        lines.append(
+            f"- Claim: {cc.get('claim') or '(recorded crux)'} (family `{cc.get('family') or 'unknown'}`): `{cc.get('output_path')}`"
+        )
+        lines.append("")
+
+    planners_map = state.get("planners") if isinstance(state.get("planners"), dict) else {}
+    if planners_map:
+        lines.append("### Stage 0.5 Planners (For Evidence and Coverage Footer)")
+        for pid, p_entry in sorted(planners_map.items()):
+            if not isinstance(p_entry, dict):
+                continue
+            pseat = p_entry.get("seat") if isinstance(p_entry.get("seat"), dict) else {}
+            pseat_label = (
+                f"{pseat.get('agent') or 'host'} / {pseat.get('model') or 'host'} / "
+                f"{pseat.get('effort') or 'inherit'}"
+            )
+            lines.append(
+                f"- `{pid}` ({pseat_label}, family `{p_entry.get('family') or 'unknown'}`, status=`{p_entry.get('status')}`)"
+            )
+        lines.append("")
+
+    overlaps = list(plan.get("overlaps") or [])
+    reused_families = list(plan.get("reused_families") or [])
+    lost_blind = [
+        sid
+        for sid, entry in sorted(slots_map.items())
+        if isinstance(entry, dict) and entry.get("blind") is False
+    ]
+    lines.append("## Governance & Grounding Constraints")
+    if overlaps:
+        lines.append(f"- **Overlaps to disclose:** {', '.join(str(o) for o in overlaps)}")
+    else:
+        lines.append("- **Overlaps:** none")
+    if reused_families:
+        lines.append(f"- **Reused families:** {', '.join(str(f) for f in reused_families)}")
+    if lost_blind:
+        lines.append(f"- **Lost blindness to disclose:** {', '.join(lost_blind)}")
+    if freshness == "live" and live_gap_slots:
+        lines.append(
+            f"- **Live grounding guard (`freshness=live`):** Accepted slot(s) `{', '.join(live_gap_slots)}` have live grounding gaps. Do NOT label the brief `GROUNDED` unless every load-bearing live fact is externally verified with dated primary sources; otherwise use `CONDITIONAL` or `INCONCLUSIVE`."
+        )
+    if recommend_audit:
+        lines.append(
+            "- **Post-brief audit:** An outside-family Trail + Brief Audit is scheduled after this brief is written. The host will append the `Attention` section after audit validation."
+        )
+    lines.append("")
+
+    lines.extend([
+        "## Chair synthesis rules",
+        "",
+        "1. **Decide what matters for this reader.** Apply the Stage 0 Decision Predicate to the reader's goal, constraints and time horizon. Identify the finding that most changes the answer. Use the reader's priorities to choose a course of action and name any assumption that drives that choice.",
+        "2. **Weigh the evidence.** Compare each memo's key finding and shared answers across `Q1..Qn`. Follow the lead claim (`C1`) back to its evidence and counter-case before relying on it. Count a shared primary source once. Check apparent agreement for shared assumptions. Where accounts conflict, explain which evidence fits the situation better or why the conflict remains unresolved. One well-supported objection can overturn a consensus. Never vote or average opposing conclusions.",
+        "3. **Match the strength of the advice to the evidence.** Label the brief once using the appropriate verdict:",
+        "   - `GROUNDED` means the evidence supports a direct answer under the stated constraints.",
+        "   - `CONDITIONAL` means the choice depends on the reader's priorities or risk tolerance. Recommend a default under the stated assumptions and say when the alternative wins.",
+        "   - `INCONCLUSIVE` means decisive evidence is missing or conflicting. Name the unknown, what decision to defer, and the smallest check that could settle it.",
+        "",
+        "## Decision Brief format (Strict)",
+        "",
+        "Use this exact reading order in the saved brief. Keep the opening self-contained: a reader who stops after the first two lines should know the answer, why it fits, and what to do first.",
+        "Do NOT use the legacy 7-section numbered template (`1. Verdict & Epistemic Status`, `2. Key Findings by Angle`, ..., `6. Next Steps`).",
+        "",
+        "1. **Lead with the answer.** Bold the recommendation and follow it with a short reason tied to the reader's situation. For an informational question, lead with the main finding and explain its significance. Put any condition or uncertainty that limits the answer here.",
+        "2. **Next step.** Give one specific action and the result to look for. If the opening already covers it, combine the two. For a purely factual answer, omit this line when no action follows.",
+        "3. **Why this makes sense.** Usually give two to four findings, strongest first. Each bullet should connect a concrete observation to its effect on the decision, with the source or memo line alongside it. Group by what matters to the reader (not slot by slot). Include the strongest counterargument and the cost or risk of the preferred option when relevant.",
+        "4. **What would change the answer.** Pair an observable condition with the action it would justify. For choices the reader owns, show what each option gains and costs. Use a small table only when several scenarios need comparison. Mark missing facts as unknown and use only supported thresholds.",
+        "",
+        "Skip empty headings and repeated conclusions. A simple answer can fit in one paragraph. Keep model names, worker commands and research chronology out of the opening.",
+        "",
+        "End the saved brief with a compact **Evidence and coverage** note. Include the verdict (`GROUNDED`, `CONDITIONAL`, or `INCONCLUSIVE`), angles covered, `agent / model / effort / family`, family reuse, overlaps, lost blindness, every dropped/failed/`PARTIAL`/web-blocked angle, and the path to `decisions.tsv`. Explain any gap that affects the advice beside the affected finding or in the opening.",
+        "",
+        "## Worker Execution & File-First Transport Rules",
+    ])
+    if chair_is_host:
+        lines.extend([
+            f"1. Write the complete Decision Brief to `{decision_brief_path}`.",
+            "2. Keep the chat response in the same reading order, retaining the verdict and material caveats, and link to `decision-brief.md` and `decisions.tsv` for detail.",
+            "",
+        ])
+    else:
+        lines.extend([
+            f"1. Write the complete Decision Brief to the exact path: `{decision_brief_path}`",
+            f"2. **Write the file BEFORE reporting completion.** Verify it is non-empty and complete, then call `worker_done` with `--outcome succeeded --report-path {decision_brief_path}`.",
+            "3. **The contract in this brief is the whole bar.** Do not spawn sub-workers, do not call interactive user-question tools, and do not add extra review loops.",
+            f"4. **Read-only project boundary:** Writing `{decision_brief_path}` inside `{run_dir}` is allowed and expected. Do NOT create, edit, or delete any other project files, and do not commit or push.",
+            "",
+        ])
+    return "\n".join(lines)
+
+
+def prepare_chair_brief(
+    run_dir: Path,
+    *,
+    as_of: str | None = None,
+    keep_open: bool = False,
+    allow_incomplete: bool = False,
+    orca_cli: str | None = None,
+) -> dict[str, Any]:
+    """Generate the deterministic Stage 2 Chair synthesis brief and launch command."""
+    state = load_run_state(run_dir)
+    _assert_not_terminal(state, "chair prepare")
+    _assert_can_start_chair(state, new_dispatch_id=None)
+
+    prev_ch = _active_chair_dispatch(state)
+    if isinstance(prev_ch, dict):
+        prev_st = str(prev_ch.get("status") or "").lower()
+        if prev_st == "dispatched":
+            raise CouncilError(
+                f"Active Chair dispatch '{prev_ch.get('dispatch_id')}' is already running; "
+                "wait for completion or record its outcome before preparing a new Chair brief."
+            )
+        if prev_st == "dispatch_unknown":
+            raise CouncilError(
+                "Chair dispatch status is dispatch_unknown; inspect `orca orchestration worker-list` "
+                "before preparing a new Chair brief."
+            )
+
+    status_snapshot = inspect_run_status(run_dir)
+    if not allow_incomplete:
+        for sid, entry in sorted((state.get("slots") or {}).items()):
+            if (
+                isinstance(entry, dict)
+                and entry.get("is_host")
+                and entry.get("blind") is not False
+                and str(entry.get("status") or "").lower() != "dropped"
+                and not _slot_is_quorum_eligible(entry).quorum_eligible
+            ):
+                raise CouncilError(
+                    f"Blind host slot '{sid}' has no quorum-eligible memo on disk yet; "
+                    "write the host memo first or pass --allow-incomplete."
+                )
+        if not status_snapshot.get("quorum_met"):
+            q = status_snapshot.get("quorum") or {}
+            raise CouncilError(
+                f"Stage 1 quorum not met ({status_snapshot.get('eligible_memos')}/{q.get('min_memos')} memos, "
+                f"{len(status_snapshot.get('eligible_families') or [])}/{q.get('min_families')} families). "
+                "Wait for Stage 1 quorum or pass --allow-incomplete."
+            )
+
+    plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+    plan_chair = plan.get("chair") if isinstance(plan.get("chair"), dict) else {"mode": "host"}
+    chair_is_host = (plan_chair.get("mode") == "host") or (not plan_chair.get("agent"))
+    budget = _materialize_budget(state)
+    if not chair_is_host:
+        if not plan_chair.get("agent"):
+            raise CouncilError("Dedicated Chair is configured without an agent in plan.chair.")
+        opt_used = int(budget["spent"]["optional_used"])
+        opt_reserve = int(budget["optional_reserve"])
+        if not _is_target_reserved_and_available(budget, "chair") and opt_used >= opt_reserve:
+            raise CouncilError(
+                f"Optional dispatch reserve exhausted ({opt_used}/{opt_reserve}); "
+                "cannot prepare non-reserved Chair retry."
+            )
+
+    frozen = _freeze_accepted_stage1(state)
+    slots_map = state.get("slots") if isinstance(state.get("slots"), dict) else {}
+    accepted_slots = sorted(frozen.keys())
+    coverage_gap_slots = [sid for sid in sorted(slots_map.keys()) if sid not in frozen]
+
+    plan_rev = int(state.get("plan_revision") or 1)
+    chair_attempt = 1
+    raw_prev_ch = state.get("chair_dispatch")
+    if isinstance(raw_prev_ch, dict):
+        prev_rev = raw_prev_ch.get("plan_revision")
+        prev_status = str(raw_prev_ch.get("status") or "").lower()
+        same_rev = prev_rev is not None and int(prev_rev) == plan_rev and prev_status != "stale"
+        if same_rev:
+            prev_attempt = int(raw_prev_ch.get("chair_attempt") or 1)
+            reuse_same = (
+                prev_status == "pending"
+                and not raw_prev_ch.get("dispatch_id")
+            )
+            if reuse_same:
+                chair_attempt = prev_attempt
+            else:
+                archived = dict(raw_prev_ch)
+                archived.setdefault("archived_at", now_iso())
+                state.setdefault("archived_chairs", []).append(archived)
+                chair_attempt = prev_attempt + 1
+        else:
+            archived = dict(raw_prev_ch)
+            archived.setdefault("archived_at", now_iso())
+            state.setdefault("archived_chairs", []).append(archived)
+            chair_attempt = 1
+
+    stage4_dir = (run_dir / "stage4").resolve()
+    (stage4_dir / "receipts").mkdir(parents=True, exist_ok=True)
+    suffix = _revision_attempt_suffix(plan_rev, chair_attempt)
+    brief_path = stage4_dir / f"brief-chair{suffix}.md"
+    decision_brief_path = Path(
+        state.get("decision_brief_path") or (run_dir / "decision-brief.md")
+    ).resolve()
+    prior_brief_sha256 = (
+        sha256_bytes(decision_brief_path.read_bytes())
+        if decision_brief_path.is_file() and decision_brief_path.stat().st_size > 0
+        else None
+    )
+
+    digest_md = (run_dir / "stage1" / "digest.md").resolve()
+    digest_path = digest_md if digest_md.is_file() and digest_md.stat().st_size > 0 else None
+    date_str = as_of or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    rendered = _render_chair_brief_text(
+        run_dir,
+        state,
+        status_snapshot,
+        date_str=date_str,
+        chair_is_host=chair_is_host,
+        chair_seat=plan_chair,
+        accepted_slots=accepted_slots,
+        coverage_gap_slots=coverage_gap_slots,
+        digest_path=digest_path,
+    )
+    _write_text_atomic(brief_path, rendered)
+
+    orca_bin = orca_cli or "ORCA"
+    orca_run_id = state.get("orca_run_id")
+    out_rec = str((stage4_dir / "receipts" / "chair.out").resolve())
+    err_rec = str((stage4_dir / "receipts" / "chair.err").resolve())
+    warnings: list[str] = []
+
+    if chair_is_host:
+        launch_cmd: str | None = None
+        state["chair_brief_path"] = str(brief_path)
+    else:
+        wflags = _seat_worker_flags(plan_chair)
+        launch_cmd = _build_worker_start_cmd(
+            orca_bin=orca_bin,
+            orca_run_id=orca_run_id,
+            spec_file=brief_path,
+            task_title=f"Council Chair Synthesis: {state.get('topic') or state.get('run_id')}",
+            worker_flags=wflags,
+            out_file=out_rec,
+            err_file=err_rec,
+            keep_open=keep_open,
+        )
+        state["chair_dispatch"] = {
+            "status": "pending",
+            "plan_revision": plan_rev,
+            "chair_attempt": chair_attempt,
+            "chair_is_host": False,
+            "seat": plan_chair,
+            "family": plan_chair.get("family"),
+            "brief_path": str(brief_path),
+            "output_path": str(decision_brief_path),
+            "prior_brief_sha256": prior_brief_sha256,
+            "receipt_out": out_rec,
+            "receipt_err": err_rec,
+            "task_id": None,
+            "dispatch_id": None,
+            "receipt_path": None,
+            "updated_at": now_iso(),
+        }
+
+    state["stage"] = "synthesizing"
+    _bump_state_revision(state)
+    save_json_atomic(run_state_path(run_dir), state)
+    seat_desc = (
+        "host"
+        if chair_is_host
+        else f"{plan_chair.get('agent')}/{plan_chair.get('model')}"
+    )
+    append_decision_log(
+        run_dir,
+        phase="chair_prepare",
+        decision=f"Prepared deterministic Chair synthesis brief ({seat_desc}, accepted={len(accepted_slots)}, gaps={len(coverage_gap_slots)})",
+        why="Embed canonical Chair synthesis rules, Decision Brief format, accepted memos, and coverage gaps without manual host templating",
+        evidence=f"stage4/{brief_path.name}",
+        result="host_ready" if chair_is_host else "ready_to_launch",
+    )
+
+    return {
+        "run_id": state.get("run_id"),
+        "orca_run_id": orca_run_id,
+        "plan_revision": plan_rev,
+        "chair_attempt": chair_attempt,
+        "state_revision": state["state_revision"],
+        "chair_is_host": chair_is_host,
+        "chair_seat": plan_chair,
+        "brief_path": str(brief_path),
+        "decision_brief_path": str(decision_brief_path),
+        "digest_path": str(digest_path) if digest_path else None,
+        "accepted_slots": accepted_slots,
+        "coverage_gap_slots": coverage_gap_slots,
+        "receipt_out": None if chair_is_host else out_rec,
+        "receipt_err": None if chair_is_host else err_rec,
+        "command": launch_cmd,
+        "warnings": warnings,
+    }
 
 
 def prepare_brief_audit(
@@ -12046,6 +12695,18 @@ def cmd_stage2(args: argparse.Namespace) -> dict[str, Any]:
     raise CouncilError(f"Unknown stage2 subcommand: {args.stage2_cmd}")
 
 
+def cmd_chair(args: argparse.Namespace) -> dict[str, Any]:
+    if args.chair_cmd == "prepare":
+        return prepare_chair_brief(
+            Path(args.run_dir).expanduser().resolve(),
+            as_of=args.as_of,
+            keep_open=args.keep_open,
+            allow_incomplete=args.allow_incomplete,
+            orca_cli=args.orca_cli,
+        )
+    raise CouncilError(f"Unknown chair subcommand: {args.chair_cmd}")
+
+
 def cmd_audit(args: argparse.Namespace) -> dict[str, Any]:
     if args.audit_cmd == "prepare":
         rdir = Path(args.run_dir).expanduser().resolve()
@@ -12642,6 +13303,14 @@ def build_parser() -> argparse.ArgumentParser:
     s2_prep.add_argument("--reseed", action="store_true", help="Force a new shuffle seed even if label_map is already frozen")
     s2_prep.add_argument("--strip-terms", default=None, help="Comma-separated extra terms to redact")
 
+    chair_p = sub.add_parser("chair", help="Stage 2 deterministic Chair synthesis brief generation")
+    chair_sub = chair_p.add_subparsers(dest="chair_cmd", required=True)
+    chair_prep = chair_sub.add_parser("prepare", help="Render Chair synthesis brief with canonical format rules and launch command")
+    chair_prep.add_argument("--run-dir", required=True)
+    chair_prep.add_argument("--as-of", default=None, help="Explicit YYYY-MM-DD as-of date (defaults to today UTC)")
+    chair_prep.add_argument("--keep-open", action="store_true", help="Include --keep-open in generated worker-start command")
+    chair_prep.add_argument("--allow-incomplete", action="store_true", help="Allow preparing Chair brief before Stage 1 quorum is met")
+
     au_p = sub.add_parser("audit", help="Optional lightweight outside-family Trail + Brief audit ('Attention' scan)")
     au_sub = au_p.add_subparsers(dest="audit_cmd", required=True)
     au_prep = au_sub.add_parser("prepare", help="Build outside-family audit packet over decision-brief.md and decisions.tsv")
@@ -12733,6 +13402,8 @@ def main(argv: list[str] | None = None) -> int:
             result = cmd_stage1(args)
         elif args.cmd == "stage2":
             result = cmd_stage2(args)
+        elif args.cmd == "chair":
+            result = cmd_chair(args)
         elif args.cmd == "audit":
             result = cmd_audit(args)
         elif args.cmd == "challenge":
